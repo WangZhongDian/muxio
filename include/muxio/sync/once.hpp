@@ -79,4 +79,10 @@ private:
     detail::WaitQueue waiters_{};
 };
 
+inline auto OnceFlag::wait() -> task<void> {
+    Awaitable await{*this};
+    co_await await;
+    co_return {};
+}
+
 } // namespace muxio::sync

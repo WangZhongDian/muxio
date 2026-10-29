@@ -41,8 +41,11 @@ static mx::task<bool> mutex_fifo_and_exclusion() {
     auto a = mx::spawn(mutex_worker(mutex, value, order, 1));
     auto b = mx::spawn(mutex_worker(mutex, value, order, 2));
     auto c = mx::spawn(mutex_worker(mutex, value, order, 3));
+    std::printf("before release\n");
     co_await mx::sleep_for(1ms);
+    std::printf("release\n");
     first.unlock();
+    std::printf("released\n");
     while (!a.done() || !b.done() || !c.done()) {
         co_await mx::sleep_for(1ms);
     }
