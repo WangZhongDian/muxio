@@ -4,7 +4,9 @@
 #include <expected>
 #include <utility>
 
+#include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
+#include <muxio/coro/task.hpp>
 #include <muxio/sync/wait_queue.hpp>
 
 namespace muxio::sync {
