@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <coroutine>
 #include <cstddef>
 #include <expected>
 #include <utility>
@@ -107,6 +108,61 @@ private:
         }
     }
 
+    template <bool Write>
+    class Awaitable {
+    public:
+        explicit Awaitable(RwLock& lock) noexcept : lock_(lock) {}
+        Awaitable(const Awaitable&) = delete;
+        Awaitable& operator=(const Awaitable&) = delete;
+
+        [[nodiscard]] bool await_ready() noexcept {
+            if constexpr (Write) {
+                if (lock_.writer_ || lock_.readers_ != 0) {
+                    return false;
+                }
+                lock_.writer_ = true;
+            } else {
+                if (lock_.writer_ || !lock_.writers_.empty()) {
+                    return false;
+                }
+                ++lock_.readers_;
+            }
+            return true;
+        }
+
+        template <typename Promise>
+            requires PromiseWithWaker<Promise>
+        void await_suspend(std::coroutine_handle<Promise> h) noexcept {
+            node_.waker = h.promise().waker();
+            if constexpr (Write) {
+                lock_.writers_.push_back(node_);
+            } else {
+                lock_.readers_waiting_.push_back(node_);
+            }
+        }
+        void await_resume() const noexcept {}
+        ~Awaitable() {
+            if (!node_.linked) {
+                return;
+            }
+            if constexpr (Write) {
+                lock_.writers_.erase(node_);
+                if (node_.granted) {
+                    lock_.unlock_write();
+                }
+            } else {
+                lock_.readers_waiting_.erase(node_);
+                if (node_.granted) {
+                    lock_.unlock_read();
+                }
+            }
+        }
+
+    private:
+        RwLock& lock_;
+        detail::WaitNode node_{};
+    };
+
     struct ReadState {
         RwLock* lock;
 
@@ -178,14 +234,14 @@ private:
 };
 
 inline auto RwLock::read_lock() -> task<ReadGuard> {
-    ReadState state{this};
-    co_await detail::WaitAwaitable<ReadState>{state};
+    Awaitable<false> wait{*this};
+    co_await wait;
     co_return ReadGuard{*this};
 }
 
 inline auto RwLock::write_lock() -> task<WriteGuard> {
-    WriteState state{this};
-    co_await detail::WaitAwaitable<WriteState>{state};
+    Awaitable<true> wait{*this};
+    co_await wait;
     co_return WriteGuard{*this};
 }
 

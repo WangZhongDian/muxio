@@ -29,9 +29,32 @@ public:
         return true;
     }
 
-    [[nodiscard]] auto wait() noexcept {
-        return detail::WaitAwaitable<OnceFlag>{*this};
-    }
+    class Awaitable {
+    public:
+        explicit Awaitable(OnceFlag& once) noexcept : once_(once) {}
+        Awaitable(const Awaitable&) = delete;
+        Awaitable& operator=(const Awaitable&) = delete;
+        [[nodiscard]] bool await_ready() const noexcept { return once_.initialized_; }
+
+        template <typename Promise>
+            requires PromiseWithWaker<Promise>
+        void await_suspend(std::coroutine_handle<Promise> h) noexcept {
+            node_.waker = h.promise().waker();
+            once_.waiters_.push_back(node_);
+        }
+        void await_resume() const noexcept {}
+        ~Awaitable() {
+            if (node_.linked) {
+                once_.waiters_.erase(node_);
+            }
+        }
+
+    private:
+        OnceFlag& once_;
+        detail::WaitNode node_{};
+    };
+
+    [[nodiscard]] auto wait() -> task<void>;
 
     void complete() noexcept {
         assert(running_ && !initialized_);
@@ -49,12 +72,6 @@ public:
     }
 
 private:
-    friend class detail::WaitAwaitable<OnceFlag>;
-
-    bool try_acquire(detail::WaitNode&) noexcept { return initialized_; }
-    void enqueue(detail::WaitNode& node) noexcept { waiters_.push_back(node); }
-    void cancel(detail::WaitNode& node) noexcept { waiters_.erase(node); }
-
     bool initialized_ = false;
     bool running_ = false;
     detail::WaitQueue waiters_{};

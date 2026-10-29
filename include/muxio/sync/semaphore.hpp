@@ -115,30 +115,14 @@ public:
 
 private:
     friend class Permit;
-    friend class detail::WaitAwaitable<Semaphore>;
-
-    bool try_acquire(detail::WaitNode&) noexcept {
-        if (available_ == 0) {
-            return false;
-        }
-        --available_;
-        return true;
-    }
-
-    void enqueue(detail::WaitNode& node) noexcept { waiters_.push_back(node); }
-    void cancel(detail::WaitNode& node) noexcept {
-        waiters_.erase(node);
-        if (node.granted) {
-            release();
-        }
-    }
 
     std::size_t available_;
     detail::WaitQueue waiters_{};
 };
 
 inline auto Semaphore::acquire() -> task<Permit> {
-    co_await detail::WaitAwaitable<Semaphore>{*this};
+    Awaitable wait{*this};
+    co_await wait;
     co_return Permit{*this, 1};
 }
 
