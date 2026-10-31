@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -16,6 +18,9 @@ struct TimerEntry {
     std::uint64_t deadline_ns = 0;
     std::size_t index = static_cast<std::size_t>(-1);
     Waker waker{};
+    std::atomic<TimerEntry*> next_{nullptr};
+    std::atomic<bool> command_done_{true};
+    bool remove_command_ = false;
 };
 
 /// Indexed binary min-heap over `TimerEntry*`.
@@ -27,6 +32,7 @@ public:
     static constexpr std::size_t npos = static_cast<std::size_t>(-1);
 
     void push(TimerEntry* e) noexcept {
+        assert(e->index == npos);
         e->index = heap_.size();
         heap_.push_back(e);
         sift_up(e->index);

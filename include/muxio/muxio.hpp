@@ -7,7 +7,10 @@
 #include <muxio/core/runnable.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/sched/timer.hpp>
-#include <muxio/sched/executor.hpp>
+#include <muxio/sched/local.hpp>
+#include <muxio/sched/work_stealing.hpp>
+#include <muxio/runtime/context.hpp>
+#include <muxio/runtime/event_loop.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/api/runtime.hpp>
 #include <muxio/sync/mutex.hpp>
@@ -16,6 +19,9 @@
 #include <muxio/sync/event.hpp>
 #include <muxio/sync/once.hpp>
 #include <muxio/sync/lazy.hpp>
+#include <muxio/channel/error.hpp>
+#include <muxio/channel/oneshot.hpp>
+#include <muxio/channel/mpsc.hpp>
 #if defined(__linux__)
 #  include <muxio/io/net/tcp.hpp>
 #endif

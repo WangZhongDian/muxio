@@ -1,0 +1,45 @@
+#pragma once
+
+#include <muxio/runtime/context.hpp>
+#include <muxio/sched/queue.hpp>
+
+namespace muxio {
+
+/// Zero-worker policy: all tasks, timers and I/O are driven by the thread that
+/// calls Runtime::block_on. Foreign threads use RuntimeContext's MPSC lane and
+/// eventfd notification; they never access the owner-only local queue.
+class LocalScheduler {
+public:
+    static constexpr bool background_events = false;
+
+    void schedule(Runnable* r) noexcept { queue_.push(r); }
+
+    void run(RuntimeContext& runtime) noexcept {
+        RuntimeScope runtime_scope{&runtime};
+        WorkerScope worker_scope{this, 0};
+        // This thread is the sole reactor for Local: task suspension and
+        // cancellation may update registrations directly, before the next poll.
+        ReactorScope reactor_scope;
+        while (!runtime.quiescent()) {
+            if (auto result = runtime.events().poll_inline(); !result) {
+                break;
+            }
+            Runnable* r = queue_.pop();
+            if (r == nullptr) {
+                r = runtime.next_external();
+            }
+            if (r != nullptr) {
+                runtime.execute(r);
+                continue;
+            }
+            if (auto result = runtime.events().wait_inline(); !result) {
+                break;
+            }
+        }
+    }
+
+private:
+    detail::IntrusiveQueue queue_{};
+};
+
+} // namespace muxio

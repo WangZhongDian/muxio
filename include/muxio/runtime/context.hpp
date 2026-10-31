@@ -1,0 +1,256 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+
+#include <muxio/core/error.hpp>
+#include <muxio/core/runnable.hpp>
+#include <muxio/runtime/event_loop.hpp>
+#include <muxio/runtime/execution_context.hpp>
+#include <muxio/sched/queue.hpp>
+
+namespace muxio {
+
+class RuntimeContext;
+
+namespace detail {
+
+/// Shared, scheduler-erased lifetime and admission controller. RuntimeContext
+/// owns the execution objects; handles own only this controller. Closing the
+/// controller therefore invalidates submissions without leaving a dangling
+/// scheduler or event-loop pointer in a copied RuntimeHandle.
+class RuntimeService {
+public:
+    enum class State : std::uint8_t { stopped, running, draining };
+
+    explicit RuntimeService(RuntimeContext* context) noexcept : context_(context) {}
+
+    RuntimeService(const RuntimeService&) = delete;
+    RuntimeService& operator=(const RuntimeService&) = delete;
+
+    [[nodiscard]] status activate(RuntimeContext* context) noexcept {
+        std::lock_guard lock{mutex_};
+        if (closed_ || context_ != context || state_ != State::stopped) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        state_ = State::running;
+        return {};
+    }
+
+    void deactivate(RuntimeContext* context) noexcept {
+        std::lock_guard lock{mutex_};
+        if (context_ == context && !closed_) {
+            state_ = State::stopped;
+        }
+    }
+
+    [[nodiscard]] expected<RuntimeContext*> try_admit(bool nested = false) noexcept {
+        std::lock_guard lock{mutex_};
+        if (closed_ || context_ == nullptr || state_ == State::stopped) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        // Once draining begins, only an already-admitted runtime task may spawn
+        // cooperative cleanup. RuntimeHandle remains an external admission API.
+        if (state_ == State::draining && (!nested || t_runtime != context_)) {
+            return fail(std::errc::operation_canceled);
+        }
+        // This count closes the last-task/submission gap: quiescence rechecks
+        // it under the same mutex before changing running to draining.
+        admissions_.fetch_add(1, std::memory_order_relaxed);
+        return context_;
+    }
+
+    void finish_admission() noexcept {
+        // bind() publishes the admitted task's active count before retirement.
+        // Retire under the quiescence mutex so the gate either observes this
+        // admission or the active task it handed off, never the gap between.
+        std::lock_guard lock{mutex_};
+        admissions_.fetch_sub(1, std::memory_order_release);
+    }
+
+
+    [[nodiscard]] expected<RuntimeContext*> begin_drain() noexcept {
+        std::lock_guard lock{mutex_};
+        if (closed_ || context_ == nullptr || state_ == State::stopped) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        state_ = State::draining;
+        return context_;
+    }
+
+    [[nodiscard]] bool finish_if_quiescent(
+        const std::atomic<std::size_t>& active,
+        const std::atomic<std::size_t>& pending) noexcept {
+        std::lock_guard lock{mutex_};
+        if (admissions_.load(std::memory_order_acquire) != 0 ||
+            active.load(std::memory_order_acquire) != 0 ||
+            pending.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        if (state_ == State::running) {
+            // No submission can enter after this transition. A submission that
+            // entered before it incremented admissions under this same lock.
+            state_ = State::draining;
+        }
+        return true;
+    }
+
+    void close() noexcept {
+        std::lock_guard lock{mutex_};
+        closed_ = true;
+        state_ = State::stopped;
+        context_ = nullptr;
+    }
+
+private:
+    std::mutex mutex_{};
+    RuntimeContext* context_ = nullptr;
+    State state_ = State::stopped;
+    bool closed_ = false;
+    std::atomic<std::size_t> admissions_{0};
+};
+
+} // namespace detail
+
+/// Type-erased services shared by every task in one runtime. Scheduler policy
+/// types never leak into task<T> or coroutine promise signatures.
+class RuntimeContext {
+public:
+    using ScheduleFn = void (*)(void*, Runnable*) noexcept;
+    using PrepareFn = void (*)(void*, Runnable*) noexcept;
+    using NotifyFn = void (*)(void*) noexcept;
+
+    RuntimeContext() : service_(std::make_shared<detail::RuntimeService>(this)) {}
+    RuntimeContext(const RuntimeContext&) = delete;
+    RuntimeContext& operator=(const RuntimeContext&) = delete;
+    ~RuntimeContext() { service_->close(); }
+
+    void bind(void* scheduler, ScheduleFn schedule, EventLoop* events,
+              NotifyFn notify = nullptr, PrepareFn prepare = nullptr) noexcept {
+        scheduler_ = scheduler;
+        schedule_fn_ = schedule;
+        notify_fn_ = notify;
+        prepare_fn_ = prepare;
+        events_ = events;
+    }
+
+    [[nodiscard]] const std::shared_ptr<detail::RuntimeService>& service() const noexcept {
+        return service_;
+    }
+
+    [[nodiscard]] status activate() noexcept { return service_->activate(this); }
+    void deactivate() noexcept { service_->deactivate(this); }
+    void close() noexcept {
+        service_->close();
+        notify_external();
+    }
+
+    [[nodiscard]] expected<RuntimeContext*> try_admit() noexcept {
+        return service_->try_admit(true);
+    }
+
+    [[nodiscard]] status shutdown() noexcept {
+        auto context = service_->begin_drain();
+        if (!context) {
+            return fail(context.error());
+        }
+        notify_external();
+        return {};
+    }
+
+    void notify_scheduler() noexcept { notify_external(); }
+
+    void enqueue(Runnable* r) noexcept {
+        pending_runnables_.fetch_add(1, std::memory_order_relaxed);
+        if (t_runtime == this && t_scheduler == scheduler_) {
+            schedule_fn_(scheduler_, r);
+            return;
+        }
+        // Local's owner-only queue is never touched by foreign threads. The
+        // same MPSC lane also serves reactor/external wakers for WorkStealing.
+        if (prepare_fn_ != nullptr) {
+            prepare_fn_(scheduler_, r);
+        }
+        external_runnables_.push(r);
+        notify_external();
+    }
+
+    [[nodiscard]] Runnable* next_external() noexcept { return external_runnables_.pop(); }
+
+    void execute(Runnable* r) noexcept {
+        // Queue accounting remains after the poll: before run(), the task's own
+        // active count is the only thing preventing a premature drain. Keep the
+        // service alive because a detached control may be reclaimed in run().
+        auto keep_alive = service_;
+        r->run();
+        if (pending_runnables_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            // Retiring the last queued control can enable quiescence without a
+            // scheduler publication. Wake once on that edge, not per completion.
+            notify_external();
+        }
+    }
+
+    void add_task() noexcept { active_tasks_.fetch_add(1, std::memory_order_relaxed); }
+
+    void finish_admission() noexcept {
+        service_->finish_admission();
+        // A worker may have observed quiescence just before this handoff. The
+        // active count now prevents a later gate from closing; wake a consumer
+        // so the task scheduled by the caller cannot be stranded behind a stop.
+        notify_external();
+    }
+
+    void finish_task() noexcept {
+        active_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+        // execute() observes the corresponding last-runnable edge and performs
+        // the final wake after both counters have been updated.
+    }
+
+    [[nodiscard]] bool quiescent() const noexcept {
+        if (active_tasks_.load(std::memory_order_acquire) != 0 ||
+            pending_runnables_.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        return service_->finish_if_quiescent(active_tasks_, pending_runnables_);
+    }
+
+    [[nodiscard]] std::size_t active_tasks() const noexcept {
+        return active_tasks_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] EventLoop& events() const noexcept { return *events_; }
+
+private:
+    void notify_external() noexcept {
+        if (notify_fn_ != nullptr) {
+            notify_fn_(scheduler_);
+        }
+        if (events_ != nullptr) {
+            events_->notify_external();
+        }
+    }
+
+    void* scheduler_ = nullptr;
+    ScheduleFn schedule_fn_ = nullptr;
+    NotifyFn notify_fn_ = nullptr;
+    PrepareFn prepare_fn_ = nullptr;
+    EventLoop* events_ = nullptr;
+    detail::MpscQueue<Runnable> external_runnables_{};
+    std::shared_ptr<detail::RuntimeService> service_;
+    std::atomic<std::size_t> active_tasks_{0};
+    std::atomic<std::size_t> pending_runnables_{0};
+};
+
+inline RuntimeScope::RuntimeScope(RuntimeContext* runtime) noexcept
+    : service_(runtime != nullptr ? runtime->service() : nullptr), previous_(t_runtime) {
+    t_runtime = runtime;
+}
+
+inline RuntimeScope::~RuntimeScope() {
+    t_runtime = previous_;
+}
+
+} // namespace muxio

@@ -1,9 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -13,40 +15,150 @@
 #include <muxio/core/error.hpp>
 #include <muxio/core/waker.hpp>
 #include <muxio/coro/task.hpp>
-#include <muxio/sched/executor.hpp>
+#include <muxio/runtime/context.hpp>
+#include <muxio/sched/local.hpp>
 #include <muxio/sched/timer.hpp>
+#include <muxio/sched/work_stealing.hpp>
 
 namespace muxio {
 
-/// Drive a root task to completion on a private executor and return its result.
+class RuntimeHandle;
+
+/// Owns one scheduler policy and its event services. A Runtime is reusable for
+/// sequential block_on calls, but is not itself a concurrently callable API.
+template <Scheduler S>
+class Runtime {
+private:
+    class RunGuard {
+    public:
+        explicit RunGuard(RuntimeContext& context) noexcept : context_(context) {
+            activated_ = static_cast<bool>(context_.activate());
+        }
+        ~RunGuard() {
+            if (activated_) {
+                context_.deactivate();
+            }
+        }
+
+        RunGuard(const RunGuard&) = delete;
+        RunGuard& operator=(const RunGuard&) = delete;
+
+        [[nodiscard]] bool activated() const noexcept { return activated_; }
+
+    private:
+        RuntimeContext& context_;
+        bool activated_ = false;
+    };
+
+public:
+    using scheduler_type = S;
+
+    Runtime()
+        requires std::default_initializable<S>
+    {
+        bind_context();
+    }
+
+    template <typename Options>
+        requires std::constructible_from<S, Options>
+    explicit Runtime(Options&& options) : scheduler_(std::forward<Options>(options)) {
+        bind_context();
+    }
+
+    Runtime(const Runtime&) = delete;
+    Runtime& operator=(const Runtime&) = delete;
+
+    ~Runtime() {
+        // block_on drains all admitted work before returning, so ordinary
+        // destruction has no pending controls. A shutdown racing an active
+        // block_on is rejected by the Runtime's non-concurrent API contract.
+        events_.stop();
+        context_.close();
+    }
+
+    [[nodiscard]] S& scheduler() noexcept { return scheduler_; }
+
+    [[nodiscard]] RuntimeHandle handle() const noexcept;
+
+    /// Stop new foreign submissions while allowing admitted tasks to finish,
+    /// including cooperative cleanup spawned from their runtime context. The
+    /// next block_on reopens the runtime.
+    status shutdown() noexcept { return context_.shutdown(); }
+
+    template <typename T>
+    [[nodiscard]] auto block_on(task<T> t) -> std::expected<T, error_code> {
+        if (auto started = events_.start(S::background_events); !started) {
+            return fail(started.error());
+        }
+        RunGuard run{context_};
+        if (!run.activated()) {
+            return fail(std::errc::operation_not_permitted);
+        }
+
+        auto h = t.release();
+        h.promise().bind(&context_, true);
+        h.promise().schedule();
+
+        scheduler_.run(context_);
+
+        auto& p = h.promise();
+        std::expected<T, error_code> out =
+            p.control().cancelled.load(std::memory_order_acquire)
+                ? std::expected<T, error_code>{fail(std::errc::operation_canceled)}
+                : p.result_ ? std::move(*p.result_)
+                      : events_.io_error()
+                            ? std::unexpected<error_code>{events_.io_error()}
+                            : std::unexpected<error_code>{
+                                  std::make_error_code(std::errc::state_not_recoverable)};
+        p.control().reclaim_root();
+        return out;
+    }
+
+private:
+    void bind_context() noexcept {
+        context_.bind(&scheduler_,
+                      [](void* scheduler, Runnable* r) noexcept {
+                          static_cast<S*>(scheduler)->schedule(r);
+                      },
+                      &events_,
+                      [](void* scheduler) noexcept {
+                          if constexpr (requires(S& s) { s.wake(); }) {
+                              static_cast<S*>(scheduler)->wake();
+                          }
+                      },
+                      [](void* scheduler, Runnable* r) noexcept {
+                          if constexpr (requires(S& s) { s.prepare_schedule(r); }) {
+                              static_cast<S*>(scheduler)->prepare_schedule(r);
+                          }
+                      });
+    }
+
+    S scheduler_{};
+    EventLoop events_{};
+    RuntimeContext context_{};
+};
+
+using DefaultRuntime = Runtime<WorkStealingScheduler>;
+using LocalRuntime = Runtime<LocalScheduler>;
+
+/// Default entry point: cooperative work stealing on the detected core count.
 template <typename T>
 [[nodiscard]] auto block_on(task<T> t) -> std::expected<T, error_code> {
-    Executor exec;
-    ExecutorScope scope{&exec};
-
-    auto h = t.release();
-    h.promise().exec_ = &exec;
-    h.promise().schedule();
-
-    exec.run_until([&]() noexcept { return h.done(); });
-
-    auto& p = h.promise();
-    std::expected<T, error_code> out =
-        p.result_ ? std::move(*p.result_)
-                  : exec.io_error()
-                        ? std::unexpected<error_code>{exec.io_error()}
-                        : std::unexpected<error_code>{
-                              std::make_error_code(std::errc::state_not_recoverable)};
-    h.destroy();
-    return out;
+    DefaultRuntime runtime;
+    return runtime.block_on(std::move(t));
 }
 
-/// Owning handle to a spawned task. Dropping (or `cancel()`-ing) it destroys the
-/// coroutine frame, cancelling the task if it is still suspended.
+/// Owning handle to a spawned task. cancel() requests sticky cooperative
+/// cancellation; only abort() abruptly terminates a body. A cancelled child
+/// can handle its request and return success. Cancelling the awaiting parent
+/// requests child cancellation and waits for actual child exit before reporting
+/// the parent's cancellation. co_await consumes the handle and yields expected<T>.
+/// Dropping the awaiter cancels/orphans the child, just like dropping the handle.
 template <typename T>
 class JoinHandle {
 public:
     using Handle = std::coroutine_handle<TaskPromise<T>>;
+    using result_type = std::expected<T, error_code>;
 
     JoinHandle() noexcept = default;
     explicit JoinHandle(Handle h) noexcept : h_(h) {}
@@ -64,45 +176,269 @@ public:
     JoinHandle& operator=(const JoinHandle&) = delete;
     ~JoinHandle() { reset(); }
 
-    void cancel() noexcept { reset(); }
-    [[nodiscard]] bool done() const noexcept { return h_ && h_.done(); }
+    void cancel() noexcept {
+        if (h_ && !done()) {
+            h_.promise().cancel();
+        }
+    }
+
+    /// Explicit unsafe-to-user-state abrupt termination, distinct from cancel.
+    /// The worker first joins cancellation callbacks; frame/control reclamation
+    /// still follows the owner handoff. No cooperative cleanup body is run.
+    void abort() noexcept {
+        if (h_ && !done()) {
+            h_.promise().abort();
+        }
+    }
+
+    [[nodiscard]] bool done() const noexcept {
+        return h_ && h_.promise().completed(h_);
+    }
     [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(h_); }
     [[nodiscard]] Handle handle() const noexcept { return h_; }
 
+    class Awaiter {
+    public:
+        explicit Awaiter(Handle h) noexcept : h_(h) {
+            cancellation_.ctx = this;
+            cancellation_.fn = [](detail::CancellationNode* node) noexcept {
+                auto* self = static_cast<Awaiter*>(node->ctx);
+                // Join is a cancellation barrier: request the child's cleanup,
+                // but only its actual completion is allowed to wake the parent.
+                // Keep the completion registration and all frame-owned state.
+                self->cancelled_ = true;
+                self->h_.promise().cancel();
+            };
+        }
+
+        Awaiter(const Awaiter&) = delete;
+        Awaiter& operator=(const Awaiter&) = delete;
+        Awaiter(Awaiter&&) = delete;
+        Awaiter& operator=(Awaiter&&) = delete;
+
+        ~Awaiter() {
+            (void)cancellation_.disarm();
+            unregister();
+            release(std::exchange(h_, {}));
+        }
+
+        [[nodiscard]] bool await_ready() const noexcept { return !h_; }
+
+        template <typename Promise>
+            requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
+        bool await_suspend(std::coroutine_handle<Promise> parent) noexcept {
+            parent_ = parent.promise().waker();
+            parent_control_ = &parent.promise().control();
+            if (!parent.promise().cancellation_root().arm(cancellation_)) {
+                cancelled_ = true;
+                h_.promise().cancel();
+                // Even an already-sticky parent waits for actual child exit.
+            }
+            return h_.promise().control().arm_completion(this, [](void* ctx) noexcept {
+                static_cast<Awaiter*>(ctx)->parent_.wake();
+            });
+        }
+
+        [[nodiscard]] result_type await_resume() {
+            (void)cancellation_.disarm();
+            unregister();
+            if (!h_) [[unlikely]] {
+                return fail(std::errc::state_not_recoverable);
+            }
+            auto& promise = h_.promise();
+            if (cancelled_ || (parent_control_ != nullptr && parent_control_->cancellation_pending()) ||
+                promise.control().cancelled.load(std::memory_order_acquire)) {
+                return fail(std::errc::operation_canceled);
+            }
+            if (!promise.control().completed() || !promise.result_) [[unlikely]] {
+                return fail(std::errc::state_not_recoverable);
+            }
+            // The awaiter retains ownership until its destructor; reclamation
+            // is serialized with the worker's final control/frame access.
+            return std::move(*promise.result_);
+        }
+
+    private:
+        void unregister() noexcept {
+            if (h_) {
+                h_.promise().control().disarm_completion(this);
+            }
+        }
+
+        Handle h_{};
+        Waker parent_{};
+        detail::TaskControl* parent_control_ = nullptr;
+        detail::CancellationNode cancellation_{};
+        bool cancelled_ = false;
+    };
+
+    [[nodiscard]] Awaiter operator co_await() & noexcept {
+        return Awaiter{std::exchange(h_, {})};
+    }
+
+    [[nodiscard]] Awaiter operator co_await() && noexcept {
+        return Awaiter{std::exchange(h_, {})};
+    }
+
 private:
-    void reset() noexcept {
-        if (h_) {
-            h_.destroy();
-            h_ = {};
+    static void release(Handle h) noexcept {
+        if (h && h.promise().control().release_owner()) {
+            h.promise().control().reclaim_root();
         }
     }
+
+    void reset() noexcept { release(std::exchange(h_, {})); }
 
     Handle h_{};
 };
 
-/// Schedule a task on the current executor and keep ownership of its frame.
+/// Copyable scheduler-erased admission handle. It retains only the shared
+/// controller, never a running Runtime. A stopped handle returns
+/// operation_not_permitted; foreign submissions during shutdown/draining return
+/// operation_canceled. Admitted runtime tasks retain an internal cleanup lane.
+class RuntimeHandle {
+public:
+    RuntimeHandle() noexcept = default;
+    explicit RuntimeHandle(std::shared_ptr<detail::RuntimeService> service) noexcept
+        : service_(std::move(service)) {}
+
+    template <typename T>
+    [[nodiscard]] auto spawn(task<T> t) -> expected<JoinHandle<T>> {
+        if (!service_) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        // A handle used by an already-admitted task belongs to that task's
+        // internal cleanup context. Foreign threads have no runtime TLS and
+        // remain excluded once draining starts. RuntimeScope is established by
+        // both scheduler worker loops before executing admitted tasks.
+        auto admitted = service_->try_admit(true);
+        if (!admitted) {
+            // t still owns and destroys its frame on this error path.
+            return fail(admitted.error());
+        }
+        auto h = t.release();
+        // bind() uses the existing nothrow-allocation/terminate contract. The
+        // admission is published before schedule(), so quiescence cannot pass.
+        h.promise().bind(*admitted, true);
+        service_->finish_admission();
+        h.promise().schedule();
+        return JoinHandle<T>{h};
+    }
+
+    template <typename T>
+    [[nodiscard]] auto spawn_detached(task<T> t) -> status {
+        if (!service_) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        auto admitted = service_->try_admit(true);
+        if (!admitted) {
+            // The still-owned task destroys the rejected frame exactly once.
+            return fail(admitted.error());
+        }
+        auto h = t.release();
+        h.promise().bind(*admitted, true);
+        h.promise().control().detached = true;
+        service_->finish_admission();
+        h.promise().schedule();
+        return {};
+    }
+
+    [[nodiscard]] status shutdown() const noexcept {
+        if (!service_) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        auto context = service_->begin_drain();
+        if (!context) {
+            return fail(context.error());
+        }
+        (*context)->notify_scheduler();
+        return {};
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(service_); }
+
+private:
+    std::shared_ptr<detail::RuntimeService> service_{};
+};
+
+template <Scheduler S>
+[[nodiscard]] auto Runtime<S>::handle() const noexcept -> RuntimeHandle {
+    return RuntimeHandle{context_.service()};
+}
+
+/// TLS spawn retains its original invalid-handle fallback for compatibility.
+/// Use RuntimeHandle::spawn when failure must be reported explicitly.
 template <typename T>
 [[nodiscard]] auto spawn(task<T> t) -> JoinHandle<T> {
     auto h = t.release();
-    h.promise().exec_ = t_executor;
+    if (t_runtime == nullptr) {
+        h.destroy();
+        return {};
+    }
+    auto admitted = t_runtime->try_admit();
+    if (!admitted) {
+        h.destroy();
+        return {};
+    }
+    h.promise().bind(*admitted, true);
+    t_runtime->finish_admission();
     h.promise().schedule();
     return JoinHandle<T>{h};
 }
 
-/// Schedule a task and forget about it. The frame destroys itself on
-/// completion via the promise's reaper.
 template <typename T>
 void detach(task<T> t) {
     auto h = t.release();
-    h.promise().exec_ = t_executor;
-    h.promise().detached_ = true;
+    if (t_runtime == nullptr) {
+        h.destroy();
+        return;
+    }
+    auto admitted = t_runtime->try_admit();
+    if (!admitted) {
+        h.destroy();
+        return;
+    }
+    h.promise().bind(*admitted, true);
+    t_runtime->finish_admission();
+    h.promise().control().detached = true;
     h.promise().schedule();
 }
 
-/// `co_await sleep_for(d)` suspends the current task until the deadline.
+class YieldAwaitable {
+public:
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+
+    template <typename Promise>
+        requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        control_ = &h.promise().control();
+        if (control_->cancellation_pending()) {
+            return false;
+        }
+        h.promise().waker().wake();
+        return true;
+    }
+
+    [[nodiscard]] status await_resume() const noexcept { return control_->cancellation_status(); }
+
+private:
+    detail::TaskControl* control_ = nullptr;
+};
+
+[[nodiscard]] inline auto yield_now() noexcept -> YieldAwaitable { return {}; }
+
 class SleepAwaitable {
 public:
-    explicit SleepAwaitable(std::uint64_t deadline_ns) noexcept : deadline_(deadline_ns) {}
+    explicit SleepAwaitable(std::uint64_t deadline_ns) noexcept : deadline_(deadline_ns) {
+        cancellation_.ctx = this;
+        cancellation_.fn = [](detail::CancellationNode* node) noexcept {
+            auto* self = static_cast<SleepAwaitable*>(node->ctx);
+            const Waker wake = self->entry_.waker;
+            self->cancelled_ = true;
+            self->retire();
+            wake.wake();
+        };
+    }
 
     SleepAwaitable(const SleepAwaitable&) = delete;
     SleepAwaitable& operator=(const SleepAwaitable&) = delete;
@@ -110,26 +446,50 @@ public:
     [[nodiscard]] bool await_ready() const noexcept { return false; }
 
     template <typename Promise>
-        requires PromiseWithWaker<Promise> && PromiseWithExecutor<Promise>
-    void await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
         entry_.deadline_ns = deadline_;
         entry_.waker = h.promise().waker();
-        queue_ = &h.promise().executor()->timers();
-        queue_->push(&entry_);
+        runtime_ = h.promise().runtime();
+        control_ = &h.promise().control();
+        if (!h.promise().cancellation_root().arm(cancellation_)) {
+            cancelled_ = true;
+            return false;
+        }
+        submitted_ = true;
+        runtime_->events().add_timer(&entry_);
+        return true;
     }
 
-    void await_resume() const noexcept {}
+    [[nodiscard]] status await_resume() noexcept {
+        (void)cancellation_.disarm();
+        retire();
+        if (cancelled_) {
+            return fail(std::errc::operation_canceled);
+        }
+        return control_->cancellation_status();
+    }
 
     ~SleepAwaitable() noexcept {
-        if (queue_ != nullptr) {
-            queue_->remove(&entry_);
-        }
+        (void)cancellation_.disarm();
+        retire();
     }
 
 private:
+    void retire() noexcept {
+        if (submitted_) {
+            runtime_->events().remove_timer(&entry_);
+            submitted_ = false;
+        }
+    }
+
     std::uint64_t deadline_;
     TimerEntry entry_{};
-    TimerQueue* queue_ = nullptr;
+    RuntimeContext* runtime_ = nullptr;
+    detail::TaskControl* control_ = nullptr;
+    detail::CancellationNode cancellation_{};
+    bool submitted_ = false;
+    bool cancelled_ = false;
 };
 
 [[nodiscard]] inline auto sleep_for(std::chrono::nanoseconds d) noexcept -> SleepAwaitable {
@@ -145,82 +505,102 @@ namespace detail {
 
 template <typename T>
 struct TimeoutState {
-    std::optional<std::expected<T, error_code>> result{};
-    bool timed_out = false;
-    bool finished = false;
-    Waker parent{};
+    std::atomic<bool> timed_out{false};
     TimerEntry timer{};
-    TimerQueue* queue = nullptr;
+    RuntimeContext* runtime = nullptr;
+    TaskControl* child = nullptr;
+    CancellationNode cancellation{};
+    bool parent_cancelled = false;
 
-    ~TimeoutState() {
-        if (queue != nullptr) {
-            queue->remove(&timer);
+    TimeoutState() noexcept {
+        cancellation.ctx = this;
+        cancellation.fn = [](CancellationNode* node) noexcept {
+            auto* self = static_cast<TimeoutState*>(node->ctx);
+            self->parent_cancelled = true;
+            self->disarm();
+            self->child->cancel();
+        };
+    }
+
+    void disarm() noexcept {
+        if (runtime != nullptr) {
+            runtime->events().remove_timer(&timer);
+            runtime = nullptr;
         }
     }
+
+    void retire() noexcept {
+        (void)cancellation.disarm();
+        disarm();
+    }
+
+    ~TimeoutState() { retire(); }
 };
 
 template <typename T>
 void timeout_on_timer(void* p) noexcept {
     auto* st = static_cast<TimeoutState<T>*>(p);
-    st->timed_out = true;
-    st->parent.wake();
+    st->timed_out.store(true, std::memory_order_release);
+    st->child->cancel();
 }
 
-template <typename T>
-auto timeout_runner(task<T> inner, TimeoutState<T>* st) -> task<void> {
-    st->result.emplace(co_await std::move(inner));
-    st->finished = true;
-    st->parent.wake();
-    co_return {};
-}
-
+// Keep the child owned until the timer callback has also retired. Both normal
+// completion and parent cancellation reuse JoinHandle's registration protocol.
 template <typename T>
 struct TimeoutAwaiter {
     TimeoutState<T>* st;
+    typename JoinHandle<T>::Awaiter join;
 
-    [[nodiscard]] bool await_ready() const noexcept { return st->finished; }
+    [[nodiscard]] bool await_ready() const noexcept { return join.await_ready(); }
 
     template <typename Promise>
-        requires PromiseWithWaker<Promise>
-    void await_suspend(std::coroutine_handle<Promise> h) noexcept {
-        st->parent = h.promise().waker();
+        requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        if (!h.promise().cancellation_root().arm(st->cancellation)) {
+            st->parent_cancelled = true;
+            st->disarm();
+            st->child->cancel();
+        }
+        return join.await_suspend(h);
     }
 
-    void await_resume() const noexcept {}
+    [[nodiscard]] auto await_resume() -> std::expected<T, error_code> {
+        st->retire();
+        return join.await_resume();
+    }
+
+    ~TimeoutAwaiter() { st->retire(); }
 };
 
 } // namespace detail
 
-/// Race `inner` against a deadline. On expiry the inner task is cancelled and
-/// the result is `std::errc::timed_out`; otherwise the inner result is
-/// forwarded unchanged.
 template <typename T>
 auto timeout(std::chrono::nanoseconds d, task<T> inner) -> task<T> {
     detail::TimeoutState<T> st;
-
-    Executor* exec = t_executor;
-    st.timer.deadline_ns = Clock::now_ns() + static_cast<std::uint64_t>(d.count());
-    st.timer.waker = Waker{&st, &detail::timeout_on_timer<T>};
-    st.queue = &exec->timers();
-    st.queue->push(&st.timer);
-
-    auto handle = spawn(detail::timeout_runner<T>(std::move(inner), &st));
-    co_await detail::TimeoutAwaiter<T>{&st};
-
-    if (st.timed_out) {
-        handle.cancel();
-        co_return fail(std::errc::timed_out);
-    }
-    if (!st.result) [[unlikely]] {
+    auto handle = spawn(std::move(inner));
+    if (!handle.valid()) {
         co_return fail(std::errc::state_not_recoverable);
     }
-    if (!*st.result) {
-        co_return std::unexpected<error_code>{st.result->error()};
+    st.child = &handle.handle().promise().control();
+    st.runtime = t_runtime;
+    st.timer.deadline_ns = Clock::now_ns() + static_cast<std::uint64_t>(d.count());
+    st.timer.waker = Waker{&st, &detail::timeout_on_timer<T>};
+    st.runtime->events().add_timer(&st.timer);
+
+    auto result = co_await detail::TimeoutAwaiter<T>{
+        &st, std::move(handle).operator co_await()};
+    if (st.parent_cancelled) {
+        co_return fail(std::errc::operation_canceled);
     }
+    MUXIO_CO_TRY(co_await cancellation_point());
+    if (st.timed_out.load(std::memory_order_acquire)) {
+        co_return fail(std::errc::timed_out);
+    }
+    MUXIO_CO_TRY(result);
     if constexpr (std::is_void_v<T>) {
         co_return {};
     } else {
-        co_return std::move(**st.result);
+        co_return std::move(*result);
     }
 }
 

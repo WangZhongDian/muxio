@@ -42,7 +42,7 @@ static mx::task<std::uint64_t> round_trip(std::size_t rounds, std::uint64_t* tot
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
     }
     while (!server.done()) {
-        co_await mx::sleep_for(std::chrono::microseconds{1});
+        MUXIO_CO_TRY(co_await mx::sleep_for(std::chrono::microseconds{1}));
     }
     co_return received == sent ? 0 : 1;
 }

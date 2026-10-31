@@ -22,20 +22,11 @@ mx::task<void> pingpong(long n, std::coroutine_handle<>* out) {
     co_return {};
 }
 
-// Suspend and immediately re-schedule through the waker + executor.
+// Suspend and immediately re-schedule through the checked yield API.
 // Measures the full "wake -> enqueue -> dequeue -> resume" path.
-struct Yield {
-    [[nodiscard]] bool await_ready() const noexcept { return false; }
-    template <typename P>
-    void await_suspend(std::coroutine_handle<P> h) const noexcept {
-        h.promise().waker().wake();
-    }
-    void await_resume() const noexcept {}
-};
-
 mx::task<void> yield_loop(long n) {
     for (long i = 0; i < n; ++i) {
-        co_await Yield{};
+        MUXIO_CO_TRY(co_await mx::yield_now());
     }
     co_return {};
 }
@@ -60,9 +51,14 @@ int main() {
     }
 
     {
+        mx::RuntimeContext context;
         std::coroutine_handle<> h{};
         auto t = pingpong(N, &h);
         auto handle = t.release();
+        // Raw resumes bypass scheduling, but final_suspend still needs a bound
+        // root control. Keep binding and reclamation outside the timed loop.
+        handle.promise().bind(&context, false);
+        auto& control = handle.promise().control();
         handle.resume();
         const auto t0 = std::chrono::steady_clock::now();
         for (long i = 0; i < N; ++i) {
@@ -71,22 +67,26 @@ int main() {
         const auto t1 = std::chrono::steady_clock::now();
         const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
         std::printf("resume+suspend       : %7.2f ns\n", ns);
-        handle.destroy();
+        const bool succeeded = handle.done() && handle.promise().result_ &&
+                               handle.promise().result_->has_value();
+        // There is no executor tail to publish completion for this raw root.
+        control.finish_completed();
+        control.reclaim_root();
+        if (!succeeded) {
+            return 1;
+        }
     }
 
     {
-        mx::Executor exec;
-        mx::ExecutorScope scope{&exec};
-        auto t = yield_loop(N);
-        auto h = t.release();
-        h.promise().exec_ = &exec;
-        h.promise().schedule();
+        mx::LocalRuntime runtime;
         const auto t0 = std::chrono::steady_clock::now();
-        exec.run_until([&]() noexcept { return h.done(); });
+        auto result = runtime.block_on(yield_loop(N));
         const auto t1 = std::chrono::steady_clock::now();
+        if (!result) {
+            return 1;
+        }
         const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
         std::printf("wake+schedule+resume : %7.2f ns\n", ns);
-        h.destroy();
     }
 
     {

@@ -1,11 +1,10 @@
 #pragma once
 
 #include <cassert>
-#include <coroutine>
 #include <expected>
+#include <mutex>
 #include <utility>
 
-#include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/sync/wait_queue.hpp>
@@ -45,73 +44,139 @@ public:
     Mutex(const Mutex&) = delete;
     Mutex& operator=(const Mutex&) = delete;
 
-    class Awaitable {
+    class Awaitable : public detail::WaitAwaitableBase<Awaitable, Mutex> {
     public:
-        explicit Awaitable(Mutex& mutex) noexcept : mutex_(mutex) {}
+        explicit Awaitable(Mutex& mutex) noexcept : Base(mutex, &Mutex::cancel_waiter) {}
         Awaitable(const Awaitable&) = delete;
         Awaitable& operator=(const Awaitable&) = delete;
 
-        [[nodiscard]] bool await_ready() noexcept {
-            if (mutex_.locked_) {
+        [[nodiscard]] bool try_acquire() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            if (!owner_.try_acquire_locked()) {
                 return false;
             }
-            mutex_.locked_ = true;
+            node_.state = detail::WaitState::acquired;
             return true;
         }
 
-        template <typename Promise>
-            requires PromiseWithWaker<Promise>
-        void await_suspend(std::coroutine_handle<Promise> h) noexcept {
-            node_.waker = h.promise().waker();
-            mutex_.waiters_.push_back(node_);
+        [[nodiscard]] bool begin_registration() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            assert(node_.state == detail::WaitState::idle ||
+                   node_.state == detail::WaitState::acquired);
+            if (node_.state == detail::WaitState::idle) {
+                node_.state = detail::WaitState::registering;
+            }
+            return true;
         }
 
-        void await_resume() const noexcept {}
-
-        ~Awaitable() {
-            if (node_.linked) {
-                mutex_.waiters_.erase(node_);
-                if (node_.granted) {
-                    mutex_.unlock();
-                }
+        [[nodiscard]] bool enqueue_or_acquire() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            if (node_.state == detail::WaitState::cancelled) {
+                return false;
             }
+            // The fast-path authorization survived cancellation registration;
+            // do not acquire or account for the same resource a second time.
+            if (node_.state == detail::WaitState::acquired) {
+                return true;
+            }
+            assert(node_.state == detail::WaitState::registering);
+            if (owner_.try_acquire_locked()) {
+                node_.state = detail::WaitState::acquired;
+                return true;
+            }
+            owner_.waiters_.push_back(node_);
+            node_.state = detail::WaitState::waiting;
+            return false;
+        }
+
+        [[nodiscard]] bool complete() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            if (node_.state != detail::WaitState::acquired &&
+                node_.state != detail::WaitState::granted) {
+                return false;
+            }
+            node_.state = detail::WaitState::completed;
+            return true;
         }
 
     private:
-        Mutex& mutex_;
-        detail::WaitNode node_{};
+        using Base = detail::WaitAwaitableBase<Awaitable, Mutex>;
+        using Base::owner_;
+        using Base::node_;
     };
 
     [[nodiscard]] auto lock() -> task<MutexGuard>;
 
     [[nodiscard]] auto try_lock() noexcept -> expected<MutexGuard> {
-        if (locked_) {
+        std::lock_guard lock{mutex_};
+        if (!try_acquire_locked()) {
             return fail(std::errc::resource_unavailable_try_again);
         }
-        locked_ = true;
         return MutexGuard{*this};
     }
 
     void unlock() noexcept {
-        assert(locked_);
-        if (!waiters_.empty()) {
-            auto& node = waiters_.front();
-            node.granted = true;
-            waiters_.pop_front();
-            node.waker.wake();
-        } else {
-            locked_ = false;
+        detail::WakeTicket waker;
+        {
+            std::lock_guard lock{mutex_};
+            assert(locked_);
+            unlock_locked(waker);
         }
+        waker.wake();
     }
 
 private:
+    friend class Awaitable;
+
+    [[nodiscard]] bool try_acquire_locked() noexcept {
+        if (locked_) {
+            return false;
+        }
+        locked_ = true;
+        return true;
+    }
+
+    void unlock_locked(detail::WakeTicket& waker) noexcept {
+        if (waiters_.empty()) {
+            locked_ = false;
+            return;
+        }
+        auto& node = waiters_.front();
+        assert(node.state == detail::WaitState::waiting);
+        node.state = detail::WaitState::granted;
+        waker.capture(node);
+        waiters_.pop_front();
+    }
+
+    static void cancel_waiter(Mutex& mutex, detail::WaitNode& node) noexcept {
+        detail::WakeTicket waker;
+        {
+            std::lock_guard lock{mutex.mutex_};
+            const auto state = node.state;
+            if (state == detail::WaitState::completed ||
+                state == detail::WaitState::idle ||
+                state == detail::WaitState::cancelled) {
+                return;
+            }
+            node.state = detail::WaitState::cancelled;
+            mutex.waiters_.erase(node);
+            if (state == detail::WaitState::granted ||
+                state == detail::WaitState::acquired) {
+                assert(mutex.locked_);
+                mutex.unlock_locked(waker);
+            }
+        }
+        waker.wake();
+    }
+
+    std::mutex mutex_{};
     bool locked_ = false;
     detail::WaitQueue waiters_{};
 };
 
 inline auto Mutex::lock() -> task<MutexGuard> {
     Awaitable wait{*this};
-    co_await wait;
+    MUXIO_CO_TRY(co_await wait);
     co_return MutexGuard{*this};
 }
 

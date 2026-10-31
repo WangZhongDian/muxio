@@ -1,10 +1,10 @@
 #pragma once
 
 #include <cassert>
-#include <coroutine>
 #include <cstddef>
 #include <expected>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 #include <muxio/core/error.hpp>
@@ -53,76 +53,146 @@ public:
     Semaphore(const Semaphore&) = delete;
     Semaphore& operator=(const Semaphore&) = delete;
 
-    class Awaitable {
+    class Awaitable : public detail::WaitAwaitableBase<Awaitable, Semaphore> {
     public:
-        explicit Awaitable(Semaphore& semaphore) noexcept : semaphore_(semaphore) {}
+        explicit Awaitable(Semaphore& semaphore) noexcept
+            : Base(semaphore, &Semaphore::cancel_waiter) {}
         Awaitable(const Awaitable&) = delete;
         Awaitable& operator=(const Awaitable&) = delete;
 
-        [[nodiscard]] bool await_ready() noexcept {
-            if (semaphore_.available_ == 0) {
+        [[nodiscard]] bool try_acquire() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            if (!owner_.try_acquire_locked()) {
                 return false;
             }
-            --semaphore_.available_;
+            node_.state = detail::WaitState::acquired;
             return true;
         }
 
-        template <typename Promise>
-            requires PromiseWithWaker<Promise>
-        void await_suspend(std::coroutine_handle<Promise> h) noexcept {
-            node_.waker = h.promise().waker();
-            semaphore_.waiters_.push_back(node_);
-        }
-        void await_resume() const noexcept {}
-        ~Awaitable() {
-            if (node_.linked) {
-                semaphore_.waiters_.erase(node_);
-                if (node_.granted) {
-                    semaphore_.release();
-                }
+        [[nodiscard]] bool begin_registration() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            assert(node_.state == detail::WaitState::idle ||
+                   node_.state == detail::WaitState::acquired);
+            if (node_.state == detail::WaitState::idle) {
+                node_.state = detail::WaitState::registering;
             }
+            return true;
+        }
+
+        [[nodiscard]] bool enqueue_or_acquire() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            if (node_.state == detail::WaitState::cancelled) {
+                return false;
+            }
+            // The fast-path authorization survived cancellation registration;
+            // do not acquire or account for the same resource a second time.
+            if (node_.state == detail::WaitState::acquired) {
+                return true;
+            }
+            assert(node_.state == detail::WaitState::registering);
+            if (owner_.try_acquire_locked()) {
+                node_.state = detail::WaitState::acquired;
+                return true;
+            }
+            owner_.waiters_.push_back(node_);
+            node_.state = detail::WaitState::waiting;
+            return false;
+        }
+
+        [[nodiscard]] bool complete() noexcept {
+            std::lock_guard lock{owner_.mutex_};
+            if (node_.state != detail::WaitState::acquired &&
+                node_.state != detail::WaitState::granted) {
+                return false;
+            }
+            node_.state = detail::WaitState::completed;
+            return true;
         }
 
     private:
-        Semaphore& semaphore_;
-        detail::WaitNode node_{};
+        using Base = detail::WaitAwaitableBase<Awaitable, Semaphore>;
+        using Base::node_;
+        using Base::owner_;
     };
 
     [[nodiscard]] auto acquire() -> task<Permit>;
-    [[nodiscard]] std::size_t available() const noexcept { return available_; }
+
+    [[nodiscard]] std::size_t available() const noexcept {
+        std::lock_guard lock{mutex_};
+        return available_;
+    }
 
     [[nodiscard]] auto try_acquire() noexcept -> expected<Permit> {
-        if (available_ == 0) {
+        std::lock_guard lock{mutex_};
+        if (!try_acquire_locked()) {
             return fail(std::errc::resource_unavailable_try_again);
         }
-        --available_;
         return Permit{*this, 1};
     }
 
     void release(std::size_t count = 1) noexcept {
         for (std::size_t i = 0; i < count; ++i) {
-            if (!waiters_.empty()) {
-                auto& node = waiters_.front();
-                node.granted = true;
-                waiters_.pop_front();
-                node.waker.wake();
-            } else {
-                assert(available_ < std::numeric_limits<std::size_t>::max());
-                ++available_;
+            detail::WakeTicket waker;
+            {
+                std::lock_guard lock{mutex_};
+                release_one_locked(waker);
             }
+            waker.wake();
         }
     }
 
 private:
-    friend class Permit;
+    friend class Awaitable;
 
+    [[nodiscard]] bool try_acquire_locked() noexcept {
+        if (available_ == 0) {
+            return false;
+        }
+        --available_;
+        return true;
+    }
+
+    void release_one_locked(detail::WakeTicket& waker) noexcept {
+        if (!waiters_.empty()) {
+            auto& node = waiters_.front();
+            assert(node.state == detail::WaitState::waiting);
+            node.state = detail::WaitState::granted;
+            waker.capture(node);
+            waiters_.pop_front();
+            return;
+        }
+        assert(available_ < std::numeric_limits<std::size_t>::max());
+        ++available_;
+    }
+
+    static void cancel_waiter(Semaphore& semaphore, detail::WaitNode& node) noexcept {
+        detail::WakeTicket waker;
+        {
+            std::lock_guard lock{semaphore.mutex_};
+            const auto state = node.state;
+            if (state == detail::WaitState::completed ||
+                state == detail::WaitState::idle ||
+                state == detail::WaitState::cancelled) {
+                return;
+            }
+            node.state = detail::WaitState::cancelled;
+            semaphore.waiters_.erase(node);
+            if (state == detail::WaitState::granted ||
+                state == detail::WaitState::acquired) {
+                semaphore.release_one_locked(waker);
+            }
+        }
+        waker.wake();
+    }
+
+    mutable std::mutex mutex_{};
     std::size_t available_;
     detail::WaitQueue waiters_{};
 };
 
 inline auto Semaphore::acquire() -> task<Permit> {
     Awaitable wait{*this};
-    co_await wait;
+    MUXIO_CO_TRY(co_await wait);
     co_return Permit{*this, 1};
 }
 

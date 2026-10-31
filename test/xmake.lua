@@ -1,3 +1,11 @@
+target("scheduler_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("scheduler.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_tests("default", {group = "unit"})
+
 target("coro_runtime_test")
     set_kind("binary")
     set_default(false)
@@ -6,13 +14,32 @@ target("coro_runtime_test")
     add_cxflags("-fno-exceptions")
     add_tests("default", {group = "unit"})
 
-target("sync_primitives_test")
+target("scheduler_sanitize_test")
     set_kind("binary")
     set_default(false)
-    add_files("sync_primitives.cpp")
+    add_files("scheduler.cpp")
     add_deps("libmuxio")
-    add_cxflags("-fno-exceptions")
-    add_tests("default", {group = "unit"})
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_tests("sanitize", {group = "sanitize"})
+
+target("coro_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("coro_runtime.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_tests("sanitize", {group = "sanitize"})
+
+target("tcp_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tcp_io.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_tests("sanitize", {group = "sanitize"})
 
 target("tcp_io_test")
     set_kind("binary")
@@ -21,3 +48,204 @@ target("tcp_io_test")
     add_deps("libmuxio")
     add_cxflags("-fno-exceptions")
     add_tests("default", {group = "integration"})
+
+-- Keep this list aligned with the stable --case selectors in sync_concurrency.cpp.
+local sync_cases = {
+    "mutex_exclusion",
+    "mutex_cancel_no_lost_wait",
+    "mutex_fifo_no_lost_wait",
+    "mutex_no_lost_updates",
+    "semaphore_permits_and_cancellation",
+    "semaphore_cancel_grant_race",
+    "rwlock_read_write_exclusion",
+    "rwlock_cancelled_writer_does_not_block_readers",
+    "event_set_reset_and_cancel",
+    "once_complete_abort_and_retry",
+    "lazy_single_initializer",
+    "lazy_failure_retries",
+    "sticky_cancel_sync_cleanup"
+}
+
+local function add_sync_case_tests(group, timeout_ms)
+    for _, scheduler in ipairs({"local", "1", "4"}) do
+        for _, case_name in ipairs(sync_cases) do
+            add_tests(scheduler .. "_" .. case_name, {
+                group = group,
+                runargs = {"--scheduler=" .. scheduler, "--case=" .. case_name},
+                run_timeout = timeout_ms
+            })
+        end
+    end
+end
+
+target("sync_concurrency_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("sync_concurrency.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_sync_case_tests("sync", 60000)
+
+target("sync_concurrency_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("sync_concurrency.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    -- UBSan must fail the process instead of merely printing diagnostics.
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_sync_case_tests("sanitize", 120000)
+
+-- Off by default: unsupported TSan runtimes must not affect ordinary tests.
+option("sync_tsan")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable opt-in ThreadSanitizer sync tests (requires a supported TSan runtime)")
+option_end()
+
+if has_config("sync_tsan") then
+    target("sync_concurrency_tsan_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("sync_concurrency.cpp")
+        add_deps("libmuxio")
+        add_cxflags("-fno-exceptions", "-fsanitize=thread", "-fno-sanitize-recover=thread", "-fno-omit-frame-pointer", "-g")
+        add_ldflags("-fsanitize=thread")
+        add_runenvs("TSAN_OPTIONS", "halt_on_error=1:exitcode=66")
+        add_sync_case_tests("tsan", 120000)
+end
+
+-- Keep this list aligned with the stable --case selectors in channel.cpp.
+local channel_cases = {
+    "send_before_receive",
+    "receive_before_send",
+    "sender_close_drains_then_closed",
+    "receiver_close_rejects_send",
+    "canceled_receive_preserves_message_for_next_recv",
+    "canceled_send_before_start_drops_payload_and_closes",
+    "receive_grant_cancellation_race_returns_exactly_once",
+    "try_full_or_duplicate_and_empty_semantics",
+    "move_only_payload_live_count_exactly_once",
+    "close_send_recv_stress",
+    "foreign_thread_try_send_to_active_Local_receiver"
+}
+
+local function add_channel_case_tests(group, timeout_ms)
+    for _, scheduler in ipairs({"local", "1", "4"}) do
+        for _, case_name in ipairs(channel_cases) do
+            add_tests(scheduler .. "_" .. case_name, {
+                group = group,
+                runargs = {"--scheduler=" .. scheduler, "--case=" .. case_name},
+                run_timeout = timeout_ms
+            })
+        end
+    end
+end
+
+target("channel_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("channel.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_channel_case_tests("channel", 60000)
+
+target("channel_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("channel.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_channel_case_tests("sanitize", 120000)
+
+-- Keep this list aligned with the stable --case selectors in channel_mpsc.cpp.
+local mpsc_channel_cases = {
+    "fifo_buffered_ordering",
+    "try_send_full_and_try_recv_empty",
+    "async_backpressure_queued_senders",
+    "sender_clone_drop_closure_and_drain",
+    "receiver_close_wakes_senders_and_drops_buffered",
+    "canceled_send_before_reservation_preserves_payload",
+    "canceled_receive_before_grant_preserves_message",
+    "receive_grant_cancellation_returns_message_exactly_once",
+    "concurrent_producers_move_only_no_loss_duplication",
+    "sender_fifo_fairness",
+    "foreign_thread_try_send_active_local_receiver",
+    "repeated_close_send_recv_stress",
+    "moved_from_endpoint_errors",
+    "capacity_edge_validation"
+}
+
+local function add_mpsc_channel_case_tests(group, timeout_ms)
+    for _, scheduler in ipairs({"local", "1", "4"}) do
+        for _, case_name in ipairs(mpsc_channel_cases) do
+            add_tests("mpsc_" .. scheduler .. "_" .. case_name, {
+                group = group,
+                runargs = {"--scheduler=" .. scheduler, "--case=" .. case_name},
+                run_timeout = timeout_ms
+            })
+        end
+    end
+end
+
+target("channel_mpsc_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("channel_mpsc.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_mpsc_channel_case_tests("channel", 60000)
+
+target("channel_mpsc_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("channel_mpsc.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_mpsc_channel_case_tests("sanitize", 120000)
+
+target("event_lifecycle_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("event_lifecycle.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_tests("default", {group = "lifecycle", run_timeout = 60000})
+
+target("event_lifecycle_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("event_lifecycle.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
+
+target("runtime_handle_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("runtime_handle.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_tests("default", {group = "lifecycle", run_timeout = 60000})
+
+target("runtime_handle_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("runtime_handle.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_tests("sanitize", {group = "sanitize", run_timeout = 120000})

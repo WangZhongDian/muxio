@@ -10,6 +10,12 @@ using namespace std::chrono_literals;
 namespace mx = muxio;
 namespace net = muxio::io::net;
 
+template <typename T>
+auto run(mx::task<T> t) {
+    mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 4}};
+    return runtime.block_on(std::move(t));
+}
+
 static int g_fail = 0;
 
 #define CHECK(cond)                                                          \
@@ -156,27 +162,27 @@ static mx::task<bool> read_until_preserves_remainder() {
 
 int main() {
     {
-        auto r = mx::block_on(propagate_error());
+        auto r = run(propagate_error());
         CHECK(!r && r.error() == std::make_error_code(std::errc::operation_would_block));
     }
     {
-        auto r = mx::block_on(echo_round_trip());
+        auto r = run(echo_round_trip());
         CHECK_TASK(r);
     }
     {
-        auto r = mx::block_on(peer_close());
+        auto r = run(peer_close());
         CHECK_TASK(r);
     }
     {
-        auto r = mx::block_on(cancelled_accept_does_not_leak());
+        auto r = run(cancelled_accept_does_not_leak());
         CHECK_TASK(r);
     }
     {
-        auto r = mx::block_on(refused_connection());
+        auto r = run(refused_connection());
         CHECK_TASK(r);
     }
     {
-        auto r = mx::block_on(read_until_preserves_remainder());
+        auto r = run(read_until_preserves_remainder());
         CHECK_TASK(r);
     }
     {

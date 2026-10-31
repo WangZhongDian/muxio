@@ -1,0 +1,420 @@
+#include <muxio/muxio.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <system_error>
+#include <utility>
+
+#if defined(__linux__)
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
+
+using namespace std::chrono_literals;
+namespace mx = muxio;
+
+static int failures = 0;
+
+#define CHECK(condition)                                                        \
+    do {                                                                        \
+        if (!(condition)) {                                                     \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,          \
+                         #condition);                                           \
+            ++failures;                                                         \
+        }                                                                       \
+    } while (false)
+
+static void count_wake(void* context) noexcept {
+    static_cast<std::atomic<int>*>(context)->fetch_add(1, std::memory_order_relaxed);
+}
+
+// Deliberately submit outside ReactorScope and remove before any inline poll.
+// The command link must be retired even when its node is about to leave scope.
+static void test_inline_timer_retirement() {
+    mx::EventLoop events;
+    const auto started = events.start(false);
+    CHECK(started);
+    if (!started) {
+        return;
+    }
+    std::atomic<int> wakes{0};
+    for (int iteration = 0; iteration < 64; ++iteration) {
+        {
+            mx::TimerEntry entry;
+            entry.deadline_ns = mx::Clock::now_ns();
+            entry.waker = mx::Waker{&wakes, &count_wake};
+            events.add_timer(&entry);
+            CHECK(!entry.command_done_.load(std::memory_order_acquire));
+            events.remove_timer(&entry);
+            CHECK(entry.command_done_.load(std::memory_order_acquire));
+            CHECK(entry.index == mx::TimerQueue::npos);
+            events.remove_timer(&entry); // Destructor cleanup is idempotent.
+        }
+        CHECK(events.poll_inline());
+        CHECK(wakes.load(std::memory_order_relaxed) == 0);
+    }
+}
+
+#if defined(__linux__)
+static void test_inline_io_retirement() {
+    int sockets[2] = {-1, -1};
+    const int connected = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets);
+    CHECK(connected == 0);
+    if (connected != 0) {
+        return;
+    }
+    mx::EventLoop events;
+    const auto started = events.start(false);
+    CHECK(started);
+    if (started) {
+        std::atomic<int> wakes{0};
+        for (int iteration = 0; iteration < 64; ++iteration) {
+            {
+                mx::IoRegistration registration;
+                registration.read_waker = mx::Waker{&wakes, &count_wake};
+                CHECK(events.submit_io(&registration, sockets[0], mx::IoEvent::readable));
+                CHECK(!registration.command_done_.load(std::memory_order_acquire));
+                events.remove_io(&registration);
+                CHECK(registration.command_done_.load(std::memory_order_acquire));
+                CHECK(!registration.registered);
+                CHECK(!registration.submit_error);
+                events.remove_io(&registration);
+            }
+            // Make a stale registration observable on the next epoll batch.
+            CHECK(::write(sockets[1], "x", 1) == 1);
+            CHECK(events.poll_inline());
+            CHECK(wakes.load(std::memory_order_relaxed) == 0);
+        }
+    }
+    ::close(sockets[0]);
+    ::close(sockets[1]);
+}
+#endif
+
+#if defined(__linux__)
+struct SocketCancellationState {
+    std::atomic<bool> armed{false};
+    std::atomic<int> attempts{0};
+    char byte = 0;
+};
+
+template <mx::Awaiter Awaitable>
+struct ObservedSocket {
+    Awaitable& operation;
+    std::atomic<bool>& armed;
+    [[nodiscard]] bool await_ready() noexcept { return operation.await_ready(); }
+    bool await_suspend(mx::task<std::size_t>::Handle h) noexcept {
+        auto* signal = &armed;
+        const bool suspend = operation.await_suspend(h);
+        signal->store(true, std::memory_order_release);
+        return suspend;
+    }
+    mx::expected<std::size_t> await_resume() noexcept { return operation.await_resume(); }
+};
+
+static mx::task<std::size_t> observed_socket_read(mx::io::net::Socket& socket,
+                                                 SocketCancellationState& state) {
+    auto operation = mx::io::detail::SocketAwaitable{
+        socket.native_handle(), mx::io::detail::SocketOperation::read,
+        [&state](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t> {
+            state.attempts.fetch_add(1, std::memory_order_relaxed);
+            return mx::io::detail::read_socket(fd, &state.byte, 1);
+        }};
+    ObservedSocket observed{operation, state.armed};
+    auto result = co_await observed;
+    MUXIO_CO_TRY(result);
+    co_return *result;
+}
+
+static mx::task<std::size_t> successful_write_wins(mx::io::net::Socket& socket,
+                                                  mx::detail::TaskControl*& control) {
+    auto operation = mx::io::detail::SocketAwaitable{
+        socket.native_handle(), mx::io::detail::SocketOperation::write,
+        [&control](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t> {
+            auto written = mx::io::detail::write_socket(fd, "y", 1);
+            if (written) {
+                control->cancel();
+            }
+            return written;
+        }};
+    auto result = co_await operation;
+    MUXIO_CO_TRY(result);
+    co_return *result;
+}
+
+static mx::task<bool> ready_socket_checkpoint(std::atomic<int>& attempts) {
+    auto operation = mx::io::detail::SocketAwaitable{
+        -1, mx::io::detail::SocketOperation::read,
+        [&attempts](mx::pal::NativeSocket) noexcept -> mx::expected<std::size_t> {
+            attempts.fetch_add(1, std::memory_order_relaxed);
+            return std::size_t{1};
+        }};
+    auto result = co_await operation;
+    co_return !result && result.error() == std::make_error_code(std::errc::operation_canceled);
+}
+
+// LocalRuntime makes cancel-before-start and readiness-before-resume exact,
+// rather than asserting one winner in a nondeterministic syscall race.
+static mx::task<bool> socket_cancellation_checkpoints() {
+    std::atomic<int> attempts{0};
+    auto ready = mx::spawn(ready_socket_checkpoint(attempts));
+    ready.cancel();
+    auto skipped = co_await ready;
+    if (!skipped || !*skipped || attempts.load(std::memory_order_relaxed) != 0) {
+        co_return false;
+    }
+
+    int sockets[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) != 0) {
+        co_return false;
+    }
+    mx::io::net::Socket reader{sockets[0]};
+    mx::io::net::Socket writer{sockets[1]};
+    SocketCancellationState state;
+    auto child = mx::spawn(observed_socket_read(reader, state));
+    while (!state.armed.load(std::memory_order_acquire)) {
+        MUXIO_CO_TRY(co_await mx::yield_now());
+    }
+    const auto sent = ::write(writer.native_handle(), "x", 1);
+    child.cancel();
+    auto cancelled = co_await child;
+    char byte = 0;
+    const auto remaining = ::read(reader.native_handle(), &byte, 1);
+    if (sent != 1 || cancelled ||
+        cancelled.error() != std::make_error_code(std::errc::operation_canceled) ||
+        state.attempts.load(std::memory_order_relaxed) != 1 ||
+        state.byte != 0 || remaining != 1 || byte != 'x') {
+        co_return false;
+    }
+
+    mx::detail::TaskControl* control = nullptr;
+    auto writing = mx::spawn(successful_write_wins(writer, control));
+    control = &writing.handle().promise().control();
+    auto written = co_await writing;
+    byte = 0;
+    if (!written || *written != 1 || ::read(reader.native_handle(), &byte, 1) != 1 || byte != 'y') {
+        co_return false;
+    }
+
+    auto listener = mx::io::net::TcpListener::bind(0);
+    MUXIO_CO_TRY(listener);
+    auto connecting = mx::spawn(mx::io::net::connect(listener->local_endpoint()));
+    connecting.cancel();
+    auto connected = co_await connecting;
+    if (connected || connected.error() != std::make_error_code(std::errc::operation_canceled)) {
+        co_return false;
+    }
+    auto unexpected = mx::io::detail::accept_socket(listener->native_handle());
+    if (unexpected) {
+        ::close(*unexpected);
+        co_return false;
+    }
+    co_return unexpected.error() == std::errc::operation_would_block ||
+              unexpected.error() == std::errc::resource_unavailable_try_again;
+}
+#endif
+
+// A parameter token observes destruction even when explicit abort wins before
+// the child's first resume. Coroutine-body guards cannot observe that case.
+class FrameToken {
+public:
+    explicit FrameToken(std::atomic<int>& destroyed) noexcept : destroyed_(&destroyed) {}
+    FrameToken(FrameToken&& other) noexcept
+        : destroyed_(std::exchange(other.destroyed_, nullptr)) {}
+    FrameToken(const FrameToken&) = delete;
+    FrameToken& operator=(const FrameToken&) = delete;
+    ~FrameToken() {
+        if (destroyed_ != nullptr) {
+            destroyed_->fetch_add(1, std::memory_order_release);
+        }
+    }
+
+private:
+    std::atomic<int>* destroyed_;
+};
+
+struct SleepState {
+    std::atomic<bool> armed{false};
+    std::atomic<bool> resumed{false};
+    std::atomic<int> destroyed{0};
+};
+
+struct ObservedSleep {
+    mx::SleepAwaitable& sleep;
+    std::atomic<bool>& armed;
+
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+    bool await_suspend(mx::task<void>::Handle handle) noexcept {
+        auto* signal = &armed;
+        const bool suspended = sleep.await_suspend(handle);
+        // Publish only after add_timer has completed its queue publication.
+        signal->store(true, std::memory_order_release);
+        return suspended;
+    }
+    mx::status await_resume() noexcept { return sleep.await_resume(); }
+};
+
+static mx::task<void> sleeping_child(FrameToken token, SleepState& state) {
+    (void)token;
+    auto sleep = mx::sleep_for(1h);
+    ObservedSleep observed{sleep, state.armed};
+    MUXIO_CO_TRY(co_await observed);
+    state.resumed.store(true, std::memory_order_release);
+    co_return {};
+}
+
+static mx::task<bool> cancel_sleeping_children() {
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        SleepState state;
+        auto child = mx::spawn(sleeping_child(FrameToken{state.destroyed}, state));
+        while (!state.armed.load(std::memory_order_acquire)) {
+            MUXIO_CO_TRY(co_await mx::yield_now());
+        }
+        child.cancel();
+        auto result = co_await child;
+        if (result || result.error() != std::make_error_code(std::errc::operation_canceled) ||
+            state.resumed.load(std::memory_order_acquire) ||
+            state.destroyed.load(std::memory_order_acquire) != 1) {
+            co_return false;
+        }
+        // Force a later reactor pass after the cancelled frame was reclaimed.
+        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+    }
+    co_return true;
+}
+
+static mx::task<bool> drop_sleeping_children() {
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        SleepState state;
+        {
+            auto child = mx::spawn(sleeping_child(FrameToken{state.destroyed}, state));
+            while (!state.armed.load(std::memory_order_acquire)) {
+                MUXIO_CO_TRY(co_await mx::yield_now());
+            }
+        }
+        while (state.destroyed.load(std::memory_order_acquire) == 0) {
+            MUXIO_CO_TRY(co_await mx::yield_now());
+        }
+        if (state.resumed.load(std::memory_order_acquire) ||
+            state.destroyed.load(std::memory_order_acquire) != 1) {
+            co_return false;
+        }
+        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+    }
+    co_return true;
+}
+
+static mx::task<int> immediate_answer() { co_return 42; }
+
+static mx::task<bool> timeout_completion_and_expiration() {
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        // Fast completion removes the long-lived timeout timer, possibly before
+        // the background reactor has consumed its add command.
+        auto completed = co_await mx::timeout(1h, immediate_answer());
+        if (!completed || *completed != 42) {
+            co_return false;
+        }
+        SleepState state;
+        auto expired = co_await mx::timeout(
+            0ns, sleeping_child(FrameToken{state.destroyed}, state));
+        if (expired || expired.error() != std::make_error_code(std::errc::timed_out) ||
+            state.resumed.load(std::memory_order_acquire) ||
+            state.destroyed.load(std::memory_order_acquire) != 1) {
+            co_return false;
+        }
+        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+    }
+    co_return true;
+}
+
+static mx::task<void> timeout_parent(FrameToken token, SleepState& child_state,
+                                     std::atomic<bool>& resumed) {
+    (void)token;
+    auto result = co_await mx::timeout(
+        1h, sleeping_child(FrameToken{child_state.destroyed}, child_state));
+    resumed.store(true, std::memory_order_release);
+    MUXIO_CO_TRY(result);
+    co_return {};
+}
+
+static mx::task<bool> cancel_timeout_parents() {
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        SleepState child_state;
+        std::atomic<int> parent_destroyed{0};
+        std::atomic<bool> parent_resumed{false};
+        auto parent = mx::spawn(timeout_parent(
+            FrameToken{parent_destroyed}, child_state, parent_resumed));
+        while (!child_state.armed.load(std::memory_order_acquire)) {
+            MUXIO_CO_TRY(co_await mx::yield_now());
+        }
+        parent.cancel();
+        auto result = co_await parent;
+        // Cooperative parent cancellation waits for actual timeout-child exit;
+        // no additional polling may be needed to keep child_state alive.
+        if (result || result.error() != std::make_error_code(std::errc::operation_canceled) ||
+            !parent_resumed.load(std::memory_order_acquire) ||
+            child_state.resumed.load(std::memory_order_acquire) ||
+            parent_destroyed.load(std::memory_order_acquire) != 1 ||
+            child_state.destroyed.load(std::memory_order_acquire) != 1) {
+            co_return false;
+        }
+        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+    }
+    co_return true;
+}
+
+static mx::task<int> short_sleep() {
+    MUXIO_CO_TRY(co_await mx::sleep_for(1ms));
+    co_return 42;
+}
+
+template <mx::Scheduler Scheduler>
+static void test_runtime_reuse(mx::Runtime<Scheduler>& runtime) {
+    for (int repetition = 0; repetition < 4; ++repetition) {
+        auto slept = runtime.block_on(short_sleep());
+        CHECK(slept && *slept == 42);
+        auto cancelled = runtime.block_on(cancel_sleeping_children());
+        CHECK(cancelled && *cancelled);
+        auto dropped = runtime.block_on(drop_sleeping_children());
+        CHECK(dropped && *dropped);
+        auto timed = runtime.block_on(timeout_completion_and_expiration());
+        CHECK(timed && *timed);
+        auto parents = runtime.block_on(cancel_timeout_parents());
+        CHECK(parents && *parents);
+        auto answer = runtime.block_on(immediate_answer());
+        CHECK(answer && *answer == 42);
+    }
+}
+
+int main() {
+    test_inline_timer_retirement();
+#if defined(__linux__)
+    test_inline_io_retirement();
+#endif
+    {
+        mx::LocalRuntime runtime;
+#if defined(__linux__)
+        auto sockets = runtime.block_on(socket_cancellation_checkpoints());
+        CHECK(sockets && *sockets);
+#endif
+        test_runtime_reuse(runtime);
+    }
+    for (std::size_t workers : {1U, 4U}) {
+        mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = workers}};
+        test_runtime_reuse(runtime);
+        // Recreate the reactor and immediately submit timers, covering notify
+        // racing the first wait as well as sequential block_on reuse.
+        for (int repetition = 0; repetition < 16; ++repetition) {
+            mx::DefaultRuntime fresh{mx::WorkStealingOptions{.worker_threads = workers}};
+            auto result = fresh.block_on(short_sleep());
+            CHECK(result && *result == 42);
+        }
+    }
+    if (failures == 0) {
+        std::printf("ALL EVENT LIFECYCLE TESTS PASSED\n");
+        return 0;
+    }
+    std::printf("FAILED (%d)\n", failures);
+    return 1;
+}

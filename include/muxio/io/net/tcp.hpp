@@ -170,6 +170,7 @@ private:
         co_return fail(native.error());
     }
     Socket socket{*native};
+    MUXIO_CO_TRY(co_await cancellation_point());
     auto started = pal::start_connect(socket.native_handle(), endpoint);
     if (!started) {
         co_return fail(started.error());

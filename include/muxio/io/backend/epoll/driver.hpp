@@ -5,8 +5,10 @@
 #include <cstdint>
 #include <expected>
 #include <system_error>
+#include <utility>
 
 #include <ctime>
+#include <sys/eventfd.h>
 #include <sys/epoll.h>
 #include <unistd.h>
 
@@ -22,7 +24,12 @@ enum class IoEvent : std::uint32_t {
 };
 
 struct IoRegistration {
+    std::atomic<IoRegistration*> next_{nullptr};
+    std::atomic<bool> command_done_{true};
+    bool remove_command_ = false;
+    IoEvent command_event_ = IoEvent::readable;
     int fd = -1;
+    error_code submit_error{};
     Waker read_waker{};
     Waker write_waker{};
     bool read_armed = false;
@@ -39,6 +46,9 @@ public:
     EpollDriver& operator=(const EpollDriver&) = delete;
 
     ~EpollDriver() {
+        if (wake_fd_ >= 0) {
+            ::close(wake_fd_);
+        }
         if (fd_ >= 0) {
             ::close(fd_);
         }
@@ -48,8 +58,36 @@ public:
         if (fd_ >= 0) {
             return {};
         }
+        wake_fd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (wake_fd_ < 0) {
+            return fail(pal::last_error());
+        }
         fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-        return fd_ >= 0 ? status{} : fail(pal::last_error());
+        if (fd_ < 0) {
+            const error_code error = pal::last_error();
+            ::close(wake_fd_);
+            wake_fd_ = -1;
+            return fail(error);
+        }
+        epoll_event event{};
+        event.events = EPOLLIN;
+        event.data.ptr = nullptr;
+        if (::epoll_ctl(fd_, EPOLL_CTL_ADD, wake_fd_, &event) < 0) {
+            const error_code error = pal::last_error();
+            ::close(fd_);
+            ::close(wake_fd_);
+            fd_ = wake_fd_ = -1;
+            return fail(error);
+        }
+        return {};
+    }
+
+    void notify() noexcept {
+        if (wake_fd_ >= 0) {
+            const std::uint64_t value = 1;
+            const ssize_t ignored = ::write(wake_fd_, &value, sizeof(value));
+            (void)ignored;
+        }
     }
 
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
@@ -126,7 +164,13 @@ public:
         }
         for (int i = 0; i < n; ++i) {
             auto* r = static_cast<IoRegistration*>(events_[i].data.ptr);
-            if (r == nullptr || !r->registered) {
+            if (r == nullptr) {
+                std::uint64_t value = 0;
+                while (::read(wake_fd_, &value, sizeof(value)) > 0) {
+                }
+                continue;
+            }
+            if (!r->registered) {
                 continue;
             }
             const std::uint32_t ready = events_[i].events;
@@ -142,10 +186,12 @@ public:
                 return result;
             }
             if ((ready & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0) {
-                r->read_waker.wake();
+                auto waker = std::exchange(r->read_waker, Waker{});
+                waker.wake();
             }
             if ((ready & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0) {
-                r->write_waker.wake();
+                auto waker = std::exchange(r->write_waker, Waker{});
+                waker.wake();
             }
         }
         return {};
@@ -173,6 +219,7 @@ private:
 
     static constexpr int max_events = 64;
     int fd_ = -1;
+    int wake_fd_ = -1;
     std::size_t waiters_ = 0;
     epoll_event events_[max_events]{};
 };

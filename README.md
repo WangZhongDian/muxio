@@ -1,97 +1,217 @@
 # Muxio
 
-A dependency-free, header-only C++23 async runtime. Stackless coroutines,
-completion-oriented I/O, and a design that keeps the hot path free of
-allocations, locks and unnecessary syscalls.
+Dependency-free, header-only C++23 asynchronous runtime built on stackless
+coroutines. Intrusive scheduling keeps task wakeups allocation-free.
 
-## Status
+## Scheduler architecture
 
-**M2 complete** — coroutine core + single-threaded executor + timers + epoll TCP.
+`Runtime<Scheduler>` owns task lifetime and event services. The scheduler policy
+owns queues, worker threads, work distribution and idle wakeups. Coroutine types
+are independent of the selected policy.
 
-| Deliverable | State |
-| --- | --- |
-| `task<T>` (lazy, symmetric transfer) | done |
-| `Waker` (16-byte POD) | done |
-| Single-thread executor + intrusive run queue | done |
-| Timer queue (indexed min-heap, O(log n) cancel) | done |
-| `block_on` / `spawn` / `detach` | done |
-| `sleep_for` / `sleep_until` / `timeout` | done |
-| Linux epoll driver integrated with the idle executor | done |
-| Nonblocking TCP bind / accept / connect | done |
-| `read` / `read_exactly` / `write_all` / `read_until` | done |
-| `std::expected`-based error handling, no exceptions | done |
-| Concepts for every template boundary | done |
+```text
+task<T> / Waker
+       |
+RuntimeContext                 stable, type-erased task boundary
+       |
+Runtime<Scheduler>             lifetime, configuration, event services
+       |
+       +-- LocalScheduler      calling-thread FIFO and inline reactor
+       |
+       +-- WorkStealingScheduler
+       |      per-worker bounded Chase-Lev deques
+       |      lock-free global injection queue
+       |      local LIFO with fairness slots, remote FIFO stealing
+       |
+       +-- user Scheduler      custom queues and execution policy
 
-Not yet implemented: multi-core work stealing, io_uring, arena
-frame allocation, structured concurrency, channels, mutexes, cancellation
-tokens, Windows.
-
-## Design decisions
-
-* **C++23, no exceptions.** Every fallible operation returns
-  `std::expected<T, std::error_code>`. The library is built with
-  `-fno-exceptions`; `MUXIO_CO_TRY` short-circuits error propagation.
-* **`std::expected` / `std::optional` / `std::error_code`** instead of custom
-  result types. `task<T>`'s result is `std::expected<T, error_code>`.
-* **Concepts everywhere.** `Awaiter`, `Awaitable`, `PromiseWithWaker`,
-  `PromiseWithExecutor`, `Scheduler` constrain every template boundary, so
-  misuse produces a readable constraint failure instead of a template avalanche.
-* **Lazy tasks.** `initial_suspend` is `suspend_always`; nothing runs until the
-  task is awaited or spawned.
-* **Symmetric transfer.** `final_suspend` tail-resumes the continuation, so the
-  "child finished → parent continues" path never touches the scheduler.
-* **Intrusive scheduling.** The promise *is* a `Runnable`; waking a task is a
-  pointer push onto the run queue. No allocation, no virtual dispatch.
-* **Detached tasks** enqueue a `Reaper` (also embedded in the frame) instead of
-  destroying themselves from inside `final_suspend`.
-
-## Layout
-
+EventLoop                      sole owner of timers and the I/O driver
+                               lock-free, allocation-free command submission
 ```
-include/muxio/
-  core/   config.hpp error.hpp waker.hpp clock.hpp runnable.hpp concepts.hpp
-  sched/  timer.hpp executor.hpp
-  io/     backend.hpp net/{endpoint,socket,tcp}.hpp
-          backend/epoll/{driver,socket}.hpp backend/posix_socket.hpp
-  pal/    socket.hpp posix/socket.hpp
-  coro/   task.hpp
-  api/    runtime.hpp
-  muxio.hpp
-test/     xmake.lua coro_runtime.cpp tcp_io.cpp
-bench/    bench_poll.cpp bench_io.cpp
+
+`LocalScheduler` runs tasks, timers and I/O on the thread calling `block_on`;
+its ready queue is FIFO and it creates no worker or reactor thread. Foreign
+threads use a separate MPSC submission/wake lane and eventfd notification, never
+the owner-only local queue, so cross-thread wakes and external submissions are
+supported while the runtime is active.
+
+The default is cooperative M:N work stealing. `worker_threads = 0` selects
+`std::thread::hardware_concurrency()`, falling back to one worker when the value
+cannot be detected. This count includes the caller as worker zero; other workers
+are spawned for the duration of `run`, and a separate reactor thread handles
+timers and I/O. Owners normally pop local work LIFO for locality, but every 16
+turns include separate injection-queue and oldest-local-work slots so busy
+producers or repeatedly yielding tasks cannot starve peers. Thieves steal FIFO.
+
+C++ stackless coroutines suspend cooperatively. The runtime does not preempt a
+CPU loop that never reaches a suspension point. Use a checked yield to cooperate:
+
+```cpp
+MUXIO_CO_TRY(co_await muxio::yield_now());
 ```
 
 ## Usage
+
+Default multi-core runtime:
 
 ```cpp
 #include <muxio/muxio.hpp>
 
 muxio::task<int> fetch() {
-    co_await muxio::sleep_for(std::chrono::milliseconds{10});
+    MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{10}));
     co_return 42;
 }
 
 int main() {
-    auto r = muxio::block_on(fetch());   // std::expected<int, std::error_code>
-    if (!r) return 1;
-    return *r == 42 ? 0 : 1;
+    auto result = muxio::block_on(fetch());
+    if (!result) return 1;
+    return *result == 42 ? 0 : 1;
 }
 ```
 
-Error propagation:
+Configured worker count:
 
 ```cpp
-muxio::task<int> pipeline() {
-    auto a = co_await step_one();
-    MUXIO_CO_TRY(a);          // co_return muxio::fail(a.error()) on failure
-    co_return *a + 1;
-}
+muxio::DefaultRuntime runtime{
+    muxio::WorkStealingOptions{
+        .worker_threads = 4,
+        .local_queue_capacity = 256,
+    }
+};
+auto result = runtime.block_on(fetch());
 ```
 
-`task<void>` reports success with `co_return {};` and failure with
-`co_return muxio::fail(ec);`.
+Explicit single-thread execution:
+
+```cpp
+muxio::LocalRuntime runtime;
+auto result = runtime.block_on(fetch()); // no worker or reactor thread
+```
+
+A custom policy satisfies `Scheduler` by providing `schedule(Runnable*)`,
+`run(RuntimeContext&)`, and a `background_events` boolean. It is selected when
+the Runtime is created, not changed while tasks are running:
+
+```cpp
+struct MyScheduler : muxio::LocalScheduler {};
+muxio::Runtime<MyScheduler> runtime;
+auto result = runtime.block_on(fetch());
+```
+
+A Runtime is reusable for sequential `block_on` calls, but is not concurrently
+callable: do not run concurrent `block_on` calls or destroy a Runtime while
+`block_on` is active. `block_on` finishes at per-call quiescence, after all
+accepted tasks—including detached work—and their scheduled cleanup have drained.
+It leaves no persistent workers. This is not a general structured-concurrency
+scope: root completion does not automatically cancel children, and detached
+children must not retain references to root-scope state that has already been
+destroyed.
+
+## Tasks, joining, and runtime boundaries
+
+- `task<T>` is lazy and move-only; `co_await task<T>` produces
+  `std::expected<T, std::error_code>`.
+- `spawn(task)` returns a move-only `JoinHandle<T>`; `detach(task)` relinquishes
+  join ownership without cancelling the task.
+- Both `co_await handle` and `co_await std::move(handle)` consume the handle.
+  Awaiting an already completed handle still returns its stored result or error;
+  `done()` is only a completion query, and `cancel()` after completion is a no-op.
+- Dropping a `JoinHandle` or its awaiter requests cooperative cancellation and
+  orphans the child. Runtime tracking continues until that child actually exits.
+- `abort()` is the explicit abrupt alternative: it requests frame teardown
+  without resuming the body for cooperative cleanup. Frame destructors still
+  run, but this is unsafe for user state that requires orderly cleanup.
+
+The free `spawn` and `detach` functions retain the TLS compatibility behavior:
+outside an active runtime context, or when admission is rejected, they silently
+destroy the supplied task and `spawn` returns an invalid handle.
+
+`runtime.handle()` returns a copyable, type-erased `RuntimeHandle`. Its
+`spawn(task)` and `spawn_detached(task)` are the fallible external admission
+APIs, usable while an active `block_on` is running. A default/empty handle, an
+inactive runtime between runs, or a stopped/destroyed runtime rejects submission
+with `std::errc::operation_not_permitted`. Foreign submissions rejected during
+shutdown/draining return `std::errc::operation_canceled`.
+
+`Runtime::shutdown()` and `RuntimeHandle::shutdown()` stop new foreign admission
+but let accepted work finish, including nested and detached cleanup submitted
+by already-admitted runtime tasks during draining. The next `block_on` reopens
+a reusable Runtime. Handles retain only a shared admission controller, not the
+scheduler or event services; dereferencing a handle never keeps those services
+alive, and calls after Runtime destruction fail without accessing them.
+
+`task<void>` success is `co_return {};`; failure is
+`co_return muxio::fail(ec);`. Propagate errors with `MUXIO_CO_TRY(result)`.
+
+## Cooperative cancellation and timeout
+
+`JoinHandle::cancel()` publishes a sticky task-local request; it does not throw
+or forcibly resume arbitrary code. Built-in timer, yield, synchronization, and
+socket checkpoints roll back their pending operation, resume the coroutine, and
+return `std::errc::operation_canceled`. The body then decides whether to handle
+the error, perform cleanup, or propagate it. A handled cancellation does not
+overwrite a child's eventual successful result.
+
+`sleep_for`, `sleep_until`, `yield_now`, and `cancellation_point()` all await to
+`muxio::status`; check or propagate that result rather than discarding it.
+
+`co_await cancellation_shield()` returns a move-only, task-local RAII mask. It
+can remain alive across asynchronous cleanup, allowing built-in operations to
+complete despite the sticky request. Dropping the last mask re-enables delivery;
+it does not clear the request. Use an explicit checkpoint after cleanup when
+cancellation should be observed:
+
+```cpp
+{
+    auto shield = co_await muxio::cancellation_shield();
+    MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{1}));
+}
+MUXIO_CO_TRY(co_await muxio::cancellation_point());
+```
+
+Joining is also a cancellation barrier: cancelling a parent requests child
+cancellation and waits for actual child exit before resuming the parent.
+Likewise, `timeout(duration, inner)` cancels and joins `inner` on expiration, and
+only then returns `std::errc::timed_out`. Parent cancellation waits for the same
+cleanup and returns `operation_canceled`. A CPU loop, blocking call, or custom
+awaiter that never observes cancellation is uncooperative: it can delay join,
+timeout, and `block_on` indefinitely.
+
+## Synchronization
+
+`muxio::sync` provides:
+
+- `Mutex`: fair FIFO, non-recursive asynchronous locking and `try_lock`, with
+  move-only RAII `MutexGuard`.
+- `Semaphore`: counting permits, asynchronous single-permit acquisition,
+  `try_acquire`, and `release(count)`, with RAII `Permit`.
+- `RwLock`: writer-preferring asynchronous read/write locking and nonblocking
+  try-variants, with RAII `ReadGuard` and `WriteGuard`.
+- `Event`: manual-reset `set`/`reset` and cancellable waits for current waiters.
+- `OnceFlag`: one-shot initialization coordination through
+  `claim`/`wait`/`complete`/`abort`; a successful claimant must finish or abort
+  its attempt. Cancelling a waiter does not cancel the initializer.
+- `Lazy<T>`: one asynchronous initializer at a time, permanent caching of
+  success, and retry after failure or cancellation. Results are
+  `std::reference_wrapper<T>`; `Lazy<void>` is not supported.
+
+Primitive state, notification, and waiter cancellation are internally
+synchronized for multi-worker use. Awaitable cancellation rolls back queued or
+granted authorization and reports `operation_canceled`. On Local, foreign
+notifications use the runtime's external MPSC/eventfd lane while it is active.
+
+Primitives are non-copyable and non-movable and must outlive every awaiter,
+guard, permit, and concurrent operation referring to them. Guards and permits
+release on destruction. References returned by `Lazy` must not outlive the
+`Lazy`; access to the referenced value does not synchronize subsequent mutation
+of `T`.
 
 ## TCP networking
+
+`muxio::io::net` provides nonblocking TCP bind/accept/connect and asynchronous
+read/write helpers. Linux uses epoll. The EventLoop exclusively owns its driver
+and timer heap; registration and cancellation travel through intrusive MPSC
+commands. The scheduler hot path does not take an I/O mutex.
 
 ```cpp
 muxio::task<void> client() {
@@ -99,62 +219,57 @@ muxio::task<void> client() {
     MUXIO_CO_TRY(connected);
     auto sent = co_await connected->write_all("hello\n");
     MUXIO_CO_TRY(sent);
-    auto reply = co_await connected->read_until('\n');
-    MUXIO_CO_TRY(reply);
     co_return {};
 }
 ```
 
-Networking lives in `muxio::io::net`: `TcpStream`, `TcpListener`, `Endpoint`,
-`Socket`, and `connect`. Public TCP code includes no operating-system socket
-headers. `io/backend.hpp` selects the completion backend; `pal/socket.hpp`
-selects native socket creation, ownership, addressing and error conversion.
-A new IOCP backend supplies the same `submit_read/write/accept/connect`
-operations and driver interface without changing network call sites.
+The current networking backend supports numeric IPv4 `host:port` endpoints.
+DNS, IPv6, io_uring and other platforms are separate milestones. The epoll
+backend currently permits only one outstanding asynchronous operation per file
+descriptor; concurrent operations on one stream or listener, including a read
+and a write, are not supported.
 
-`TcpListener::bind(0)` binds an ephemeral loopback port; `local_port()` returns
-the selected port. `accept()` produces a move-only `TcpStream`. `read()` returns
-zero for EOF; `read_exactly()` and `read_until()` report an error on premature
-EOF. `write_all()` retries short writes until the entire buffer is sent.
+## Layout
 
-The current backend is Linux-only and uses numeric IPv4 `host:port` endpoints. DNS resolution,
-IPv6, multi-core I/O and io_uring are later milestones. The executor is
-single-threaded; TCP objects and their awaitables must not be used concurrently
-from multiple threads.
+```text
+include/muxio/
+  core/     error, clock, waker, Runnable, concepts
+  runtime/  RuntimeContext, execution context, EventLoop
+  sched/    LocalScheduler, WorkStealingScheduler, queues, timers
+  coro/     task and atomic task execution protocol
+  api/      Runtime, block_on, spawn, timers, timeout
+  io/       networking and platform I/O backends
+  pal/      native socket ownership and system calls
+  sync/     cancellation-aware synchronization primitives
+test/       scheduler, coroutine, synchronization, lifecycle and TCP tests
+bench/      bounded coroutine scheduling and I/O benchmarks
+```
 
-## Build
+## Build and verification
 
-Requires GCC 13+ (or clang with libc++). clang + libstdc++ cannot provide
-`std::expected` because libstdc++ gates it on `__cpp_concepts >= 202002L`.
+C++23, GCC 13 or newer, and `-fno-exceptions` are required. Clang requires
+libc++; clang with libstdc++ is not supported. Use xmake:
 
 ```sh
+xmake f -m release -y
+xmake build -v
 xmake test -v
 xmake run muxio_bench
 xmake run muxio_bench_io
 ```
 
-Or directly:
+The test configuration includes scheduler, coroutine/cancellation/timeout,
+synchronization (Local, one-worker, and four-worker), lifecycle, and TCP cases,
+with ASan/UBSan variants. Optional ThreadSanitizer synchronization tests are
+enabled at configure time:
 
 ```sh
-g++ -std=c++23 -Iinclude -fno-exceptions -O2 test/coro_runtime.cpp -o test_m1 && ./test_m1
-g++ -std=c++23 -Iinclude -fno-exceptions -O2 bench/bench_poll.cpp -o bench_poll && ./bench_poll
+xmake f -m release -y --sync_tsan=y
+xmake build -v
+xmake test -v
 ```
 
-## Benchmarks (GCC 13, -O2, x86_64)
-
-| Path | Cost |
-| --- | --- |
-| baseline indirect call | ~0.7 ns |
-| resume + suspend | ~1.4 ns |
-| wake + schedule + resume | ~3.5 ns |
-| frame create + destroy (malloc) | ~7.8 ns |
-
-Frame allocation is the obvious next target: the M4 arena replaces the
-`operator new` path to push this under 20 ns.
-
-## Known limitations
-
-* Single-threaded executor only; no work stealing yet.
-* Linux epoll only; io_uring and other platform drivers land in later milestones.
-* `timeout` cancels via frame destruction; a general cancellation token is M5.
-* Coroutine frame allocation still goes through the global allocator.
+A TSan runtime or environment startup failure is not a passing test; use a
+supported TSan toolchain/runtime or leave `sync_tsan` disabled. Benchmarks run
+bounded workloads, and the TCP benchmark keeps its listener alive until the
+server child has completed.

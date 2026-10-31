@@ -4,6 +4,7 @@
 #include <coroutine>
 #include <expected>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -23,7 +24,10 @@ concept AsyncInitializer = requires(F&& factory, Args&&... args) {
 
 /// Shared, lazily initialized value. Exactly one factory runs at a time;
 /// successful values are cached forever, while errors permit a later retry.
-/// Lazy and all awaiting tasks must belong to the same executor.
+/// Cooperative cancellation unwinds the initializer's claim on return of an
+/// operation error. An abruptly aborted initializer releases its claim during
+/// frame teardown. Returned references do not synchronize mutations of T and
+/// cannot outlive this Lazy.
 template <typename T>
 class Lazy {
 public:
@@ -38,6 +42,7 @@ public:
     [[nodiscard]] bool running() const noexcept { return once_.running(); }
 
     [[nodiscard]] auto get() noexcept -> expected<Reference> {
+        std::lock_guard lock{value_mutex_};
         if (!value_) {
             return fail(std::errc::operation_in_progress);
         }
@@ -45,17 +50,23 @@ public:
     }
 
     [[nodiscard]] auto get() const noexcept -> expected<std::reference_wrapper<const T>> {
+        std::lock_guard lock{value_mutex_};
         if (!value_) {
             return fail(std::errc::operation_in_progress);
         }
         return std::reference_wrapper<const T>{*value_};
     }
 
+    // Own the closure in the lazy coroutine frame before initial_suspend.
+    // A forwarding reference here would dangle for temporary factories. An
+    // explicit std::ref still delegates the referent's lifetime to the caller.
     template <AsyncInitializer<> Factory>
-    [[nodiscard]] auto get_or_init(Factory&& factory) -> task<Reference> {
+    [[nodiscard]] auto get_or_init(Factory factory) -> task<Reference> {
+        MUXIO_CO_TRY(co_await cancellation_point());
         while (!initialized()) {
+            MUXIO_CO_TRY(co_await cancellation_point());
             if (!once_.claim()) {
-                co_await once_.wait();
+                MUXIO_CO_TRY(co_await once_.wait());
                 continue;
             }
 
@@ -69,10 +80,17 @@ public:
                 guard.disarm();
                 co_return fail(result.error());
             }
+            // The factory may have handled a cancellation error itself. Do not
+            // publish a value while this unmasked operation is still cancelled;
+            // ClaimGuard aborts exactly once on the early return.
+            MUXIO_CO_TRY(co_await cancellation_point());
             if constexpr (std::is_void_v<T>) {
                 static_assert(!std::is_void_v<T>, "Lazy<void> is not supported");
             } else {
-                value_.emplace(std::move(*result));
+                {
+                    std::lock_guard lock{value_mutex_};
+                    value_.emplace(std::move(*result));
+                }
             }
             once_.complete();
             guard.disarm();
@@ -99,6 +117,7 @@ private:
     };
 
     OnceFlag once_{};
+    mutable std::mutex value_mutex_{};
     std::optional<T> value_{};
 };
 
