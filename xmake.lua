@@ -11,6 +11,7 @@ target("libmuxio")
     add_cxflags("-fno-exceptions")
 
 includes("test/xmake.lua")
+includes("examples/xmake.lua")
 
 target("muxio_bench_io")
     set_kind("binary")

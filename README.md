@@ -98,6 +98,22 @@ muxio::Runtime<MyScheduler> runtime;
 auto result = runtime.block_on(fetch());
 ```
 
+## Examples
+
+The `examples/` directory contains short, standalone demonstrations of the
+public API. Each file focuses on one feature and prints the important steps;
+they intentionally avoid the stress loops, race orchestration, and exhaustive
+assertions used by `test/`.
+
+Build one example by target name, for example:
+
+```sh
+xmake build example_task_basics
+xmake run example_task_basics
+```
+
+See [`examples/README.md`](examples/README.md) for the complete index.
+
 A Runtime is reusable for sequential `block_on` calls, but is not concurrently
 callable: do not run concurrent `block_on` calls or destroy a Runtime while
 `block_on` is active. `block_on` finishes at per-call quiescence, after all
