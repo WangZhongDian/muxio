@@ -1,57 +1,106 @@
 #include <muxio/muxio.hpp>
 
 #include <array>
+#include <csignal>
+#include <cstddef>
 #include <cstdio>
-#include <string_view>
+#include <string>
+#include <utility>
 
 namespace mx = muxio;
 namespace net = muxio::io::net;
 
-mx::task<mx::status<mx::error_code>> echo_server(const net::TcpListener& listener) {
-    auto accepted = co_await listener.accept();
-    MUXIO_CO_TRY(accepted);
-    auto stream = std::move(*accepted);
+namespace {
 
-    std::array<char, 5> request{};
-    MUXIO_CO_TRY(co_await stream.read_exactly(request.data(), request.size()));
-    if (std::string_view{request.data(), request.size()} != "hello") {
-        co_return mx::fail(std::errc::protocol_error);
+constexpr std::size_t echo_buffer_size = 4096;
+
+void print_endpoint(const net::Endpoint& endpoint) {
+    const auto& address = endpoint.address();
+    std::printf("%u.%u.%u.%u:%u", static_cast<unsigned>(address[0]),
+                static_cast<unsigned>(address[1]), static_cast<unsigned>(address[2]),
+                static_cast<unsigned>(address[3]), static_cast<unsigned>(endpoint.port()));
+}
+
+} // namespace
+
+/// Echo every byte back until the client closes its side. A stream is owned by
+/// exactly one coroutine and each step awaits before the next starts, so the
+/// descriptor never has two backend operations in flight.
+mx::task<mx::status<mx::error_code>> echo_connection(std::size_t id,
+                                                     net::TcpStream stream) {
+    std::array<char, echo_buffer_size> buffer{};
+    std::size_t echoed = 0;
+    while (true) {
+        auto received = co_await stream.read(buffer.data(), buffer.size());
+        if (!received) {
+            std::printf("connection %zu: read failed: %s\n", id,
+                        received.error().message().c_str());
+            co_return mx::fail(received.error());
+        }
+        if (*received == 0) {
+            std::printf("connection %zu closed after %zu bytes\n", id, echoed);
+            co_return mx::status<mx::error_code>{};
+        }
+        auto written = co_await stream.write_all(buffer.data(), *received);
+        if (!written) {
+            std::printf("connection %zu: write failed: %s\n", id,
+                        written.error().message().c_str());
+            co_return mx::fail(written.error());
+        }
+        echoed += *written;
     }
-    MUXIO_CO_TRY(co_await stream.write_all("hello back"));
-    co_return mx::status<mx::error_code>{};
 }
 
-mx::task<mx::status<mx::error_code>> demo() {
-    auto bound = net::TcpListener::bind(0);
+/// Accept forever: every connection becomes an independent detached handler.
+mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
+    auto bound = net::TcpListener::bind(endpoint);
     MUXIO_CO_TRY(bound);
-    auto listener = std::move(*bound);
-    auto server = mx::spawn(echo_server(listener));
-    MUXIO_CO_TRY(server);
+    net::TcpListener listener = std::move(*bound);
 
-    auto connected = co_await net::connect(listener.local_endpoint());
-    MUXIO_CO_TRY(connected);
-    auto client = std::move(*connected);
-    MUXIO_CO_TRY(co_await client.write_all("hello"));
+    std::printf("echo server listening on ");
+    print_endpoint(listener.local_endpoint());
+    std::printf(" (Ctrl-C to stop)\n");
 
-    std::array<char, 10> response{};
-    MUXIO_CO_TRY(co_await client.read_exactly(response.data(), response.size()));
-    std::printf("echo response: %.*s\n", static_cast<int>(response.size()), response.data());
+    std::size_t next_id = 0;
+    while (true) {
+        auto accepted = co_await listener.accept();
+        MUXIO_CO_TRY(accepted);
 
-    auto server_result = co_await std::move(*server);
-    MUXIO_CO_TRY(server_result);
-    MUXIO_CO_TRY(*server_result);
-    co_return mx::status<mx::error_code>{};
+        const std::size_t id = ++next_id;
+        std::printf("connection %zu accepted\n", id);
+        MUXIO_CO_TRY(mx::detach(echo_connection(id, std::move(*accepted))));
+    }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // Keep server logs visible when stdout is a pipe or a file.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    // An abruptly closed peer must not terminate the server. The writes go
+    // through ::write, so ignoring SIGPIPE surfaces the case as an EPIPE error.
+    std::signal(SIGPIPE, SIG_IGN);
+
+    net::Endpoint endpoint = net::Endpoint::loopback(8080);
+    if (argc > 2) {
+        std::fprintf(stderr, "usage: %s [host:port]\n", argv[0]);
+        return 2;
+    }
+    if (argc == 2) {
+        auto parsed = net::Endpoint::parse(argv[1]);
+        if (!parsed) {
+            std::fprintf(stderr, "invalid endpoint: %s\n", argv[1]);
+            return 2;
+        }
+        endpoint = *parsed;
+    }
+
     mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
-    auto result = runtime.block_on(demo());
+    auto result = runtime.block_on(serve(endpoint));
     if (!result) {
-        std::printf("TCP runtime error: %s\n", result.error().message().c_str());
+        std::printf("runtime error: %s\n", result.error().message().c_str());
         return 1;
     }
     if (!*result) {
-        std::printf("TCP error: %s\n", result->error().message().c_str());
+        std::printf("echo server error: %s\n", result->error().message().c_str());
         return 1;
     }
     return 0;

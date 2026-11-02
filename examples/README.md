@@ -19,11 +19,21 @@ Build all examples with:
 xmake build example_*
 ```
 
-The TCP example requires Linux and uses the numeric IPv4/epoll backend:
+The TCP example is a long-running echo server on the numeric IPv4/epoll backend
+(Linux only). It keeps accepting connections until interrupted:
 
 ```sh
-xmake run example_tcp_echo
+xmake run example_tcp_echo                 # listens on 127.0.0.1:8080
+xmake run example_tcp_echo 127.0.0.1:9000  # or an explicit host:port
 ```
+
+From another terminal, connect to it; every byte is echoed back:
+
+```sh
+nc 127.0.0.1 8080
+```
+
+Press Ctrl-C in the server terminal to stop it.
 
 ## Index
 
@@ -39,7 +49,7 @@ xmake run example_tcp_echo
 | `example_once_and_lazy.cpp` | One-time initialization and lazy caching |
 | `example_oneshot_channel.cpp` | A single-value channel |
 | `example_mpsc_channel.cpp` | Bounded multi-producer channel and backpressure |
-| `example_tcp_echo.cpp` | TCP bind, connect, accept, read, and write |
+| `example_tcp_echo.cpp` | A long-running TCP echo server: bind, accept loop, and detached per-connection echo |
 | `example_custom_awaitable.cpp` | A public-API awaiter awakened by another thread |
 | `example_custom_scheduler.cpp` | Supplying a scheduler policy to `Runtime` |
 
