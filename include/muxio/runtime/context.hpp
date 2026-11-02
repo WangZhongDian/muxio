@@ -31,7 +31,7 @@ public:
     RuntimeService(const RuntimeService&) = delete;
     RuntimeService& operator=(const RuntimeService&) = delete;
 
-    [[nodiscard]] status activate(RuntimeContext* context) noexcept {
+    [[nodiscard]] status<error_code> activate(RuntimeContext* context) noexcept {
         std::lock_guard lock{mutex_};
         if (closed_ || context_ != context || state_ != State::stopped) {
             return fail(std::errc::operation_not_permitted);
@@ -47,7 +47,7 @@ public:
         }
     }
 
-    [[nodiscard]] expected<RuntimeContext*> try_admit(bool nested = false) noexcept {
+    [[nodiscard]] expected<RuntimeContext*, error_code> try_admit(bool nested = false) noexcept {
         std::lock_guard lock{mutex_};
         if (closed_ || context_ == nullptr || state_ == State::stopped) {
             return fail(std::errc::operation_not_permitted);
@@ -72,7 +72,7 @@ public:
     }
 
 
-    [[nodiscard]] expected<RuntimeContext*> begin_drain() noexcept {
+    [[nodiscard]] expected<RuntimeContext*, error_code> begin_drain() noexcept {
         std::lock_guard lock{mutex_};
         if (closed_ || context_ == nullptr || state_ == State::stopped) {
             return fail(std::errc::operation_not_permitted);
@@ -141,18 +141,18 @@ public:
         return service_;
     }
 
-    [[nodiscard]] status activate() noexcept { return service_->activate(this); }
+    [[nodiscard]] status<error_code> activate() noexcept { return service_->activate(this); }
     void deactivate() noexcept { service_->deactivate(this); }
     void close() noexcept {
         service_->close();
         notify_external();
     }
 
-    [[nodiscard]] expected<RuntimeContext*> try_admit() noexcept {
+    [[nodiscard]] expected<RuntimeContext*, error_code> try_admit() noexcept {
         return service_->try_admit(true);
     }
 
-    [[nodiscard]] status shutdown() noexcept {
+    [[nodiscard]] status<error_code> shutdown() noexcept {
         auto context = service_->begin_drain();
         if (!context) {
             return fail(context.error());

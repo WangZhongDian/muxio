@@ -9,7 +9,7 @@ namespace mx = muxio;
 namespace net = muxio::io::net;
 using Clock = std::chrono::steady_clock;
 
-static mx::task<void> echo_server(const net::TcpListener& listener, std::size_t rounds) {
+static mx::task<mx::status<mx::error_code>> echo_server(const net::TcpListener& listener, std::size_t rounds) {
     auto accepted = co_await listener.accept();
     MUXIO_CO_TRY(accepted);
     char byte;
@@ -19,14 +19,15 @@ static mx::task<void> echo_server(const net::TcpListener& listener, std::size_t 
         auto sent = co_await accepted->write_all(&byte, 1);
         MUXIO_CO_TRY(sent);
     }
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
-static mx::task<std::uint64_t> round_trip(std::size_t rounds, std::uint64_t* total_ns) {
+static mx::task<mx::status<mx::error_code>> round_trip(std::size_t rounds, std::uint64_t* total_ns) {
     auto bound = net::TcpListener::bind(0);
     MUXIO_CO_TRY(bound);
     auto listener = std::move(*bound);
     auto server = mx::spawn(echo_server(listener, rounds));
+    MUXIO_CO_TRY(server);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     MUXIO_CO_TRY(connected);
@@ -41,10 +42,16 @@ static mx::task<std::uint64_t> round_trip(std::size_t rounds, std::uint64_t* tot
         *total_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
     }
-    while (!server.done()) {
+    while (!server->done()) {
         MUXIO_CO_TRY(co_await mx::sleep_for(std::chrono::microseconds{1}));
     }
-    co_return received == sent ? 0 : 1;
+    auto server_result = co_await std::move(*server);
+    MUXIO_CO_TRY(server_result);
+    MUXIO_CO_TRY(*server_result);
+    if (received != sent) {
+        co_return mx::fail(std::errc::protocol_error);
+    }
+    co_return mx::status<mx::error_code>{};
 }
 
 int main() {
@@ -52,8 +59,12 @@ int main() {
     constexpr std::size_t rounds = 2048;
     std::uint64_t total_ns = 0;
     auto r = mx::block_on(round_trip(warmup + rounds, &total_ns));
-    if (!r || *r != 0) {
-        std::printf("I/O benchmark failed\n");
+    if (!r) {
+        std::printf("I/O benchmark runtime failed: %s\n", r.error().message().c_str());
+        return 1;
+    }
+    if (!*r) {
+        std::printf("I/O benchmark failed: %s\n", r->error().message().c_str());
         return 1;
     }
     std::printf("TCP 1-byte round trip: %.0f ns (%zu samples)\n",

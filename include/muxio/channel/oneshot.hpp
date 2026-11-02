@@ -36,7 +36,7 @@ struct Pair {
 } // namespace oneshot
 
 template <ChannelValue T>
-[[nodiscard]] auto make_oneshot() noexcept -> expected<oneshot::Pair<T>>;
+[[nodiscard]] auto make_oneshot() noexcept -> std::expected<oneshot::Pair<T>, std::error_code>;
 
 namespace detail {
 
@@ -376,7 +376,7 @@ public:
         op.node.state = WaitState::completed;
     }
 
-    [[nodiscard]] status close_sender() noexcept {
+    [[nodiscard]] std::expected<void, std::error_code> close_sender() noexcept {
         WakeTicket wake;
         {
             std::lock_guard lock{mutex_};
@@ -390,7 +390,7 @@ public:
         return {};
     }
 
-    [[nodiscard]] status close_receiver() noexcept {
+    [[nodiscard]] std::expected<void, std::error_code> close_receiver() noexcept {
         WakeTicket wake;
         bool discard = false;
         {
@@ -435,20 +435,20 @@ public:
         return {};
     }
 
-    [[nodiscard]] expected<T> try_receive() noexcept {
+    [[nodiscard]] std::expected<T, std::error_code> try_receive() noexcept {
         {
             std::lock_guard lock{mutex_};
             if (receiver_op_ != nullptr || direct_receive_active_) {
-                return fail(std::errc::operation_in_progress);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_in_progress)};
             }
             if (!receiver_present_) {
-                return fail(make_error_code(channel_errc::closed));
+                return std::unexpected<error_code>{make_error_code(channel_errc::closed)};
             }
             if (slot_kind_ != Slot::published) {
                 if (producer_closed_) {
-                    return fail(make_error_code(channel_errc::closed));
+                    return std::unexpected<error_code>{make_error_code(channel_errc::closed)};
                 }
-                return fail(std::errc::resource_unavailable_try_again);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::resource_unavailable_try_again)};
             }
             direct_receive_active_ = true;
             slot_kind_ = Slot::granted;
@@ -463,7 +463,7 @@ public:
             direct_receive_active_ = false;
         }
         auto* value = std::launder(reinterpret_cast<T*>(temporary));
-        expected<T> result{std::move(*value)};
+        std::expected<T, std::error_code> result{std::move(*value)};
         value->~T();
         return result;
     }
@@ -665,28 +665,28 @@ public:
             }
         }
 
-        [[nodiscard]] status await_resume() noexcept {
+        [[nodiscard]] std::expected<void, std::error_code> await_resume() noexcept {
             this->finish_wait();
             return result();
         }
 
     private:
-        [[nodiscard]] status result() const noexcept {
+        [[nodiscard]] std::expected<void, std::error_code> result() const noexcept {
             switch (op_.completion) {
             case Completion::success:
                 return {};
             case Completion::cancelled:
-                return fail(std::errc::operation_canceled);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_canceled)};
             case Completion::closed:
-                return fail(make_error_code(channel_errc::closed));
+                return std::unexpected<error_code>{make_error_code(channel_errc::closed)};
             case Completion::in_progress:
-                return fail(std::errc::operation_in_progress);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_in_progress)};
             case Completion::not_permitted:
-                return fail(std::errc::operation_not_permitted);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
             case Completion::none:
                 break;
             }
-            return fail(std::errc::state_not_recoverable);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::state_not_recoverable)};
         }
 
         Operation op_{};
@@ -713,9 +713,9 @@ public:
 
     template <typename U>
         requires channel::detail::ChannelValueFrom<T, U>
-    [[nodiscard]] status try_send(U&& value) noexcept {
+    [[nodiscard]] std::expected<void, std::error_code> try_send(U&& value) noexcept {
         if (state_ == nullptr) {
-            return fail(std::errc::operation_not_permitted);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
         typename State::SendOperation op;
         if (!state_->reserve_send(op, false)) {
@@ -730,16 +730,16 @@ public:
         return send_result(op.completion);
     }
 
-    [[nodiscard]] status close() noexcept {
+    [[nodiscard]] std::expected<void, std::error_code> close() noexcept {
         if (state_ == nullptr) {
-            return fail(std::errc::operation_not_permitted);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
         return state_->close_sender();
     }
 
 private:
     template <ChannelValue U>
-    friend auto ::muxio::channel::make_oneshot() noexcept -> expected<oneshot::Pair<U>>;
+    friend auto ::muxio::channel::make_oneshot() noexcept -> std::expected<oneshot::Pair<U>, std::error_code>;
 
     explicit Sender(State* state) noexcept : state_(state) {}
 
@@ -750,18 +750,18 @@ private:
         }
     }
 
-    [[nodiscard]] static status send_result(typename State::Completion completion) noexcept {
+    [[nodiscard]] static std::expected<void, std::error_code> send_result(typename State::Completion completion) noexcept {
         switch (completion) {
         case State::Completion::success:
             return {};
         case State::Completion::closed:
-            return fail(make_error_code(channel_errc::closed));
+            return std::unexpected<error_code>{make_error_code(channel_errc::closed)};
         case State::Completion::in_progress:
-            return fail(std::errc::operation_in_progress);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::operation_in_progress)};
         case State::Completion::cancelled:
-            return fail(std::errc::operation_canceled);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::operation_canceled)};
         default:
-            return fail(std::errc::state_not_recoverable);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::state_not_recoverable)};
         }
     }
 
@@ -826,10 +826,10 @@ public:
             }
         }
 
-        [[nodiscard]] expected<T> await_resume() noexcept {
+        [[nodiscard]] std::expected<T, std::error_code> await_resume() noexcept {
             this->finish_wait();
             if (op_.completion == Completion::success) {
-                expected<T> result{std::move(op_.payload.value)};
+                std::expected<T, std::error_code> result{std::move(op_.payload.value)};
                 if (this->state() != nullptr) {
                     this->state()->complete_receive(op_);
                 }
@@ -843,18 +843,18 @@ public:
         }
 
     private:
-        [[nodiscard]] expected<T> error_result() const noexcept {
+        [[nodiscard]] std::expected<T, std::error_code> error_result() const noexcept {
             switch (op_.completion) {
             case Completion::cancelled:
-                return fail(std::errc::operation_canceled);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_canceled)};
             case Completion::closed:
-                return fail(make_error_code(channel_errc::closed));
+                return std::unexpected<error_code>{make_error_code(channel_errc::closed)};
             case Completion::in_progress:
-                return fail(std::errc::operation_in_progress);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_in_progress)};
             case Completion::not_permitted:
-                return fail(std::errc::operation_not_permitted);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
             default:
-                return fail(std::errc::state_not_recoverable);
+                return std::unexpected<error_code>{std::make_error_code(std::errc::state_not_recoverable)};
             }
         }
 
@@ -878,23 +878,23 @@ public:
         return ReceiveAwaitable{state_};
     }
 
-    [[nodiscard]] expected<T> try_recv() noexcept {
+    [[nodiscard]] std::expected<T, std::error_code> try_recv() noexcept {
         if (state_ == nullptr) {
-            return fail(std::errc::operation_not_permitted);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
         return state_->try_receive();
     }
 
-    [[nodiscard]] status close() noexcept {
+    [[nodiscard]] std::expected<void, std::error_code> close() noexcept {
         if (state_ == nullptr) {
-            return fail(std::errc::operation_not_permitted);
+            return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
         return state_->close_receiver();
     }
 
 private:
     template <ChannelValue U>
-    friend auto ::muxio::channel::make_oneshot() noexcept -> expected<oneshot::Pair<U>>;
+    friend auto ::muxio::channel::make_oneshot() noexcept -> std::expected<oneshot::Pair<U>, std::error_code>;
 
     explicit Receiver(State* state) noexcept : state_(state) {}
 
@@ -912,11 +912,11 @@ private:
 
 /// The only allocation in a oneshot channel is this shared intrusive state.
 template <ChannelValue T>
-[[nodiscard]] auto make_oneshot() noexcept -> expected<oneshot::Pair<T>> {
+[[nodiscard]] auto make_oneshot() noexcept -> std::expected<oneshot::Pair<T>, std::error_code> {
     using State = detail::OneshotState<T>;
     auto* state = new (std::nothrow) State{};
     if (state == nullptr) {
-        return fail(std::errc::not_enough_memory);
+        return std::unexpected<error_code>{std::make_error_code(std::errc::not_enough_memory)};
     }
     return oneshot::Pair<T>{oneshot::Sender<T>{state}, oneshot::Receiver<T>{state}};
 }

@@ -30,20 +30,23 @@ static int g_fail = 0;
         if (!(r)) {                                                          \
             std::printf("TASK ERROR line %d: %s\n", __LINE__,                \
                         (r).error().message().c_str());                      \
-        }                                                                    \
-        CHECK((r).has_value() && *(r));                                       \
+        } else if (!*(r)) {                                                   \
+            std::printf("TASK RESULT ERROR line %d: %s\n", __LINE__,          \
+                        (r)->error().message().c_str());                      \
+        }                                                                      \
+        CHECK((r).has_value() && *(r) && (r)->has_value() && **(r));           \
     } while (0)
 
-static mx::task<void> fail_step() {
+static mx::task<mx::expected<void, mx::error_code>> fail_step() {
     co_return mx::fail(std::errc::operation_would_block);
 }
-static mx::task<bool> propagate_error() {
+static mx::task<mx::expected<bool, mx::error_code>> propagate_error() {
     auto r = co_await fail_step();
     MUXIO_CO_TRY(r);
     co_return true;
 }
 
-static mx::task<void> echo_server(const net::TcpListener& listener, std::string payload) {
+static mx::task<mx::status<mx::error_code>> echo_server(const net::TcpListener& listener, std::string payload) {
     auto accepted = co_await listener.accept();
     MUXIO_CO_TRY(accepted);
     net::TcpStream stream = std::move(*accepted);
@@ -58,7 +61,7 @@ static mx::task<void> echo_server(const net::TcpListener& listener, std::string 
     co_return {};
 }
 
-static mx::task<bool> echo_round_trip() {
+static mx::task<mx::expected<bool, mx::error_code>> echo_round_trip() {
     auto bound = net::TcpListener::bind(0);
     MUXIO_CO_TRY(bound);
     net::TcpListener listener = std::move(*bound);
@@ -66,7 +69,9 @@ static mx::task<bool> echo_round_trip() {
     for (std::size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<char>(i * 31);
     }
-    auto server = mx::spawn(echo_server(listener, payload));
+    auto server_result = mx::spawn(echo_server(listener, payload));
+    MUXIO_CO_TRY(server_result);
+    auto server = std::move(*server_result);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     MUXIO_CO_TRY(connected);
@@ -90,7 +95,7 @@ static mx::task<bool> echo_round_trip() {
     co_return server.done() && received == payload;
 }
 
-static mx::task<void> eof_server(const net::TcpListener& listener, bool* eof) {
+static mx::task<mx::status<mx::error_code>> eof_server(const net::TcpListener& listener, bool* eof) {
     auto accepted = co_await listener.accept();
     MUXIO_CO_TRY(accepted);
     char byte;
@@ -100,12 +105,14 @@ static mx::task<void> eof_server(const net::TcpListener& listener, bool* eof) {
     co_return {};
 }
 
-static mx::task<bool> peer_close() {
+static mx::task<mx::expected<bool, mx::error_code>> peer_close() {
     auto bound = net::TcpListener::bind(0);
     MUXIO_CO_TRY(bound);
     net::TcpListener listener = std::move(*bound);
     bool eof = false;
-    auto server = mx::spawn(eof_server(listener, &eof));
+    auto server_result = mx::spawn(eof_server(listener, &eof));
+    MUXIO_CO_TRY(server_result);
+    auto server = std::move(*server_result);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     MUXIO_CO_TRY(connected);
@@ -116,7 +123,7 @@ static mx::task<bool> peer_close() {
     co_return eof;
 }
 
-static mx::task<bool> cancelled_accept_does_not_leak() {
+static mx::task<mx::expected<bool, mx::error_code>> cancelled_accept_does_not_leak() {
     auto bound = net::TcpListener::bind(0);
     MUXIO_CO_TRY(bound);
     net::TcpListener listener = std::move(*bound);
@@ -124,7 +131,9 @@ static mx::task<bool> cancelled_accept_does_not_leak() {
     if (expired || expired.error() != std::make_error_code(std::errc::timed_out)) {
         co_return false;
     }
-    auto pending = mx::spawn(listener.accept());
+    auto pending_result = mx::spawn(listener.accept());
+    MUXIO_CO_TRY(pending_result);
+    auto pending = std::move(*pending_result);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     MUXIO_CO_TRY(connected);
@@ -134,7 +143,7 @@ static mx::task<bool> cancelled_accept_does_not_leak() {
     co_return pending.done();
 }
 
-static mx::task<bool> refused_connection() {
+static mx::task<mx::expected<bool, mx::error_code>> refused_connection() {
     auto bound = net::TcpListener::bind(0);
     MUXIO_CO_TRY(bound);
     const std::uint16_t port = bound->local_port();
@@ -143,7 +152,7 @@ static mx::task<bool> refused_connection() {
     co_return !connected && connected.error() == std::make_error_code(std::errc::connection_refused);
 }
 
-static mx::task<bool> read_until_preserves_remainder() {
+static mx::task<mx::expected<bool, mx::error_code>> read_until_preserves_remainder() {
     auto bound = net::TcpListener::bind(0);
     MUXIO_CO_TRY(bound);
     net::TcpListener listener = std::move(*bound);
@@ -163,7 +172,7 @@ static mx::task<bool> read_until_preserves_remainder() {
 int main() {
     {
         auto r = run(propagate_error());
-        CHECK(!r && r.error() == std::make_error_code(std::errc::operation_would_block));
+        CHECK(r && !*r && r->error() == std::make_error_code(std::errc::operation_would_block));
     }
     {
         auto r = run(echo_round_trip());

@@ -5,7 +5,7 @@
 
 namespace mx = muxio;
 
-mx::task<void> demo() {
+mx::task<mx::status<mx::error_code>> demo() {
     auto made = mx::channel::make_oneshot<std::string>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
@@ -19,11 +19,11 @@ mx::task<void> demo() {
     if (!closed) {
         std::printf("channel finished: %s\n", closed.error().message().c_str());
     }
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
 int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo());
-    return result ? 0 : 1;
+    return result && *result ? 0 : 1;
 }

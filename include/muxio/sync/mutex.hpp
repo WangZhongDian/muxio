@@ -105,9 +105,9 @@ public:
         using Base::node_;
     };
 
-    [[nodiscard]] auto lock() -> task<MutexGuard>;
+    [[nodiscard]] auto lock() -> task<expected<MutexGuard, error_code>>;
 
-    [[nodiscard]] auto try_lock() noexcept -> expected<MutexGuard> {
+    [[nodiscard]] auto try_lock() noexcept -> expected<MutexGuard, error_code> {
         std::lock_guard lock{mutex_};
         if (!try_acquire_locked()) {
             return fail(std::errc::resource_unavailable_try_again);
@@ -174,10 +174,10 @@ private:
     detail::WaitQueue waiters_{};
 };
 
-inline auto Mutex::lock() -> task<MutexGuard> {
+inline auto Mutex::lock() -> task<expected<MutexGuard, error_code>> {
     Awaitable wait{*this};
     MUXIO_CO_TRY(co_await wait);
-    co_return MutexGuard{*this};
+    co_return expected<MutexGuard, error_code>{MutexGuard{*this}};
 }
 
 inline void MutexGuard::reset() noexcept {

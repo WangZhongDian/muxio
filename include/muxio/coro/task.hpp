@@ -8,11 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <expected>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <type_traits>
+#include <variant>
 #include <utility>
 
 #include <muxio/core/concepts.hpp>
@@ -24,7 +24,7 @@
 
 namespace muxio {
 
-template <typename T>
+template <TaskValue T>
 class task;
 
 namespace detail {
@@ -86,7 +86,7 @@ struct TaskControl : Runnable, CancellationState {
     void* completion_ctx = nullptr;
     std::atomic<std::uint8_t> state{0};
     // An aborted outcome only. A cooperative request preserves the body's
-    // actual expected<T> result, including success after handling cancellation.
+    // actual result, including success after handling cancellation.
     std::atomic<bool> cancelled{false};
     std::atomic<bool> root_done{false};
     bool detached = false;
@@ -127,8 +127,9 @@ struct TaskControl : Runnable, CancellationState {
     }
 
     [[nodiscard]] bool cancellation_pending() const noexcept { return pending(); }
-    [[nodiscard]] status cancellation_status() const noexcept {
-        return pending() ? status{fail(std::errc::operation_canceled)} : status{};
+    [[nodiscard]] status<error_code> cancellation_status() const noexcept {
+        return pending() ? status<error_code>{fail(std::errc::operation_canceled)}
+                         : status<error_code>{};
     }
 
     void finish_task() noexcept {
@@ -264,13 +265,26 @@ struct TaskControl : Runnable, CancellationState {
     }
 };
 
-template <typename Derived, typename T>
-struct TaskPromiseBase {
+template <TaskValue T>
+struct TaskResultStorage {
+    std::optional<T> result_{};
+
+    [[nodiscard]] bool has_result() const noexcept { return result_.has_value(); }
+};
+
+template <>
+struct TaskResultStorage<void> {
+    bool result_ = false;
+
+    [[nodiscard]] bool has_result() const noexcept { return result_; }
+};
+
+template <TaskPromiseType Derived, TaskValue T>
+struct TaskPromiseBase : TaskResultStorage<T> {
     using Handle = std::coroutine_handle<Derived>;
-    using result_type = std::expected<T, error_code>;
+    using result_type = T;
 
     std::coroutine_handle<> continuation_{};
-    std::optional<result_type> result_{};
     TaskControl* control_ = nullptr;
     CancellationState* cancellation_root_ = nullptr;
 
@@ -417,7 +431,9 @@ public:
         control_ = &h.promise().control();
         return false;
     }
-    [[nodiscard]] status await_resume() const noexcept { return control_->cancellation_status(); }
+    [[nodiscard]] status<error_code> await_resume() const noexcept {
+        return control_->cancellation_status();
+    }
 
 private:
     detail::TaskControl* control_ = nullptr;
@@ -476,35 +492,46 @@ private:
 
 [[nodiscard]] inline auto cancellation_shield() noexcept -> CancellationShieldAwaitable { return {}; }
 
-template <typename T>
+template <TaskValue T>
 struct TaskPromise : detail::TaskPromiseBase<TaskPromise<T>, T> {
     using Base = detail::TaskPromiseBase<TaskPromise<T>, T>;
     using Base::Base;
-    void return_value(T v) { this->result_.emplace(std::move(v)); }
-    void return_value(std::unexpected<error_code> e) {
-        this->result_.emplace(std::unexpected<error_code>{std::move(e)});
+    // Keep the ordinary value path source-compatible, including `co_return {}`
+    // for expected<void, E>. The deleted overload below prevents an
+    // unexpected<E2> from silently selecting this converting overload.
+    void return_value(T value) { this->result_.emplace(std::move(value)); }
+
+    template <typename U>
+        requires TaskReturnValue<T, U>
+    void return_value(U&& value) {
+        this->result_.emplace(std::forward<U>(value));
     }
+
+    template <typename U>
+        requires ((UnexpectedValue<U> && !MatchingResultError<T, U>) ||
+                  (ExpectedResult<T> && ExpectedResult<U> &&
+                   !std::same_as<std::remove_cvref_t<T>, std::remove_cvref_t<U>>))
+    void return_value(U&&) = delete;
 };
 
 template <>
 struct TaskPromise<void> : detail::TaskPromiseBase<TaskPromise<void>, void> {
     using Base = detail::TaskPromiseBase<TaskPromise<void>, void>;
     using Base::Base;
-    void return_value(std::expected<void, error_code> v) {
-        this->result_.emplace(std::move(v));
-    }
-    void return_value(std::unexpected<error_code> e) {
-        this->result_.emplace(std::unexpected<error_code>{std::move(e)});
-    }
+
+    // `task<void>` has no business-result channel. `co_return {};` is the
+    // only successful completion form; errors must be represented explicitly
+    // by task<expected<T, E>> or another value-bearing task type.
+    void return_value(std::monostate) noexcept { this->result_ = true; }
 };
 
-template <typename T>
+template <TaskValue T>
 class task {
 public:
     using promise_type = TaskPromise<T>;
     using Handle = std::coroutine_handle<promise_type>;
     using value_type = T;
-    using result_type = std::expected<T, error_code>;
+    using result_type = T;
 
     task() noexcept = default;
     explicit task(Handle h) noexcept : h_(h) {}
@@ -549,14 +576,18 @@ public:
             return h_;
         }
 
-        [[nodiscard]] result_type await_resume() {
-            if (h_ == nullptr || !h_.promise().result_) [[unlikely]] {
-                return std::unexpected<error_code>{
-                    std::make_error_code(std::errc::state_not_recoverable)};
+        [[nodiscard]] decltype(auto) await_resume() {
+            if (h_ == nullptr || !h_.promise().has_result()) [[unlikely]] {
+                std::terminate();
             }
-            result_type result = std::move(*h_.promise().result_);
-            std::exchange(h_, {}).destroy();
-            return result;
+            if constexpr (std::is_void_v<T>) {
+                std::exchange(h_, {}).destroy();
+                return;
+            } else {
+                result_type result = std::move(*h_.promise().result_);
+                std::exchange(h_, {}).destroy();
+                return result;
+            }
         }
 
     private:

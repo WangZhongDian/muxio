@@ -104,20 +104,20 @@ struct ObservedSocket {
     Awaitable& operation;
     std::atomic<bool>& armed;
     [[nodiscard]] bool await_ready() noexcept { return operation.await_ready(); }
-    bool await_suspend(mx::task<std::size_t>::Handle h) noexcept {
+    bool await_suspend(mx::task<mx::expected<std::size_t, mx::error_code>>::Handle h) noexcept {
         auto* signal = &armed;
         const bool suspend = operation.await_suspend(h);
         signal->store(true, std::memory_order_release);
         return suspend;
     }
-    mx::expected<std::size_t> await_resume() noexcept { return operation.await_resume(); }
+    mx::expected<std::size_t, mx::error_code> await_resume() noexcept { return operation.await_resume(); }
 };
 
-static mx::task<std::size_t> observed_socket_read(mx::io::net::Socket& socket,
-                                                 SocketCancellationState& state) {
+static mx::task<mx::expected<std::size_t, mx::error_code>> observed_socket_read(mx::io::net::Socket& socket,
+                                                               SocketCancellationState& state) {
     auto operation = mx::io::detail::SocketAwaitable{
         socket.native_handle(), mx::io::detail::SocketOperation::read,
-        [&state](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t> {
+        [&state](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t, mx::error_code> {
             state.attempts.fetch_add(1, std::memory_order_relaxed);
             return mx::io::detail::read_socket(fd, &state.byte, 1);
         }};
@@ -127,11 +127,11 @@ static mx::task<std::size_t> observed_socket_read(mx::io::net::Socket& socket,
     co_return *result;
 }
 
-static mx::task<std::size_t> successful_write_wins(mx::io::net::Socket& socket,
-                                                  mx::detail::TaskControl*& control) {
+static mx::task<mx::expected<std::size_t, mx::error_code>> successful_write_wins(mx::io::net::Socket& socket,
+                                                                mx::detail::TaskControl*& control) {
     auto operation = mx::io::detail::SocketAwaitable{
         socket.native_handle(), mx::io::detail::SocketOperation::write,
-        [&control](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t> {
+        [&control](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t, mx::error_code> {
             auto written = mx::io::detail::write_socket(fd, "y", 1);
             if (written) {
                 control->cancel();
@@ -143,10 +143,10 @@ static mx::task<std::size_t> successful_write_wins(mx::io::net::Socket& socket,
     co_return *result;
 }
 
-static mx::task<bool> ready_socket_checkpoint(std::atomic<int>& attempts) {
+static mx::task<mx::expected<bool, mx::error_code>> ready_socket_checkpoint(std::atomic<int>& attempts) {
     auto operation = mx::io::detail::SocketAwaitable{
         -1, mx::io::detail::SocketOperation::read,
-        [&attempts](mx::pal::NativeSocket) noexcept -> mx::expected<std::size_t> {
+        [&attempts](mx::pal::NativeSocket) noexcept -> mx::expected<std::size_t, mx::error_code> {
             attempts.fetch_add(1, std::memory_order_relaxed);
             return std::size_t{1};
         }};
@@ -156,9 +156,13 @@ static mx::task<bool> ready_socket_checkpoint(std::atomic<int>& attempts) {
 
 // LocalRuntime makes cancel-before-start and readiness-before-resume exact,
 // rather than asserting one winner in a nondeterministic syscall race.
-static mx::task<bool> socket_cancellation_checkpoints() {
+static mx::task<mx::expected<bool, mx::error_code>> socket_cancellation_checkpoints() {
     std::atomic<int> attempts{0};
-    auto ready = mx::spawn(ready_socket_checkpoint(attempts));
+    auto ready_spawned = mx::spawn(ready_socket_checkpoint(attempts));
+    if (!ready_spawned) {
+        co_return false;
+    }
+    auto ready = std::move(*ready_spawned);
     ready.cancel();
     auto skipped = co_await ready;
     if (!skipped || !*skipped || attempts.load(std::memory_order_relaxed) != 0) {
@@ -172,7 +176,11 @@ static mx::task<bool> socket_cancellation_checkpoints() {
     mx::io::net::Socket reader{sockets[0]};
     mx::io::net::Socket writer{sockets[1]};
     SocketCancellationState state;
-    auto child = mx::spawn(observed_socket_read(reader, state));
+    auto child_spawned = mx::spawn(observed_socket_read(reader, state));
+    if (!child_spawned) {
+        co_return false;
+    }
+    auto child = std::move(*child_spawned);
     while (!state.armed.load(std::memory_order_acquire)) {
         MUXIO_CO_TRY(co_await mx::yield_now());
     }
@@ -189,7 +197,11 @@ static mx::task<bool> socket_cancellation_checkpoints() {
     }
 
     mx::detail::TaskControl* control = nullptr;
-    auto writing = mx::spawn(successful_write_wins(writer, control));
+    auto writing_spawned = mx::spawn(successful_write_wins(writer, control));
+    if (!writing_spawned) {
+        co_return false;
+    }
+    auto writing = std::move(*writing_spawned);
     control = &writing.handle().promise().control();
     auto written = co_await writing;
     byte = 0;
@@ -199,7 +211,11 @@ static mx::task<bool> socket_cancellation_checkpoints() {
 
     auto listener = mx::io::net::TcpListener::bind(0);
     MUXIO_CO_TRY(listener);
-    auto connecting = mx::spawn(mx::io::net::connect(listener->local_endpoint()));
+    auto connecting_spawned = mx::spawn(mx::io::net::connect(listener->local_endpoint()));
+    if (!connecting_spawned) {
+        co_return false;
+    }
+    auto connecting = std::move(*connecting_spawned);
     connecting.cancel();
     auto connected = co_await connecting;
     if (connected || connected.error() != std::make_error_code(std::errc::operation_canceled)) {
@@ -245,17 +261,17 @@ struct ObservedSleep {
     std::atomic<bool>& armed;
 
     [[nodiscard]] bool await_ready() const noexcept { return false; }
-    bool await_suspend(mx::task<void>::Handle handle) noexcept {
+    bool await_suspend(mx::task<mx::status<mx::error_code>>::Handle handle) noexcept {
         auto* signal = &armed;
         const bool suspended = sleep.await_suspend(handle);
         // Publish only after add_timer has completed its queue publication.
         signal->store(true, std::memory_order_release);
         return suspended;
     }
-    mx::status await_resume() noexcept { return sleep.await_resume(); }
+    mx::status<mx::error_code> await_resume() noexcept { return sleep.await_resume(); }
 };
 
-static mx::task<void> sleeping_child(FrameToken token, SleepState& state) {
+static mx::task<mx::status<mx::error_code>> sleeping_child(FrameToken token, SleepState& state) {
     (void)token;
     auto sleep = mx::sleep_for(1h);
     ObservedSleep observed{sleep, state.armed};
@@ -264,10 +280,14 @@ static mx::task<void> sleeping_child(FrameToken token, SleepState& state) {
     co_return {};
 }
 
-static mx::task<bool> cancel_sleeping_children() {
+static mx::task<mx::expected<bool, mx::error_code>> cancel_sleeping_children() {
     for (int iteration = 0; iteration < 16; ++iteration) {
         SleepState state;
-        auto child = mx::spawn(sleeping_child(FrameToken{state.destroyed}, state));
+        auto child_spawned = mx::spawn(sleeping_child(FrameToken{state.destroyed}, state));
+        if (!child_spawned) {
+            co_return false;
+        }
+        auto child = std::move(*child_spawned);
         while (!state.armed.load(std::memory_order_acquire)) {
             MUXIO_CO_TRY(co_await mx::yield_now());
         }
@@ -284,11 +304,15 @@ static mx::task<bool> cancel_sleeping_children() {
     co_return true;
 }
 
-static mx::task<bool> drop_sleeping_children() {
+static mx::task<mx::expected<bool, mx::error_code>> drop_sleeping_children() {
     for (int iteration = 0; iteration < 16; ++iteration) {
         SleepState state;
         {
-            auto child = mx::spawn(sleeping_child(FrameToken{state.destroyed}, state));
+            auto child_spawned = mx::spawn(sleeping_child(FrameToken{state.destroyed}, state));
+            if (!child_spawned) {
+                co_return false;
+            }
+            auto child = std::move(*child_spawned);
             while (!state.armed.load(std::memory_order_acquire)) {
                 MUXIO_CO_TRY(co_await mx::yield_now());
             }
@@ -307,7 +331,7 @@ static mx::task<bool> drop_sleeping_children() {
 
 static mx::task<int> immediate_answer() { co_return 42; }
 
-static mx::task<bool> timeout_completion_and_expiration() {
+static mx::task<mx::expected<bool, mx::error_code>> timeout_completion_and_expiration() {
     for (int iteration = 0; iteration < 16; ++iteration) {
         // Fast completion removes the long-lived timeout timer, possibly before
         // the background reactor has consumed its add command.
@@ -328,8 +352,8 @@ static mx::task<bool> timeout_completion_and_expiration() {
     co_return true;
 }
 
-static mx::task<void> timeout_parent(FrameToken token, SleepState& child_state,
-                                     std::atomic<bool>& resumed) {
+static mx::task<mx::status<mx::error_code>> timeout_parent(FrameToken token, SleepState& child_state,
+                                           std::atomic<bool>& resumed) {
     (void)token;
     auto result = co_await mx::timeout(
         1h, sleeping_child(FrameToken{child_state.destroyed}, child_state));
@@ -338,13 +362,17 @@ static mx::task<void> timeout_parent(FrameToken token, SleepState& child_state,
     co_return {};
 }
 
-static mx::task<bool> cancel_timeout_parents() {
+static mx::task<mx::expected<bool, mx::error_code>> cancel_timeout_parents() {
     for (int iteration = 0; iteration < 16; ++iteration) {
         SleepState child_state;
         std::atomic<int> parent_destroyed{0};
         std::atomic<bool> parent_resumed{false};
-        auto parent = mx::spawn(timeout_parent(
+        auto parent_spawned = mx::spawn(timeout_parent(
             FrameToken{parent_destroyed}, child_state, parent_resumed));
+        if (!parent_spawned) {
+            co_return false;
+        }
+        auto parent = std::move(*parent_spawned);
         while (!child_state.armed.load(std::memory_order_acquire)) {
             MUXIO_CO_TRY(co_await mx::yield_now());
         }
@@ -364,7 +392,7 @@ static mx::task<bool> cancel_timeout_parents() {
     co_return true;
 }
 
-static mx::task<int> short_sleep() {
+static mx::task<mx::expected<int, mx::error_code>> short_sleep() {
     MUXIO_CO_TRY(co_await mx::sleep_for(1ms));
     co_return 42;
 }

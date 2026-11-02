@@ -83,10 +83,13 @@ public:
     /// Stop new foreign submissions while allowing admitted tasks to finish,
     /// including cooperative cleanup spawned from their runtime context. The
     /// next block_on reopens the runtime.
-    status shutdown() noexcept { return context_.shutdown(); }
+    status<error_code> shutdown() noexcept { return context_.shutdown(); }
 
-    template <typename T>
+    template <TaskValue T>
     [[nodiscard]] auto block_on(task<T> t) -> std::expected<T, error_code> {
+        if (!t.valid()) {
+            return fail(std::errc::state_not_recoverable);
+        }
         if (auto started = events_.start(S::background_events); !started) {
             return fail(started.error());
         }
@@ -102,14 +105,22 @@ public:
         scheduler_.run(context_);
 
         auto& p = h.promise();
-        std::expected<T, error_code> out =
-            p.control().cancelled.load(std::memory_order_acquire)
-                ? std::expected<T, error_code>{fail(std::errc::operation_canceled)}
-                : p.result_ ? std::move(*p.result_)
-                      : events_.io_error()
-                            ? std::unexpected<error_code>{events_.io_error()}
-                            : std::unexpected<error_code>{
-                                  std::make_error_code(std::errc::state_not_recoverable)};
+        auto out = [&]() -> std::expected<T, error_code> {
+            if (p.control().cancelled.load(std::memory_order_acquire)) {
+                return fail(std::errc::operation_canceled);
+            }
+            if (!p.has_result()) {
+                return events_.io_error()
+                           ? std::unexpected<error_code>{events_.io_error()}
+                           : std::unexpected<error_code>{
+                                 std::make_error_code(std::errc::state_not_recoverable)};
+            }
+            if constexpr (std::is_void_v<T>) {
+                return {};
+            } else {
+                return std::move(*p.result_);
+            }
+        }();
         p.control().reclaim_root();
         return out;
     }
@@ -142,7 +153,7 @@ using DefaultRuntime = Runtime<WorkStealingScheduler>;
 using LocalRuntime = Runtime<LocalScheduler>;
 
 /// Default entry point: cooperative work stealing on the detected core count.
-template <typename T>
+template <TaskValue T>
 [[nodiscard]] auto block_on(task<T> t) -> std::expected<T, error_code> {
     DefaultRuntime runtime;
     return runtime.block_on(std::move(t));
@@ -152,9 +163,10 @@ template <typename T>
 /// cancellation; only abort() abruptly terminates a body. A cancelled child
 /// can handle its request and return success. Cancelling the awaiting parent
 /// requests child cancellation and waits for actual child exit before reporting
-/// the parent's cancellation. co_await consumes the handle and yields expected<T>.
+/// the parent's cancellation. co_await consumes the handle and yields the
+/// outer runtime expected<T, error_code>; the task<Result> itself returns Result.
 /// Dropping the awaiter cancels/orphans the child, just like dropping the handle.
-template <typename T>
+template <TaskValue T>
 class JoinHandle {
 public:
     using Handle = std::coroutine_handle<TaskPromise<T>>;
@@ -250,12 +262,16 @@ public:
                 promise.control().cancelled.load(std::memory_order_acquire)) {
                 return fail(std::errc::operation_canceled);
             }
-            if (!promise.control().completed() || !promise.result_) [[unlikely]] {
+            if (!promise.control().completed() || !promise.has_result()) [[unlikely]] {
                 return fail(std::errc::state_not_recoverable);
             }
             // The awaiter retains ownership until its destructor; reclamation
             // is serialized with the worker's final control/frame access.
-            return std::move(*promise.result_);
+            if constexpr (std::is_void_v<T>) {
+                return {};
+            } else {
+                return std::move(*promise.result_);
+            }
         }
 
     private:
@@ -302,8 +318,8 @@ public:
     explicit RuntimeHandle(std::shared_ptr<detail::RuntimeService> service) noexcept
         : service_(std::move(service)) {}
 
-    template <typename T>
-    [[nodiscard]] auto spawn(task<T> t) -> expected<JoinHandle<T>> {
+    template <TaskValue T>
+    [[nodiscard]] auto spawn(task<T> t) -> expected<JoinHandle<T>, error_code> {
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -325,8 +341,8 @@ public:
         return JoinHandle<T>{h};
     }
 
-    template <typename T>
-    [[nodiscard]] auto spawn_detached(task<T> t) -> status {
+    template <TaskValue T>
+    [[nodiscard]] auto spawn_detached(task<T> t) -> status<error_code> {
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -343,7 +359,7 @@ public:
         return {};
     }
 
-    [[nodiscard]] status shutdown() const noexcept {
+    [[nodiscard]] status<error_code> shutdown() const noexcept {
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -366,42 +382,39 @@ template <Scheduler S>
     return RuntimeHandle{context_.service()};
 }
 
-/// TLS spawn retains its original invalid-handle fallback for compatibility.
-/// Use RuntimeHandle::spawn when failure must be reported explicitly.
-template <typename T>
-[[nodiscard]] auto spawn(task<T> t) -> JoinHandle<T> {
-    auto h = t.release();
-    if (t_runtime == nullptr) {
-        h.destroy();
-        return {};
+/// TLS spawn reports admission failures explicitly rather than returning an
+/// invalid handle that can be mistaken for a successfully admitted task.
+template <TaskValue T>
+[[nodiscard]] auto spawn(task<T> t) -> expected<JoinHandle<T>, error_code> {
+    if (!t_runtime) {
+        return fail(std::errc::operation_not_permitted);
     }
     auto admitted = t_runtime->try_admit();
     if (!admitted) {
-        h.destroy();
-        return {};
+        return fail(admitted.error());
     }
+    auto h = t.release();
     h.promise().bind(*admitted, true);
     t_runtime->finish_admission();
     h.promise().schedule();
     return JoinHandle<T>{h};
 }
 
-template <typename T>
-void detach(task<T> t) {
-    auto h = t.release();
-    if (t_runtime == nullptr) {
-        h.destroy();
-        return;
+template <TaskValue T>
+[[nodiscard]] auto detach(task<T> t) -> status<error_code> {
+    if (!t_runtime) {
+        return fail(std::errc::operation_not_permitted);
     }
     auto admitted = t_runtime->try_admit();
     if (!admitted) {
-        h.destroy();
-        return;
+        return fail(admitted.error());
     }
+    auto h = t.release();
     h.promise().bind(*admitted, true);
     t_runtime->finish_admission();
     h.promise().control().detached = true;
     h.promise().schedule();
+    return {};
 }
 
 class YieldAwaitable {
@@ -419,7 +432,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] status await_resume() const noexcept { return control_->cancellation_status(); }
+    [[nodiscard]] status<error_code> await_resume() const noexcept { return control_->cancellation_status(); }
 
 private:
     detail::TaskControl* control_ = nullptr;
@@ -461,7 +474,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] status await_resume() noexcept {
+    [[nodiscard]] status<error_code> await_resume() noexcept {
         (void)cancellation_.disarm();
         retire();
         if (cancelled_) {
@@ -503,7 +516,7 @@ private:
 
 namespace detail {
 
-template <typename T>
+template <TaskValue T>
 struct TimeoutState {
     std::atomic<bool> timed_out{false};
     TimerEntry timer{};
@@ -537,7 +550,7 @@ struct TimeoutState {
     ~TimeoutState() { retire(); }
 };
 
-template <typename T>
+template <TaskValue T>
 void timeout_on_timer(void* p) noexcept {
     auto* st = static_cast<TimeoutState<T>*>(p);
     st->timed_out.store(true, std::memory_order_release);
@@ -546,7 +559,7 @@ void timeout_on_timer(void* p) noexcept {
 
 // Keep the child owned until the timer callback has also retired. Both normal
 // completion and parent cancellation reuse JoinHandle's registration protocol.
-template <typename T>
+template <TaskValue T>
 struct TimeoutAwaiter {
     TimeoutState<T>* st;
     typename JoinHandle<T>::Awaiter join;
@@ -574,13 +587,16 @@ struct TimeoutAwaiter {
 
 } // namespace detail
 
-template <typename T>
-auto timeout(std::chrono::nanoseconds d, task<T> inner) -> task<T> {
+template <TaskValue T>
+auto timeout(std::chrono::nanoseconds d, task<T> inner)
+    -> task<std::expected<T, error_code>> {
+    using result_type = std::expected<T, error_code>;
     detail::TimeoutState<T> st;
-    auto handle = spawn(std::move(inner));
-    if (!handle.valid()) {
-        co_return fail(std::errc::state_not_recoverable);
+    auto spawned = spawn(std::move(inner));
+    if (!spawned) {
+        co_return result_type{std::unexpected<error_code>{spawned.error()}};
     }
+    auto handle = std::move(*spawned);
     st.child = &handle.handle().promise().control();
     st.runtime = t_runtime;
     st.timer.deadline_ns = Clock::now_ns() + static_cast<std::uint64_t>(d.count());
@@ -590,18 +606,18 @@ auto timeout(std::chrono::nanoseconds d, task<T> inner) -> task<T> {
     auto result = co_await detail::TimeoutAwaiter<T>{
         &st, std::move(handle).operator co_await()};
     if (st.parent_cancelled) {
-        co_return fail(std::errc::operation_canceled);
+        co_return result_type{std::unexpected<error_code>{
+            std::make_error_code(std::errc::operation_canceled)}};
     }
-    MUXIO_CO_TRY(co_await cancellation_point());
+    auto cancellation = co_await cancellation_point();
+    if (!cancellation) {
+        co_return result_type{std::unexpected<error_code>{cancellation.error()}};
+    }
     if (st.timed_out.load(std::memory_order_acquire)) {
-        co_return fail(std::errc::timed_out);
+        co_return result_type{
+            std::unexpected<error_code>{std::make_error_code(std::errc::timed_out)}};
     }
-    MUXIO_CO_TRY(result);
-    if constexpr (std::is_void_v<T>) {
-        co_return {};
-    } else {
-        co_return std::move(*result);
-    }
+    co_return std::move(result);
 }
 
 } // namespace muxio

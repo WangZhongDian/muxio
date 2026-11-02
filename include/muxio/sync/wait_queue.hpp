@@ -260,7 +260,7 @@ public:
         return suspend;
     }
 
-    [[nodiscard]] status await_resume() noexcept {
+    [[nodiscard]] status<error_code> await_resume() noexcept {
         // disarm joins callbacks without the owner lock. Once joined, complete
         // either consumes an authorization or reports cancellation, never a
         // successful guard for a resource already rolled back.

@@ -50,9 +50,9 @@ struct SocketAddress {
                              ntohs(address.value.sin_port)};
 }
 
-[[nodiscard]] inline auto tcp_socket() noexcept -> expected<NativeSocket> {
+[[nodiscard]] inline auto tcp_socket() noexcept -> expected<NativeSocket, error_code> {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    return fd >= 0 ? expected<NativeSocket>{fd} : fail(last_error());
+    return fd >= 0 ? expected<NativeSocket, error_code>{fd} : fail(last_error());
 }
 
 inline void close_socket(NativeSocket fd) noexcept {
@@ -62,19 +62,19 @@ inline void close_socket(NativeSocket fd) noexcept {
 }
 
 [[nodiscard]] inline auto bind_socket(NativeSocket fd, io::net::Endpoint endpoint) noexcept
-    -> status {
+    -> status<error_code> {
     auto address = to_native(endpoint);
     return ::bind(fd, reinterpret_cast<sockaddr*>(&address.value), sizeof(address.value)) == 0
-               ? status{}
+               ? status<error_code>{}
                : fail(last_error());
 }
 
-[[nodiscard]] inline auto listen_socket(NativeSocket fd, int backlog) noexcept -> status {
-    return ::listen(fd, backlog) == 0 ? status{} : fail(last_error());
+[[nodiscard]] inline auto listen_socket(NativeSocket fd, int backlog) noexcept -> status<error_code> {
+    return ::listen(fd, backlog) == 0 ? status<error_code>{} : fail(last_error());
 }
 
 [[nodiscard]] inline auto local_endpoint(NativeSocket fd) noexcept
-    -> expected<io::net::Endpoint> {
+    -> expected<io::net::Endpoint, error_code> {
     SocketAddress address{};
     socklen_t length = sizeof(address.value);
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address.value), &length) < 0) {
@@ -83,17 +83,17 @@ inline void close_socket(NativeSocket fd) noexcept {
     return from_native(address);
 }
 
-[[nodiscard]] inline auto set_reuse_address(NativeSocket fd) noexcept -> status {
+[[nodiscard]] inline auto set_reuse_address(NativeSocket fd) noexcept -> status<error_code> {
     int yes = 1;
     return ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0
-               ? status{}
+               ? status<error_code>{}
                : fail(last_error());
 }
 
 /// True means connected; false means the connection is in progress.
 [[nodiscard]] inline auto start_connect(NativeSocket fd,
                                         io::net::Endpoint endpoint) noexcept
-    -> expected<bool> {
+    -> expected<bool, error_code> {
     auto address = to_native(endpoint);
     int result;
     do {
@@ -109,13 +109,13 @@ inline void close_socket(NativeSocket fd) noexcept {
     return fail(last_error());
 }
 
-[[nodiscard]] inline auto finish_connect(NativeSocket fd) noexcept -> status {
+[[nodiscard]] inline auto finish_connect(NativeSocket fd) noexcept -> status<error_code> {
     int error = 0;
     socklen_t size = sizeof(error);
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) {
         return fail(last_error());
     }
-    return error == 0 ? status{} : fail(error_code{error, std::generic_category()});
+    return error == 0 ? status<error_code>{} : fail(error_code{error, std::generic_category()});
 }
 
 } // namespace muxio::pal

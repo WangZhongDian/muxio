@@ -74,7 +74,7 @@ struct ReceiveObservation {
 // JoinHandle::done() or exposing channel internals.
 template <typename Receiver>
     requires requires(Receiver& receiver) { receiver.recv(); }
-mx::task<void> observed_receiver(Receiver& receiver, ReceiveObservation& state) {
+mx::task<mx::status<mx::error_code>> observed_receiver(Receiver& receiver, ReceiveObservation& state) {
     auto wait = receiver.recv();
     ObservedWait observed{wait, &state.registered};
     auto result = co_await observed;
@@ -121,7 +121,7 @@ private:
     int value_ = 0;
 };
 
-mx::task<bool> send_before_receive() {
+mx::task<mx::expected<bool, mx::error_code>> send_before_receive() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
@@ -143,12 +143,14 @@ mx::task<bool> send_before_receive() {
     co_return true;
 }
 
-mx::task<bool> receive_before_send() {
+mx::task<mx::expected<bool, mx::error_code>> receive_before_send() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+    auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
+    MUXIO_CO_TRY(receiving_result);
+    auto receiving = std::move(*receiving_result);
     REQUIRE(receiving.valid());
     MUXIO_CO_TRY(co_await observation.registered.wait());
     MUXIO_CO_TRY(co_await pair.sender.send(73));
@@ -158,7 +160,7 @@ mx::task<bool> receive_before_send() {
     co_return true;
 }
 
-mx::task<bool> sender_close_drains_then_closed() {
+mx::task<mx::expected<bool, mx::error_code>> sender_close_drains_then_closed() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
@@ -174,7 +176,7 @@ mx::task<bool> sender_close_drains_then_closed() {
     co_return true;
 }
 
-mx::task<bool> receiver_close_rejects_send() {
+mx::task<mx::expected<bool, mx::error_code>> receiver_close_rejects_send() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
@@ -190,17 +192,20 @@ mx::task<bool> receiver_close_rejects_send() {
     co_return true;
 }
 
-mx::task<bool> canceled_receive_preserves_message_for_next_recv() {
+mx::task<mx::expected<bool, mx::error_code>> canceled_receive_preserves_message_for_next_recv() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+    auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
+    MUXIO_CO_TRY(receiving_result);
+    auto receiving = std::move(*receiving_result);
     REQUIRE(receiving.valid());
     MUXIO_CO_TRY(co_await observation.registered.wait());
     receiving.cancel();
     auto cancelled = co_await receiving;
-    REQUIRE(!cancelled && is_error(cancelled.error(), std::errc::operation_canceled));
+    REQUIRE(cancelled && !*cancelled &&
+            is_error(cancelled->error(), std::errc::operation_canceled));
     REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 0);
     MUXIO_CO_TRY(pair.sender.try_send(29));
     auto received = co_await pair.receiver.recv();
@@ -211,14 +216,14 @@ mx::task<bool> canceled_receive_preserves_message_for_next_recv() {
     co_return true;
 }
 
-mx::task<void> send_live_payload(
+mx::task<mx::status<mx::error_code>> send_live_payload(
     mx::channel::oneshot::Sender<LivePayload>& sender, LivePayload payload) {
     auto operation = sender.send(std::move(payload));
     MUXIO_CO_TRY(co_await operation);
     co_return {};
 }
 
-mx::task<void> send_live_payload_observed(
+mx::task<mx::status<mx::error_code>> send_live_payload_observed(
     mx::channel::oneshot::Sender<LivePayload>& sender, LivePayload payload,
     mx::sync::Event& registered) {
     auto operation = sender.send(std::move(payload));
@@ -227,7 +232,7 @@ mx::task<void> send_live_payload_observed(
     co_return {};
 }
 
-mx::task<bool> canceled_send_before_start_drops_payload_and_closes() {
+mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_start_drops_payload_and_closes() {
     std::atomic<int> live{0};
     auto made = mx::channel::make_oneshot<LivePayload>();
     MUXIO_CO_TRY(made);
@@ -236,30 +241,36 @@ mx::task<bool> canceled_send_before_start_drops_payload_and_closes() {
     if (active_scheduler == "local") {
         // Constructing the operation eagerly places its payload in the lazy
         // child frame. LocalRuntime then makes cancel-before-first-poll exact.
-        auto child = mx::spawn(
+        auto child_result = mx::spawn(
             send_live_payload(pair.sender, LivePayload{live, 31}));
+        MUXIO_CO_TRY(child_result);
+        auto child = std::move(*child_result);
         REQUIRE(child.valid() && live.load(std::memory_order_relaxed) == 1);
         child.cancel();
         auto cancelled = co_await child;
-        REQUIRE(!cancelled && is_error(cancelled.error(), std::errc::operation_canceled));
+        REQUIRE(cancelled && !*cancelled &&
+                is_error(cancelled->error(), std::errc::operation_canceled));
     } else {
         // WorkStealing may start a spawned child before cancel() returns. Use
         // a named helper with a registered send awaiter; cancellation can race
         // its synchronous publication, so verify either terminal outcome.
         mx::sync::Event registered;
-        auto child = mx::spawn(send_live_payload_observed(
+        auto child_result = mx::spawn(send_live_payload_observed(
             pair.sender, LivePayload{live, 31}, registered));
+        MUXIO_CO_TRY(child_result);
+        auto child = std::move(*child_result);
         REQUIRE(child.valid());
         MUXIO_CO_TRY(co_await registered.wait());
         child.cancel();
         auto result = co_await child;
-        if (result) {
+        if (result && *result) {
             auto received = co_await pair.receiver.recv();
             MUXIO_CO_TRY(received);
             REQUIRE(received->value() == 31);
             REQUIRE(live.load(std::memory_order_relaxed) == 1);
         } else {
-            REQUIRE(is_error(result.error(), std::errc::operation_canceled));
+            REQUIRE(!result || is_error(result.error(), std::errc::operation_canceled) ||
+                    (!*result && is_error(result->error(), std::errc::operation_canceled)));
             auto closed = co_await pair.receiver.recv();
             REQUIRE(!closed && is_closed(closed.error()));
         }
@@ -272,7 +283,7 @@ mx::task<bool> canceled_send_before_start_drops_payload_and_closes() {
     co_return true;
 }
 
-mx::task<bool> receive_grant_cancellation_race_returns_exactly_once() {
+mx::task<mx::expected<bool, mx::error_code>> receive_grant_cancellation_race_returns_exactly_once() {
     int cancellation_wins = 0;
     int grant_wins = 0;
     for (int iteration = 0; iteration < race_iterations; ++iteration) {
@@ -280,13 +291,16 @@ mx::task<bool> receive_grant_cancellation_race_returns_exactly_once() {
         MUXIO_CO_TRY(made);
         auto pair = std::move(*made);
         ReceiveObservation observation;
-        auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+        auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
+    MUXIO_CO_TRY(receiving_result);
+    auto receiving = std::move(*receiving_result);
         REQUIRE(receiving.valid());
         MUXIO_CO_TRY(co_await observation.registered.wait());
         if (iteration % 2 == 0) {
             receiving.cancel();
             auto cancelled = co_await receiving;
-            REQUIRE(!cancelled && is_error(cancelled.error(), std::errc::operation_canceled));
+            REQUIRE(cancelled && !*cancelled &&
+                    is_error(cancelled->error(), std::errc::operation_canceled));
             REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 0);
             ++cancellation_wins;
             MUXIO_CO_TRY(pair.sender.try_send(iteration));
@@ -311,7 +325,7 @@ mx::task<bool> receive_grant_cancellation_race_returns_exactly_once() {
     co_return true;
 }
 
-mx::task<bool> try_full_or_duplicate_and_empty_semantics() {
+mx::task<mx::expected<bool, mx::error_code>> try_full_or_duplicate_and_empty_semantics() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
@@ -354,7 +368,7 @@ mx::task<bool> try_full_or_duplicate_and_empty_semantics() {
     co_return true;
 }
 
-mx::task<bool> move_only_payload_live_count_exactly_once() {
+mx::task<mx::expected<bool, mx::error_code>> move_only_payload_live_count_exactly_once() {
     std::atomic<int> live{0};
     auto made = mx::channel::make_oneshot<LivePayload>();
     MUXIO_CO_TRY(made);
@@ -375,13 +389,15 @@ mx::task<bool> move_only_payload_live_count_exactly_once() {
     co_return true;
 }
 
-mx::task<bool> close_send_recv_stress() {
+mx::task<mx::expected<bool, mx::error_code>> close_send_recv_stress() {
     for (int iteration = 0; iteration < race_iterations; ++iteration) {
         auto made = mx::channel::make_oneshot<int>();
         MUXIO_CO_TRY(made);
         auto pair = std::move(*made);
         ReceiveObservation observation;
-        auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+        auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
+    MUXIO_CO_TRY(receiving_result);
+    auto receiving = std::move(*receiving_result);
         REQUIRE(receiving.valid());
         MUXIO_CO_TRY(co_await observation.registered.wait());
         if (iteration % 3 != 0) {
@@ -390,7 +406,7 @@ mx::task<bool> close_send_recv_stress() {
                 : pair.receiver.close();
             MUXIO_CO_TRY(closed);
             auto result = co_await receiving;
-            REQUIRE(!result && is_closed(result.error()));
+            REQUIRE(result && !*result && is_closed(result->error()));
             REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 0);
             auto rejected = pair.sender.try_send(iteration);
             REQUIRE(!rejected && is_closed(rejected.error()));
@@ -410,15 +426,17 @@ mx::task<bool> close_send_recv_stress() {
     co_return true;
 }
 
-mx::task<bool> foreign_thread_try_send_to_active_Local_receiver() {
+mx::task<mx::expected<bool, mx::error_code>> foreign_thread_try_send_to_active_Local_receiver() {
     auto made = mx::channel::make_oneshot<int>();
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+    auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
+    MUXIO_CO_TRY(receiving_result);
+    auto receiving = std::move(*receiving_result);
     REQUIRE(receiving.valid());
     MUXIO_CO_TRY(co_await observation.registered.wait());
-    mx::status foreign_result;
+    mx::status<mx::error_code> foreign_result;
     std::jthread producer{[&]() noexcept {
         foreign_result = pair.sender.try_send(47);
     }};
@@ -432,7 +450,7 @@ mx::task<bool> foreign_thread_try_send_to_active_Local_receiver() {
     co_return true;
 }
 
-using CaseFunction = mx::task<bool> (*)();
+using CaseFunction = mx::task<mx::expected<bool, mx::error_code>> (*)();
 struct TestCase {
     std::string_view name;
     CaseFunction run;
@@ -475,11 +493,15 @@ bool run_case(std::size_t workers, std::string_view scheduler, const TestCase& t
                 return runtime.block_on(test.run());
             }
         }();
-        if (!result || !*result) {
+        if (!result || !*result || !**result) {
             if (!result) {
                 std::fprintf(stderr, "ERROR category=%s code=%d message=%s\n",
                     result.error().category().name(), result.error().value(),
                     result.error().message().c_str());
+            } else if (!*result) {
+                std::fprintf(stderr, "ERROR category=%s code=%d message=%s\n",
+                    result->error().category().name(), result->error().value(),
+                    result->error().message().c_str());
             }
             std::fprintf(stderr, "RESULT scheduler=%.*s case=%.*s status=FAIL repeat=%d\n",
                 static_cast<int>(scheduler.size()), scheduler.data(),

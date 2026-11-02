@@ -57,15 +57,15 @@ Default multi-core runtime:
 ```cpp
 #include <muxio/muxio.hpp>
 
-muxio::task<int> fetch() {
+muxio::task<muxio::expected<int, muxio::error_code>> fetch() {
     MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{10}));
     co_return 42;
 }
 
 int main() {
     auto result = muxio::block_on(fetch());
-    if (!result) return 1;
-    return *result == 42 ? 0 : 1;
+    if (!result || !*result) return 1;
+    return **result == 42 ? 0 : 1;
 }
 ```
 
@@ -125,8 +125,11 @@ destroyed.
 
 ## Tasks, joining, and runtime boundaries
 
-- `task<T>` is lazy and move-only; `co_await task<T>` produces
-  `std::expected<T, std::error_code>`.
+- `task<T>` is lazy and move-only; `co_await task<T>` produces `T` directly.
+  Errors are explicit in the task value, for example
+  `task<std::expected<T, E>>`; system APIs spell their standard error result as
+  `task<muxio::expected<T, muxio::error_code>>`, while user APIs may choose any
+  error type `E`.
 - `spawn(task)` returns a move-only `JoinHandle<T>`; `detach(task)` relinquishes
   join ownership without cancelling the task.
 - Both `co_await handle` and `co_await std::move(handle)` consume the handle.
@@ -138,9 +141,10 @@ destroyed.
   without resuming the body for cooperative cleanup. Frame destructors still
   run, but this is unsafe for user state that requires orderly cleanup.
 
-The free `spawn` and `detach` functions retain the TLS compatibility behavior:
-outside an active runtime context, or when admission is rejected, they silently
-destroy the supplied task and `spawn` returns an invalid handle.
+The free `spawn` and `detach` functions use the active runtime context and
+report admission failures explicitly. Outside an active runtime, or when
+admission is rejected, they return `std::errc::operation_not_permitted` or the
+underlying admission error; the rejected task is destroyed by the API.
 
 `runtime.handle()` returns a copyable, type-erased `RuntimeHandle`. Its
 `spawn(task)` and `spawn_detached(task)` are the fallible external admission
@@ -156,8 +160,15 @@ a reusable Runtime. Handles retain only a shared admission controller, not the
 scheduler or event services; dereferencing a handle never keeps those services
 alive, and calls after Runtime destruction fail without accessing them.
 
-`task<void>` success is `co_return {};`; failure is
-`co_return muxio::fail(ec);`. Propagate errors with `MUXIO_CO_TRY(result)`.
+`task<void>` is the valueless success form and uses `co_return {};`. A task
+that can fail must carry that error explicitly, for example
+`task<muxio::expected<T, muxio::error_code>>` or
+  `task<muxio::status<muxio::error_code>>`; system APIs use the explicit
+  `muxio::error_code` error type, while user APIs may choose any `E`. Return
+  failures with
+`co_return muxio::fail(ec);`. `MUXIO_CO_TRY(expr)` is valid only when the
+enclosing task returns an expected/status value, and propagates the error from
+that enclosing task. It does not unwrap errors from plain `task<T>`.
 
 ## Cooperative cancellation and timeout
 
@@ -169,7 +180,9 @@ the error, perform cleanup, or propagate it. A handled cancellation does not
 overwrite a child's eventual successful result.
 
 `sleep_for`, `sleep_until`, `yield_now`, and `cancellation_point()` all await to
-`muxio::status`; check or propagate that result rather than discarding it.
+`muxio::status<muxio::error_code>`; check or propagate that result rather than
+  discarding it. System APIs use this explicit error type; user APIs may choose
+  any error type `E`.
 
 `co_await cancellation_shield()` returns a move-only, task-local RAII mask. It
 can remain alive across asynchronous cleanup, allowing built-in operations to
@@ -178,11 +191,14 @@ it does not clear the request. Use an explicit checkpoint after cleanup when
 cancellation should be observed:
 
 ```cpp
-{
-    auto shield = co_await muxio::cancellation_shield();
-    MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{1}));
+muxio::task<muxio::status<muxio::error_code>> cleanup() {
+    {
+        auto shield = co_await muxio::cancellation_shield();
+        MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{1}));
+    }
+    MUXIO_CO_TRY(co_await muxio::cancellation_point());
+    co_return {};
 }
-MUXIO_CO_TRY(co_await muxio::cancellation_point());
 ```
 
 Joining is also a cancellation barrier: cancelling a parent requests child
@@ -208,8 +224,12 @@ timeout, and `block_on` indefinitely.
   `claim`/`wait`/`complete`/`abort`; a successful claimant must finish or abort
   its attempt. Cancelling a waiter does not cancel the initializer.
 - `Lazy<T>`: one asynchronous initializer at a time, permanent caching of
-  success, and retry after failure or cancellation. Results are
-  `std::reference_wrapper<T>`; `Lazy<void>` is not supported.
+  success, and retry after failure or cancellation. `Lazy<void>` is forbidden.
+  Its factory must return either `task<T>` for an infallible initializer or
+  `task<muxio::expected<T, muxio::error_code>>` for an initializer with the
+  runtime's `muxio::error_code` result. `Lazy` does not accept arbitrary error
+  types or other awaitable/result shapes. Results are
+  `std::reference_wrapper<T>`.
 
 Primitive state, notification, and waiter cancellation are internally
 synchronized for multi-worker use. Awaitable cancellation rolls back queued or
@@ -230,7 +250,7 @@ and timer heap; registration and cancellation travel through intrusive MPSC
 commands. The scheduler hot path does not take an I/O mutex.
 
 ```cpp
-muxio::task<void> client() {
+muxio::task<muxio::status<muxio::error_code>> client() {
     auto connected = co_await muxio::io::net::connect("127.0.0.1:8080");
     MUXIO_CO_TRY(connected);
     auto sent = co_await connected->write_all("hello\n");

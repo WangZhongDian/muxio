@@ -23,7 +23,7 @@ public:
     }
 
     [[nodiscard]] static constexpr auto parse(std::string_view text) noexcept
-        -> expected<Endpoint> {
+        -> expected<Endpoint, error_code> {
         const std::size_t colon = text.rfind(':');
         if (colon == std::string_view::npos || colon == 0 || colon + 1 == text.size()) {
             return fail(std::errc::invalid_argument);
@@ -61,7 +61,7 @@ public:
 private:
     [[nodiscard]] static constexpr auto parse_number(std::string_view text,
                                                      std::uint32_t maximum) noexcept
-        -> expected<std::uint32_t> {
+        -> expected<std::uint32_t, error_code> {
         if (text.empty()) {
             return fail(std::errc::invalid_argument);
         }

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 
+#include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/sync/wait_queue.hpp>
 
@@ -102,7 +103,7 @@ public:
 
     /// Wait for the current attempt to finish, successfully or by aborting.
     /// Returns immediately when no attempt is running; callers must recheck.
-    [[nodiscard]] auto wait() -> task<void>;
+    [[nodiscard]] auto wait() -> task<status<error_code>>;
 
     void complete() noexcept {
         detail::WaitQueue snapshot;
@@ -175,10 +176,10 @@ private:
     detail::WaitQueue waiters_{};
 };
 
-inline auto OnceFlag::wait() -> task<void> {
+inline auto OnceFlag::wait() -> task<status<error_code>> {
     Awaitable await{*this};
     MUXIO_CO_TRY(co_await await);
-    co_return {};
+    co_return status<error_code>{};
 }
 
 } // namespace muxio::sync

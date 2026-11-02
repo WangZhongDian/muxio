@@ -6,18 +6,18 @@
 
 namespace mx = muxio;
 
-mx::task<void> increment(std::atomic<int>& value) {
+mx::task<mx::status<mx::error_code>> increment(std::atomic<int>& value) {
     value.fetch_add(1, std::memory_order_relaxed);
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
 struct Submission {
-    mx::expected<mx::JoinHandle<void>> child;
+    mx::expected<mx::JoinHandle<mx::status<mx::error_code>>, mx::error_code> child;
 };
 
-mx::task<void> submit_from_foreign_thread(mx::RuntimeHandle handle,
-                                          std::atomic<int>& value,
-                                          Submission& submission) {
+mx::task<mx::status<mx::error_code>> submit_from_foreign_thread(mx::RuntimeHandle handle,
+                                                std::atomic<int>& value,
+                                                Submission& submission) {
     std::thread producer{[&]() noexcept {
         submission.child = handle.spawn(increment(value));
     }};
@@ -28,8 +28,9 @@ mx::task<void> submit_from_foreign_thread(mx::RuntimeHandle handle,
     }
     auto completed = co_await std::move(*submission.child);
     MUXIO_CO_TRY(completed);
+    MUXIO_CO_TRY(*completed);
     std::puts("foreign thread submitted and joined a task");
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
 int main() {
@@ -41,7 +42,11 @@ int main() {
     auto result = runtime.block_on(
         submit_from_foreign_thread(handle, value, submission));
     if (!result) {
-        std::printf("submission failed: %s\n", result.error().message().c_str());
+        std::printf("submission runtime failed: %s\n", result.error().message().c_str());
+        return 1;
+    }
+    if (!*result) {
+        std::printf("submission failed: %s\n", result->error().message().c_str());
         return 1;
     }
 

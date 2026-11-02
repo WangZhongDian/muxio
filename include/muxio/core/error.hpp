@@ -1,38 +1,80 @@
 #pragma once
 
+#include <concepts>
 #include <expected>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #include <muxio/core/config.hpp>
 
 namespace muxio {
 
-/// The single error type used across the whole runtime. No exceptions.
+/// The concrete error type used by the built-in runtime operations.
 using error_code = std::error_code;
 
-/// `expected<T>` is the canonical result type of every fallible operation.
+namespace detail {
+
+/// Types accepted as the value parameter of `expected`.
 template <typename T>
-using expected = std::expected<T, error_code>;
+concept ExpectedValue = requires {
+    typename std::expected<T, std::error_code>;
+};
 
-/// Result of an operation that has no value.
-using status = std::expected<void, error_code>;
+/// Types accepted as the error parameter of `expected` and `status`.
+/// `std::errc` is an input condition enumeration, not a result error type;
+/// use `fail(std::errc)` to map it to the runtime `error_code` type.
+template <typename E>
+concept ExpectedError =
+    (!std::same_as<std::remove_cvref_t<E>, std::errc>) && requires {
+        typename std::expected<void, E>;
+    };
 
-[[nodiscard]] constexpr auto fail(error_code ec) noexcept -> std::unexpected<error_code> {
-    return std::unexpected<error_code>{ec};
+} // namespace detail
+
+/// A result carrying a value and an explicitly selected error type.
+template <detail::ExpectedValue T, detail::ExpectedError E>
+using expected = std::expected<T, E>;
+
+/// Result of an operation that has no value and an explicitly selected error type.
+template <detail::ExpectedError E>
+using status = std::expected<void, E>;
+
+/// Construct an unexpected value while preserving the source error type.
+template <detail::ExpectedError E>
+    requires (!std::same_as<E, std::errc> && !std::same_as<E, error_code>)
+[[nodiscard]] constexpr auto fail(E error) noexcept -> std::unexpected<E> {
+    return std::unexpected<E>{std::move(error)};
 }
 
-[[nodiscard]] constexpr auto fail(std::errc e) noexcept -> std::unexpected<error_code> {
-    return std::unexpected<error_code>{std::make_error_code(e)};
+/// Preserve the built-in source error type without exposing an explicit-template
+/// `fail<error_code>(...)` form.
+[[nodiscard]] constexpr auto fail(error_code error) noexcept -> std::unexpected<error_code> {
+    return std::unexpected<error_code>{std::move(error)};
+}
+
+/// Construct an unexpected value with an explicitly selected error type.
+template <detail::ExpectedError E, typename T>
+    requires std::constructible_from<E, T>
+[[nodiscard]] constexpr auto fail_as(T&& error) noexcept -> std::unexpected<E> {
+    return std::unexpected<E>{std::forward<T>(error)};
+}
+
+/// Construct an error_code from the standard error-condition enumeration.
+[[nodiscard]] constexpr auto fail(std::errc error) noexcept
+    -> std::unexpected<error_code> {
+    return std::unexpected<error_code>{std::make_error_code(error)};
 }
 
 } // namespace muxio
 
-/// Short-circuit error propagation inside a coroutine.
+/// Short-circuit error propagation inside a coroutine whose result is
+/// `task<expected<T, E>>` or `task<status<E>>`. The propagated error keeps the
+/// exact error type `E`; this macro must not be used with a bare `task<T>`.
 ///
-///     auto r = co_await do_io();
-///     MUXIO_CO_TRY(r);
-///     use(*r);
-#define MUXIO_CO_TRY(expr)                                                     \
-    if (auto&& _muxio_try_ = (expr); !_muxio_try_)                             \
-        co_return ::muxio::fail(_muxio_try_.error())
+///     auto result = co_await do_io();
+///     MUXIO_CO_TRY(result);
+///     use(*result);
+#define MUXIO_CO_TRY(expr)                                                        \
+    if (auto&& _muxio_try_ = (expr); !_muxio_try_)                                \
+        co_return ::muxio::fail(std::move(_muxio_try_).error())

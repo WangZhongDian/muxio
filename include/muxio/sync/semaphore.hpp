@@ -115,14 +115,14 @@ public:
         using Base::owner_;
     };
 
-    [[nodiscard]] auto acquire() -> task<Permit>;
+    [[nodiscard]] auto acquire() -> task<expected<Permit, error_code>>;
 
     [[nodiscard]] std::size_t available() const noexcept {
         std::lock_guard lock{mutex_};
         return available_;
     }
 
-    [[nodiscard]] auto try_acquire() noexcept -> expected<Permit> {
+    [[nodiscard]] auto try_acquire() noexcept -> expected<Permit, error_code> {
         std::lock_guard lock{mutex_};
         if (!try_acquire_locked()) {
             return fail(std::errc::resource_unavailable_try_again);
@@ -190,10 +190,10 @@ private:
     detail::WaitQueue waiters_{};
 };
 
-inline auto Semaphore::acquire() -> task<Permit> {
+inline auto Semaphore::acquire() -> task<expected<Permit, error_code>> {
     Awaitable wait{*this};
     MUXIO_CO_TRY(co_await wait);
-    co_return Permit{*this, 1};
+    co_return expected<Permit, error_code>{Permit{*this, 1}};
 }
 
 inline void Permit::reset() noexcept {

@@ -54,7 +54,7 @@ public:
         }
     }
 
-    [[nodiscard]] auto open() noexcept -> status {
+    [[nodiscard]] auto open() noexcept -> status<error_code> {
         if (fd_ >= 0) {
             return {};
         }
@@ -94,7 +94,7 @@ public:
     [[nodiscard]] bool has_waiters() const noexcept { return waiters_ != 0; }
 
     [[nodiscard]] auto submit(IoRegistration* r, pal::NativeSocket fd,
-                              IoEvent event) noexcept -> status {
+                              IoEvent event) noexcept -> status<error_code> {
         if (auto added = add(r, fd); !added) {
             return added;
         }
@@ -105,7 +105,7 @@ public:
         return {};
     }
 
-    [[nodiscard]] auto add(IoRegistration* r, int fd) noexcept -> status {
+    [[nodiscard]] auto add(IoRegistration* r, int fd) noexcept -> status<error_code> {
         if (auto r_open = open(); !r_open) {
             return r_open;
         }
@@ -121,7 +121,7 @@ public:
         return {};
     }
 
-    [[nodiscard]] auto arm(IoRegistration* r, IoEvent event) noexcept -> status {
+    [[nodiscard]] auto arm(IoRegistration* r, IoEvent event) noexcept -> status<error_code> {
         if (event == IoEvent::readable) {
             r->read_armed = true;
         } else {
@@ -146,7 +146,7 @@ public:
         --waiters_;
     }
 
-    [[nodiscard]] auto wait(int timeout_ms) noexcept -> status {
+    [[nodiscard]] auto wait(int timeout_ms) noexcept -> status<error_code> {
         if (fd_ < 0) {
             if (timeout_ms > 0) {
                 timespec req{timeout_ms / 1000, (timeout_ms % 1000) * 1'000'000L};
@@ -198,7 +198,7 @@ public:
     }
 
 private:
-    [[nodiscard]] auto update(IoRegistration* r) noexcept -> status {
+    [[nodiscard]] auto update(IoRegistration* r) noexcept -> status<error_code> {
         if (!r->registered) {
             return {};
         }

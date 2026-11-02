@@ -68,10 +68,10 @@ public:
     RwLock(const RwLock&) = delete;
     RwLock& operator=(const RwLock&) = delete;
 
-    [[nodiscard]] auto read_lock() -> task<ReadGuard>;
-    [[nodiscard]] auto write_lock() -> task<WriteGuard>;
+    [[nodiscard]] auto read_lock() -> task<expected<ReadGuard, error_code>>;
+    [[nodiscard]] auto write_lock() -> task<expected<WriteGuard, error_code>>;
 
-    [[nodiscard]] auto try_read_lock() noexcept -> expected<ReadGuard> {
+    [[nodiscard]] auto try_read_lock() noexcept -> expected<ReadGuard, error_code> {
         std::lock_guard lock{mutex_};
         if (!try_acquire_read_locked()) {
             return fail(std::errc::resource_unavailable_try_again);
@@ -79,7 +79,7 @@ public:
         return ReadGuard{*this};
     }
 
-    [[nodiscard]] auto try_write_lock() noexcept -> expected<WriteGuard> {
+    [[nodiscard]] auto try_write_lock() noexcept -> expected<WriteGuard, error_code> {
         std::lock_guard lock{mutex_};
         if (!try_acquire_write_locked()) {
             return fail(std::errc::resource_unavailable_try_again);
@@ -341,16 +341,16 @@ private:
     detail::WaitQueue writers_{};
 };
 
-inline auto RwLock::read_lock() -> task<ReadGuard> {
+inline auto RwLock::read_lock() -> task<expected<ReadGuard, error_code>> {
     Awaitable<false> wait{*this};
     MUXIO_CO_TRY(co_await wait);
-    co_return ReadGuard{*this};
+    co_return expected<ReadGuard, error_code>{ReadGuard{*this}};
 }
 
-inline auto RwLock::write_lock() -> task<WriteGuard> {
+inline auto RwLock::write_lock() -> task<expected<WriteGuard, error_code>> {
     Awaitable<true> wait{*this};
     MUXIO_CO_TRY(co_await wait);
-    co_return WriteGuard{*this};
+    co_return expected<WriteGuard, error_code>{WriteGuard{*this}};
 }
 
 inline void ReadGuard::reset() noexcept {

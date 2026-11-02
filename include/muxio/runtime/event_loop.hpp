@@ -54,7 +54,7 @@ public:
     }
 
 #if defined(__linux__)
-    [[nodiscard]] status submit_io(IoRegistration* registration, pal::NativeSocket fd,
+    [[nodiscard]] status<error_code> submit_io(IoRegistration* registration, pal::NativeSocket fd,
                                    IoEvent event) noexcept {
         if (t_reactor_thread) {
             return driver_.submit(registration, fd, event);
@@ -84,7 +84,7 @@ public:
     }
 #endif
 
-    [[nodiscard]] status start(bool background) noexcept {
+    [[nodiscard]] status<error_code> start(bool background) noexcept {
         if (thread_.joinable()) {
             return {};
         }
@@ -119,7 +119,7 @@ public:
 
     [[nodiscard]] error_code io_error() const noexcept { return io_error_; }
 
-    [[nodiscard]] status poll_inline() noexcept {
+    [[nodiscard]] status<error_code> poll_inline() noexcept {
         ReactorScope scope;
         process_commands();
 #if defined(__linux__)
@@ -134,7 +134,7 @@ public:
 #endif
     }
 
-    [[nodiscard]] status wait_inline() noexcept {
+    [[nodiscard]] status<error_code> wait_inline() noexcept {
         ReactorScope scope;
         return poll();
     }
@@ -209,7 +209,7 @@ private:
 #endif
     }
 
-    [[nodiscard]] status poll() noexcept {
+    [[nodiscard]] status<error_code> poll() noexcept {
         process_commands();
         const std::uint64_t now = Clock::now_ns();
         int timeout_ms = -1;
@@ -238,7 +238,7 @@ private:
 #endif
     }
 
-    [[nodiscard]] status record_result(status result) noexcept {
+    [[nodiscard]] status<error_code> record_result(status<error_code> result) noexcept {
         if (!result) {
             io_error_ = result.error();
             stopping_.store(true, std::memory_order_release);

@@ -24,11 +24,12 @@ mx::task<void> pingpong(long n, std::coroutine_handle<>* out) {
 
 // Suspend and immediately re-schedule through the checked yield API.
 // Measures the full "wake -> enqueue -> dequeue -> resume" path.
-mx::task<void> yield_loop(long n) {
+mx::task<mx::status<mx::error_code>> yield_loop(long n) {
     for (long i = 0; i < n; ++i) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto yielded = co_await mx::yield_now();
+        MUXIO_CO_TRY(yielded);
     }
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
 static volatile int g_sink = 0;
@@ -67,8 +68,7 @@ int main() {
         const auto t1 = std::chrono::steady_clock::now();
         const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
         std::printf("resume+suspend       : %7.2f ns\n", ns);
-        const bool succeeded = handle.done() && handle.promise().result_ &&
-                               handle.promise().result_->has_value();
+        const bool succeeded = handle.done() && handle.promise().has_result();
         // There is no executor tail to publish completion for this raw root.
         control.finish_completed();
         control.reclaim_root();
@@ -82,7 +82,7 @@ int main() {
         const auto t0 = std::chrono::steady_clock::now();
         auto result = runtime.block_on(yield_loop(N));
         const auto t1 = std::chrono::steady_clock::now();
-        if (!result) {
+        if (!result || !*result) {
             return 1;
         }
         const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;

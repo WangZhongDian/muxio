@@ -4,14 +4,14 @@
 
 namespace mx = muxio;
 
-mx::task<void> produce(mx::channel::mpsc::Sender<int> sender, int first) {
+mx::task<mx::status<mx::error_code>> produce(mx::channel::mpsc::Sender<int> sender, int first) {
     for (int value = first; value < first + 2; ++value) {
         MUXIO_CO_TRY(co_await sender.send(value));
     }
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
-mx::task<void> demo() {
+mx::task<mx::status<mx::error_code>> demo() {
     auto made = mx::channel::make_bounded<int>(2);
     MUXIO_CO_TRY(made);
     auto pair = std::move(*made);
@@ -22,7 +22,9 @@ mx::task<void> demo() {
     MUXIO_CO_TRY(second_sender);
 
     auto first = mx::spawn(produce(std::move(*first_sender), 10));
+    MUXIO_CO_TRY(first);
     auto second = mx::spawn(produce(std::move(*second_sender), 20));
+    MUXIO_CO_TRY(second);
 
     for (int index = 0; index < 4; ++index) {
         auto received = co_await pair.receiver.recv();
@@ -30,15 +32,19 @@ mx::task<void> demo() {
         std::printf("received: %d\n", *received);
     }
 
-    MUXIO_CO_TRY(co_await first);
-    MUXIO_CO_TRY(co_await second);
+    auto first_result = co_await std::move(*first);
+    MUXIO_CO_TRY(first_result);
+    MUXIO_CO_TRY(*first_result);
+    auto second_result = co_await std::move(*second);
+    MUXIO_CO_TRY(second_result);
+    MUXIO_CO_TRY(*second_result);
     MUXIO_CO_TRY(pair.sender.close());
     std::puts("all producers finished; channel closed");
-    co_return {};
+    co_return mx::status<mx::error_code>{};
 }
 
 int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo());
-    return result ? 0 : 1;
+    return result && *result ? 0 : 1;
 }

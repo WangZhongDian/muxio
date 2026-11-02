@@ -32,6 +32,27 @@ target("coro_sanitize_test")
     add_ldflags("-fsanitize=address,undefined")
     add_tests("sanitize", {group = "sanitize"})
 
+-- Includes positive custom-error compile contracts and requires-based negative
+-- contracts; invalid forms are intentionally not separate build targets.
+target("custom_result_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("custom_result.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions")
+    add_tests("default", {group = "unit"})
+
+target("custom_result_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("custom_result.cpp")
+    add_deps("libmuxio")
+    add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=address,undefined")
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
+
 target("tcp_sanitize_test")
     set_kind("binary")
     set_default(false)

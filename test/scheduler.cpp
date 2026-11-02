@@ -22,12 +22,16 @@ static int failures = 0;
 
 mx::task<int> answer() { co_return 42; }
 
-mx::task<void> complete_peer() { co_return {}; }
+mx::task<mx::status<mx::error_code>> complete_peer() { co_return {}; }
 
 mx::task<bool> yielding_root_progress() {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     for (int iteration = 0; iteration < 1024; ++iteration) {
-        auto peer = mx::spawn(complete_peer());
+        auto spawned = mx::spawn(complete_peer());
+        if (!spawned) {
+            co_return false;
+        }
+        auto peer = std::move(*spawned);
         unsigned int yields = 0;
         while (!peer.done()) {
             // A LIFO-only owner never runs peer. Bound both work and time so
@@ -41,21 +45,25 @@ mx::task<bool> yielding_root_progress() {
     co_return true;
 }
 
-mx::task<void> count_peer(std::atomic<int>& count) {
+mx::task<mx::status<mx::error_code>> count_peer(std::atomic<int>& count) {
     count.fetch_add(1, std::memory_order_relaxed);
     co_return {};
 }
 
 mx::task<bool> overflowing_local_queue() {
     std::atomic<int> count{0};
-    std::array<mx::JoinHandle<void>, 64> peers;
+    std::array<mx::JoinHandle<mx::status<mx::error_code>>, 64> peers;
     for (auto& peer : peers) {
-        peer = mx::spawn(count_peer(count));
+        auto spawned = mx::spawn(count_peer(count));
+        if (!spawned) {
+            co_return false;
+        }
+        peer = std::move(*spawned);
     }
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     unsigned int yields = 0;
     while (std::any_of(peers.begin(), peers.end(),
-                       [](const mx::JoinHandle<void>& peer) { return !peer.done(); })) {
+                       [](const mx::JoinHandle<mx::status<mx::error_code>>& peer) { return !peer.done(); })) {
         if (++yields > 4096 || std::chrono::steady_clock::now() >= deadline) {
             co_return false;
         }
@@ -64,7 +72,7 @@ mx::task<bool> overflowing_local_queue() {
     co_return count.load(std::memory_order_relaxed) == 64;
 }
 
-mx::task<void> count_after(std::atomic<int>& count, int delay_ms) {
+mx::task<mx::status<mx::error_code>> count_after(std::atomic<int>& count, int delay_ms) {
     co_await mx::sleep_for(std::chrono::milliseconds{delay_ms});
     count.fetch_add(1, std::memory_order_relaxed);
     co_return {};
@@ -72,16 +80,22 @@ mx::task<void> count_after(std::atomic<int>& count, int delay_ms) {
 
 mx::task<int> many_timers() {
     std::atomic<int> count{0};
-    auto a = mx::spawn(count_after(count, 3));
-    auto b = mx::spawn(count_after(count, 6));
-    auto c = mx::spawn(count_after(count, 9));
+    auto spawned_a = mx::spawn(count_after(count, 3));
+    auto spawned_b = mx::spawn(count_after(count, 6));
+    auto spawned_c = mx::spawn(count_after(count, 9));
+    if (!spawned_a || !spawned_b || !spawned_c) {
+        co_return -1;
+    }
+    auto a = std::move(*spawned_a);
+    auto b = std::move(*spawned_b);
+    auto c = std::move(*spawned_c);
     while (!a.done() || !b.done() || !c.done()) {
         co_await mx::yield_now();
     }
     co_return count.load(std::memory_order_relaxed);
 }
 
-mx::task<void> record_worker(std::atomic<unsigned int>& mask) {
+mx::task<mx::status<mx::error_code>> record_worker(std::atomic<unsigned int>& mask) {
     const unsigned int bit = 1U << mx::t_worker_index;
     mask.fetch_or(bit, std::memory_order_relaxed);
     co_await mx::yield_now();
@@ -91,9 +105,13 @@ mx::task<void> record_worker(std::atomic<unsigned int>& mask) {
 
 mx::task<unsigned int> uses_multiple_workers() {
     std::atomic<unsigned int> mask{0};
-    std::array<mx::JoinHandle<void>, 32> tasks;
+    std::array<mx::JoinHandle<mx::status<mx::error_code>>, 32> tasks;
     for (auto& task : tasks) {
-        task = mx::spawn(record_worker(mask));
+        auto spawned = mx::spawn(record_worker(mask));
+        if (!spawned) {
+            co_return 0U;
+        }
+        task = std::move(*spawned);
     }
     for (auto& task : tasks) {
         while (!task.done()) {
@@ -131,7 +149,7 @@ struct ThreadWakeup {
     }
 };
 
-mx::task<void> wake_from_thread(std::atomic<bool>& awakened) {
+mx::task<mx::status<mx::error_code>> wake_from_thread(std::atomic<bool>& awakened) {
     co_await ThreadWakeup{awakened};
     co_return {};
 }
@@ -154,14 +172,18 @@ mx::task<bool> repeated_external_wakeups() {
     co_return true;
 }
 
-mx::task<void> delayed_external_wakeup(std::atomic<bool>& awakened) {
+mx::task<mx::status<mx::error_code>> delayed_external_wakeup(std::atomic<bool>& awakened) {
     co_await ThreadWakeup{awakened, 100us};
     co_return {};
 }
 
 mx::task<bool> injected_wakeup_while_yielding() {
     std::atomic<bool> awakened{false};
-    auto peer = mx::spawn(delayed_external_wakeup(awakened));
+    auto spawned = mx::spawn(delayed_external_wakeup(awakened));
+    if (!spawned) {
+        co_return false;
+    }
+    auto peer = std::move(*spawned);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!peer.done()) {
         if (std::chrono::steady_clock::now() >= deadline) {

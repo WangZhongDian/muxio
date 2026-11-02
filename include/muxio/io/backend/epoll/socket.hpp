@@ -27,7 +27,7 @@ concept SocketPromise = PromiseWithWaker<P> && PromiseWithCancellation<P>;
 
 template <typename Attempt>
 concept SocketAttempt = requires(Attempt& attempt, pal::NativeSocket fd) {
-    { attempt(fd) } -> std::same_as<expected<std::size_t>>;
+    { attempt(fd) } -> std::same_as<expected<std::size_t, error_code>>;
 };
 
 /// Completion-oriented operation boundary shared by network API types. Linux
@@ -95,7 +95,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t> {
+    [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
         (void)cancellation_.disarm();
         retire();
         if (result_) {
@@ -142,7 +142,7 @@ private:
     pal::NativeSocket fd_;
     SocketOperation operation_;
     Attempt attempt_;
-    expected<std::size_t> result_ = fail(std::errc::operation_in_progress);
+    expected<std::size_t, error_code> result_ = fail(std::errc::operation_in_progress);
     RuntimeContext* runtime_ = nullptr;
     muxio::detail::TaskControl* control_ = nullptr;
     Waker waker_{};
@@ -170,7 +170,7 @@ private:
 
 [[nodiscard]] inline auto submit_accept(const net::Socket& socket) noexcept {
     return SocketAwaitable{socket.native_handle(), SocketOperation::accept,
-                           [](pal::NativeSocket fd) noexcept -> expected<std::size_t> {
+                           [](pal::NativeSocket fd) noexcept -> expected<std::size_t, error_code> {
                                auto client = accept_socket(fd);
                                if (!client) {
                                    return fail(client.error());
@@ -181,7 +181,7 @@ private:
 
 [[nodiscard]] inline auto submit_connect(const net::Socket& socket) noexcept {
     return SocketAwaitable{socket.native_handle(), SocketOperation::connect,
-                           [](pal::NativeSocket) noexcept -> expected<std::size_t> {
+                           [](pal::NativeSocket) noexcept -> expected<std::size_t, error_code> {
                                return std::size_t{0};
                            }};
 }
