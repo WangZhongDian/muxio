@@ -8,13 +8,18 @@ namespace mx = muxio;
 using namespace std::chrono_literals;
 
 mx::task<mx::expected<int, mx::error_code>> compute_answer() {
-    MUXIO_CO_TRY(co_await mx::sleep_for(5ms));
+    auto slept = co_await mx::sleep_for(5ms);
+    if (!slept) {
+        co_return mx::fail(std::move(slept).error());
+    }
     co_return 41;
 }
 
 mx::task<mx::expected<int, mx::error_code>> application() {
     auto answer = co_await compute_answer();
-    MUXIO_CO_TRY(answer);
+    if (!answer) {
+        co_return mx::fail(std::move(answer).error());
+    }
     co_return *answer + 1;
 }
 

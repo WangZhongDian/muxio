@@ -54,8 +54,10 @@ mx::task<mx::status<mx::error_code>> echo_connection(std::size_t id,
 /// Accept forever: every connection becomes an independent detached handler.
 mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
     auto bound = net::TcpListener::bind(endpoint);
-    MUXIO_CO_TRY(bound);
-    net::TcpListener listener = std::move(*bound);
+    if (!bound) {
+        co_return mx::fail(std::move(bound).error());
+    }
+    auto listener = std::move(*bound);
 
     std::printf("echo server listening on ");
     print_endpoint(listener.local_endpoint());
@@ -63,12 +65,18 @@ mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
 
     std::size_t next_id = 0;
     while (true) {
-        auto accepted = co_await listener.accept();
-        MUXIO_CO_TRY(accepted);
+        auto accepted_result = co_await listener.accept();
+        if (!accepted_result) {
+            co_return mx::fail(std::move(accepted_result).error());
+        }
+        auto accepted = std::move(*accepted_result);
 
         const std::size_t id = ++next_id;
         std::printf("connection %zu accepted\n", id);
-        MUXIO_CO_TRY(mx::detach(echo_connection(id, std::move(*accepted))));
+        auto detached = mx::detach(echo_connection(id, std::move(accepted)));
+        if (!detached) {
+            co_return mx::fail(std::move(detached).error());
+        }
     }
 }
 

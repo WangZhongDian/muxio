@@ -35,6 +35,18 @@ nc 127.0.0.1 8080
 
 Press Ctrl-C in the server terminal to stop it.
 
+`example_echo_chain.cpp` is the same echo protocol written with `flow`-based
+error-handling pipelines instead of propagation macros. It starts its own client in the same
+runtime, so it prints a trace and exits on its own:
+
+```sh
+xmake run example_echo_chain                 # ephemeral loopback port
+xmake run example_echo_chain 127.0.0.1:9000  # or an explicit host:port
+```
+
+Each client session is one linear chain (`connect` → send → read → verify), and
+the server handler runs one chain per echo round inside its framing loop.
+
 ## Index
 
 | Example | Shows |
@@ -49,7 +61,9 @@ Press Ctrl-C in the server terminal to stop it.
 | `example_once_and_lazy.cpp` | One-time initialization and lazy caching |
 | `example_oneshot_channel.cpp` | A single-value channel |
 | `example_mpsc_channel.cpp` | Bounded multi-producer channel and backpressure |
+| `example_async_chain.cpp` | `flow` pipelines: `and_then`, `map_error`, `recover`, and `tap_error` |
 | `example_tcp_echo.cpp` | A long-running TCP echo server: bind, accept loop, and detached per-connection echo |
+| `example_echo_chain.cpp` | An echo server and client whose per-connection work uses flows, including `recover` |
 | `example_custom_awaitable.cpp` | A public-API awaiter awakened by another thread |
 | `example_custom_scheduler.cpp` | Supplying a scheduler policy to `Runtime` |
 

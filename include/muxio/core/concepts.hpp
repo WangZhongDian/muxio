@@ -149,6 +149,234 @@ static_assert(!TaskReturnValue<TaskReturnConceptProbe,
 static_assert(!TaskReturnValue<TaskReturnConceptProbe,
                               std::unexpected<std::error_condition>>);
 
+namespace detail {
+
+/// Result of invoking F with a prvalue of type V, or with no argument when V is
+/// void. A plain `std::invoke_result_t<F, void>` is invalid, so the valueless
+/// result form needs its own branch.
+template <typename V, typename F>
+struct InvokeStepResult {
+    using type = std::invoke_result_t<F, V>;
+};
+
+template <typename F>
+struct InvokeStepResult<void, F> {
+    using type = std::invoke_result_t<F>;
+};
+
+template <typename V, typename F>
+using invoke_step_result_t =
+    typename InvokeStepResult<std::remove_cvref_t<V>, std::remove_cvref_t<F>>::type;
+
+/// Whether F is invocable with a prvalue of type V (or with no arguments when V
+/// is void).
+template <typename V, typename F>
+struct StepInvocableImpl
+    : std::bool_constant<std::invocable<std::remove_cvref_t<F>, V>> {};
+
+template <typename F>
+struct StepInvocableImpl<void, F>
+    : std::bool_constant<std::invocable<std::remove_cvref_t<F>>> {};
+
+template <typename V, typename F>
+concept StepInvocable = StepInvocableImpl<V, F>::value;
+
+/// task<expected<V, E>> shaped results.
+template <typename TaskT, typename E>
+struct TaskExpectedWithError : std::false_type {};
+
+template <typename V, typename E2, typename E>
+struct TaskExpectedWithError<task<std::expected<V, E2>>, E>
+    : std::bool_constant<std::same_as<E2, E>> {};
+
+template <typename TaskT>
+struct TaskExpectedTraits {
+    static constexpr bool valid = false;
+};
+
+template <typename V, typename E>
+struct TaskExpectedTraits<task<std::expected<V, E>>> {
+    static constexpr bool valid = true;
+    using value_type = V;
+    using error_type = E;
+};
+
+template <typename TaskT>
+using task_expected_error_t = typename TaskExpectedTraits<std::remove_cvref_t<TaskT>>::error_type;
+
+/// std::expected<U, E> returned synchronously by an async chain continuation.
+template <typename R, typename E>
+struct ExpectedStepShape : std::false_type {};
+
+template <typename V, typename E2, typename E>
+struct ExpectedStepShape<std::expected<V, E2>, E>
+    : std::bool_constant<std::same_as<E2, E> && TaskValue<std::expected<V, E2>>> {};
+
+/// Recovery continuations keep the value type and may select a new error type.
+template <typename R, typename V>
+struct AsyncRecoverShape : std::false_type {};
+
+template <typename V2, typename E2, typename V>
+    requires ExpectedError<E2>
+struct AsyncRecoverShape<task<std::expected<V2, E2>>, V>
+    : std::bool_constant<std::same_as<V2, V>> {};
+
+template <typename R, typename V>
+struct SyncRecoverShape : std::false_type {};
+
+template <typename V2, typename E2, typename V>
+    requires ExpectedError<E2>
+struct SyncRecoverShape<std::expected<V2, E2>, V>
+    : std::bool_constant<std::same_as<V2, V> && TaskValue<std::expected<V2, E2>>> {};
+
+/// Inspection callbacks observe const references and may return anything; the
+/// chain discards the result.
+template <typename V, typename F>
+struct InspectValueInvocable : std::false_type {};
+
+template <typename V, typename F>
+    requires(!std::is_void_v<V> && std::invocable<std::remove_cvref_t<F>, const V&>)
+struct InspectValueInvocable<V, F> : std::true_type {};
+
+template <typename F>
+    requires std::invocable<std::remove_cvref_t<F>>
+struct InspectValueInvocable<void, F> : std::true_type {};
+
+template <typename E, typename F>
+struct InspectErrorInvocable
+    : std::bool_constant<std::invocable<std::remove_cvref_t<F>, const E&>> {};
+
+template <typename Result, typename F>
+struct AsyncThenStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires(ExpectedError<E> && StepInvocable<V, F>)
+struct AsyncThenStepImpl<std::expected<V, E>, F>
+    : TaskExpectedWithError<invoke_step_result_t<V, F>, E> {};
+
+template <typename Result, typename F>
+struct SyncThenStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires(ExpectedError<E> && StepInvocable<V, F>)
+struct SyncThenStepImpl<std::expected<V, E>, F>
+    : ExpectedStepShape<invoke_step_result_t<V, F>, E> {};
+
+template <typename Result, typename F>
+struct TransformStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires(ExpectedError<E> && StepInvocable<V, F>)
+struct TransformStepImpl<std::expected<V, E>, F>
+    : std::bool_constant<TaskValue<std::remove_cvref_t<invoke_step_result_t<V, F>>>> {};
+
+template <typename Result, typename F>
+struct TransformErrorStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires(ExpectedError<E> && StepInvocable<E, F>)
+struct TransformErrorStepImpl<std::expected<V, E>, F>
+    : std::bool_constant<
+          ExpectedError<std::remove_cvref_t<invoke_step_result_t<E, F>>>> {};
+
+template <typename Result, typename F>
+struct AsyncRecoverStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires(ExpectedError<E> && StepInvocable<E, F>)
+struct AsyncRecoverStepImpl<std::expected<V, E>, F>
+    : AsyncRecoverShape<invoke_step_result_t<E, F>, V> {};
+
+template <typename Result, typename F>
+struct SyncRecoverStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires(ExpectedError<E> && StepInvocable<E, F>)
+struct SyncRecoverStepImpl<std::expected<V, E>, F>
+    : SyncRecoverShape<invoke_step_result_t<E, F>, V> {};
+
+template <typename Result, typename F>
+struct InspectValueStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires ExpectedError<E>
+struct InspectValueStepImpl<std::expected<V, E>, F>
+    : InspectValueInvocable<V, F> {};
+
+template <typename Result, typename F>
+struct InspectErrorStepImpl : std::false_type {};
+
+template <typename V, typename E, typename F>
+    requires ExpectedError<E>
+struct InspectErrorStepImpl<std::expected<V, E>, F>
+    : InspectErrorInvocable<E, F> {};
+
+} // namespace detail
+
+/// A fallible async continuation: `F(V) -> task<expected<U, E>>` keeping the
+/// enclosing error type `E`; unused for `expected<void, E>` results where `F`
+/// takes no arguments.
+template <typename Result, typename F>
+concept AsyncThenStep =
+    detail::AsyncThenStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// A fallible synchronous continuation: `F(V) -> expected<U, E>` keeping `E`.
+template <typename Result, typename F>
+concept SyncThenStep =
+    detail::SyncThenStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// An infallible synchronous mapping: `F(V) -> U`, including `U = void`.
+template <typename Result, typename F>
+concept TransformStep =
+    detail::TransformStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// A synchronous error mapping: `F(E) -> E2` for another usable error type `E2`.
+template <typename Result, typename F>
+concept TransformErrorStep =
+    detail::TransformErrorStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// An async recovery: `F(E) -> task<expected<V, E2>>` preserving the value type.
+template <typename Result, typename F>
+concept AsyncRecoverStep =
+    detail::AsyncRecoverStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// A synchronous recovery: `F(E) -> expected<V, E2>` preserving the value type.
+template <typename Result, typename F>
+concept SyncRecoverStep =
+    detail::SyncRecoverStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// A success-path side effect observing `const V&`; the result is unchanged.
+template <typename Result, typename F>
+concept InspectValueStep =
+    detail::InspectValueStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+/// An error-path side effect observing `const E&`; the result is unchanged.
+template <typename Result, typename F>
+concept InspectErrorStep =
+    detail::InspectErrorStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
+
+using ChainConceptProbe = std::expected<int, error_code>;
+using AsyncChainStepProbe = task<ChainConceptProbe> (*)(int);
+using SyncChainStepProbe = ChainConceptProbe (*)(int);
+using PlainTaskStepProbe = task<int> (*)(int);
+
+static_assert(AsyncThenStep<ChainConceptProbe, AsyncChainStepProbe>);
+static_assert(!AsyncThenStep<ChainConceptProbe, SyncChainStepProbe>);
+static_assert(!AsyncThenStep<ChainConceptProbe, PlainTaskStepProbe>);
+static_assert(SyncThenStep<ChainConceptProbe, SyncChainStepProbe>);
+static_assert(!SyncThenStep<ChainConceptProbe, AsyncChainStepProbe>);
+static_assert(TransformStep<ChainConceptProbe, long (*)(int)>);
+static_assert(!TransformStep<int, long (*)(int)>);
+static_assert(TransformErrorStep<ChainConceptProbe, error_code (*)(error_code)>);
+static_assert(!TransformErrorStep<ChainConceptProbe, std::errc (*)(error_code)>);
+static_assert(AsyncRecoverStep<ChainConceptProbe,
+                               task<ChainConceptProbe> (*)(error_code)>);
+static_assert(!AsyncRecoverStep<ChainConceptProbe,
+                                task<std::expected<long, error_code>> (*)(error_code)>);
+static_assert(SyncRecoverStep<ChainConceptProbe, ChainConceptProbe (*)(error_code)>);
+static_assert(InspectValueStep<ChainConceptProbe, void (*)(const int&)>);
+static_assert(InspectErrorStep<ChainConceptProbe, void (*)(const error_code&)>);
+
 /// CRTP promise types are class types. This remains valid while the derived
 /// promise is incomplete during base-class instantiation.
 template <typename T>

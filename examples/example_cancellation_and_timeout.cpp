@@ -18,29 +18,45 @@ mx::task<mx::expected<int, mx::error_code>> cancellable_task(CancellationState& 
         std::puts("cancellation received; running cleanup");
         {
             auto shield = co_await mx::cancellation_shield();
-            MUXIO_CO_TRY(co_await mx::sleep_for(1ms));
+            auto cleanup = co_await mx::sleep_for(1ms);
+            if (!cleanup) {
+                co_return mx::fail(std::move(cleanup).error());
+            }
         }
-        MUXIO_CO_TRY(co_await mx::cancellation_point());
+        auto cancellation = co_await mx::cancellation_point();
+        if (!cancellation) {
+            co_return mx::fail(std::move(cancellation).error());
+        }
     }
     co_return 1;
 }
 
 mx::task<mx::expected<int, mx::error_code>> slow_task() {
-    MUXIO_CO_TRY(co_await mx::sleep_for(100ms));
+    auto slept = co_await mx::sleep_for(100ms);
+    if (!slept) {
+        co_return mx::fail(std::move(slept).error());
+    }
     co_return 7;
 }
 
 mx::task<mx::status<mx::error_code>> demo() {
     CancellationState state;
     auto child = mx::spawn(cancellable_task(state));
-    MUXIO_CO_TRY(child);
+    if (!child) {
+        co_return mx::fail(std::move(child).error());
+    }
     while (!state.started.load(std::memory_order_acquire)) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto yielded = co_await mx::yield_now();
+        if (!yielded) {
+            co_return mx::fail(std::move(yielded).error());
+        }
     }
 
     child->cancel();
     auto cancelled = co_await std::move(*child);
-    MUXIO_CO_TRY(cancelled);
+    if (!cancelled) {
+        co_return mx::fail(std::move(cancelled).error());
+    }
     if (!*cancelled) {
         std::printf("joined cancellation: %s\n", cancelled->error().message().c_str());
     }

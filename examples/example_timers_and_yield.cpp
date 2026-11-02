@@ -9,15 +9,24 @@ using namespace std::chrono_literals;
 mx::task<mx::status<mx::error_code>> timeline() {
     std::puts("task started");
 
-    MUXIO_CO_TRY(co_await mx::sleep_for(10ms));
+    auto slept = co_await mx::sleep_for(10ms);
+    if (!slept) {
+        co_return mx::fail(std::move(slept).error());
+    }
     std::puts("after sleep_for");
 
     for (int step = 1; step <= 3; ++step) {
         std::printf("cooperative step %d\n", step);
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto yielded = co_await mx::yield_now();
+        if (!yielded) {
+            co_return mx::fail(std::move(yielded).error());
+        }
     }
 
-    MUXIO_CO_TRY(co_await mx::sleep_until(mx::Clock::now() + 10ms));
+    auto until = co_await mx::sleep_until(mx::Clock::now() + 10ms);
+    if (!until) {
+        co_return mx::fail(std::move(until).error());
+    }
     std::puts("after sleep_until");
     co_return mx::status<mx::error_code>{};
 }

@@ -24,11 +24,15 @@ mx::task<mx::status<mx::error_code>> submit_from_foreign_thread(mx::RuntimeHandl
     producer.join();
 
     if (!submission.child) {
-        co_return mx::fail(submission.child.error());
+        co_return mx::fail(std::move(submission.child).error());
     }
     auto completed = co_await std::move(*submission.child);
-    MUXIO_CO_TRY(completed);
-    MUXIO_CO_TRY(*completed);
+    if (!completed) {
+        co_return mx::fail(std::move(completed).error());
+    }
+    if (!*completed) {
+        co_return mx::fail(std::move(*completed).error());
+    }
     std::puts("foreign thread submitted and joined a task");
     co_return mx::status<mx::error_code>{};
 }

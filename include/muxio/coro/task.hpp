@@ -598,8 +598,252 @@ public:
         return Awaiter{std::exchange(h_, {})};
     }
 
+    // Low-level error adapters retained for compatibility. Prefer flow(...)
+    // with and_then/map/map_error/recover/tap/tap_error in new code. They exist
+    // only when the task value is an expected/status result and each node still
+    // returns an ordinary task. Error domains are never converted implicitly.
+    template <typename F>
+        requires AsyncThenStep<T, F>
+    [[nodiscard]] auto and_then(F f) &&;
+
+    template <typename F>
+        requires SyncThenStep<T, F>
+    [[nodiscard]] auto and_then(F f) &&;
+
+    template <typename F>
+        requires TransformStep<T, F>
+    [[nodiscard]] auto transform(F f) &&;
+
+    template <typename F>
+        requires TransformErrorStep<T, F>
+    [[nodiscard]] auto transform_error(F f) &&;
+
+    template <typename F>
+        requires AsyncRecoverStep<T, F>
+    [[nodiscard]] auto or_else(F f) &&;
+
+    template <typename F>
+        requires SyncRecoverStep<T, F>
+    [[nodiscard]] auto or_else(F f) &&;
+
+    template <typename F>
+        requires InspectValueStep<T, F>
+    [[nodiscard]] auto inspect(F f) &&;
+
+    template <typename F>
+        requires InspectErrorStep<T, F>
+    [[nodiscard]] auto inspect_error(F f) &&;
+
 private:
     Handle h_{};
 };
+
+namespace detail {
+
+/// Awaits `source`, then runs a fallible async continuation.  The public member
+/// is a plain forwarder instead of a coroutine: `*this` refers to a temporary
+/// task whose lifetime ends before a coroutine body would first run, so the
+/// task moves into this helper frame at call time.
+template <typename V, typename E, typename F>
+    requires AsyncThenStep<std::expected<V, E>, F>
+auto chain_and_then_async(task<std::expected<V, E>> source, F f) -> invoke_step_result_t<V, F> {
+    auto result = co_await std::move(source);
+    if (!result) {
+        co_return ::muxio::fail(std::move(result).error());
+    }
+    if constexpr (std::is_void_v<V>) {
+        co_return co_await std::invoke(std::move(f));
+    } else {
+        co_return co_await std::invoke(std::move(f), std::move(*result));
+    }
+}
+
+/// Awaits `source`, then runs a fallible synchronous continuation.
+template <typename V, typename E, typename F>
+    requires SyncThenStep<std::expected<V, E>, F>
+auto chain_and_then_sync(task<std::expected<V, E>> source, F f)
+    -> task<std::remove_cvref_t<invoke_step_result_t<V, F>>> {
+    auto result = co_await std::move(source);
+    if (!result) {
+        co_return ::muxio::fail(std::move(result).error());
+    }
+    if constexpr (std::is_void_v<V>) {
+        co_return std::invoke(std::move(f));
+    } else {
+        co_return std::invoke(std::move(f), std::move(*result));
+    }
+}
+
+/// Awaits `source`, then maps the value synchronously.
+template <typename V, typename E, typename F>
+    requires TransformStep<std::expected<V, E>, F>
+auto chain_transform(task<std::expected<V, E>> source, F f)
+    -> task<std::expected<std::remove_cvref_t<invoke_step_result_t<V, F>>, E>> {
+    using mapped_value = std::remove_cvref_t<invoke_step_result_t<V, F>>;
+    auto result = co_await std::move(source);
+    if (!result) {
+        co_return ::muxio::fail(std::move(result).error());
+    }
+    if constexpr (std::is_void_v<V>) {
+        if constexpr (std::is_void_v<mapped_value>) {
+            std::invoke(std::move(f));
+            co_return std::expected<void, E>{};
+        } else {
+            co_return std::expected<mapped_value, E>{std::invoke(std::move(f))};
+        }
+    } else {
+        if constexpr (std::is_void_v<mapped_value>) {
+            std::invoke(std::move(f), std::move(*result));
+            co_return std::expected<void, E>{};
+        } else {
+            co_return std::expected<mapped_value, E>{
+                std::invoke(std::move(f), std::move(*result))};
+        }
+    }
+}
+
+/// Awaits `source`, then maps the error synchronously, keeping the value.
+template <typename V, typename E, typename F>
+    requires TransformErrorStep<std::expected<V, E>, F>
+auto chain_transform_error(task<std::expected<V, E>> source, F f)
+    -> task<std::expected<V, std::remove_cvref_t<invoke_step_result_t<E, F>>>> {
+    using mapped_error = std::remove_cvref_t<invoke_step_result_t<E, F>>;
+    auto result = co_await std::move(source);
+    if (!result) {
+        co_return ::muxio::fail(std::invoke(std::move(f), std::move(result).error()));
+    }
+    if constexpr (std::is_void_v<V>) {
+        co_return std::expected<void, mapped_error>{};
+    } else {
+        co_return std::expected<V, mapped_error>{std::move(*result)};
+    }
+}
+
+/// Awaits `source`; on failure awaits an async recovery, otherwise forwards the
+/// original value.  The recovery keeps the value type and may select a new E.
+template <typename V, typename E, typename F>
+    requires AsyncRecoverStep<std::expected<V, E>, F>
+auto chain_or_else_async(task<std::expected<V, E>> source, F f) -> invoke_step_result_t<E, F> {
+    using recovery_result = invoke_step_result_t<E, F>;
+    using mapped_error = task_expected_error_t<recovery_result>;
+    auto result = co_await std::move(source);
+    if (result) {
+        if constexpr (std::is_void_v<V>) {
+            co_return std::expected<void, mapped_error>{};
+        } else {
+            co_return std::expected<V, mapped_error>{std::move(*result)};
+        }
+    }
+    co_return co_await std::invoke(std::move(f), std::move(result).error());
+}
+
+/// Awaits `source`; on failure runs a synchronous recovery.
+template <typename V, typename E, typename F>
+    requires SyncRecoverStep<std::expected<V, E>, F>
+auto chain_or_else_sync(task<std::expected<V, E>> source, F f)
+    -> task<std::remove_cvref_t<invoke_step_result_t<E, F>>> {
+    using recovery_result = std::remove_cvref_t<invoke_step_result_t<E, F>>;
+    using mapped_error = typename ExpectedTraits<recovery_result>::error_type;
+    auto result = co_await std::move(source);
+    if (result) {
+        if constexpr (std::is_void_v<V>) {
+            co_return std::expected<void, mapped_error>{};
+        } else {
+            co_return std::expected<V, mapped_error>{std::move(*result)};
+        }
+    }
+    co_return std::invoke(std::move(f), std::move(result).error());
+}
+
+/// Observes a successful value without changing the result.
+template <typename V, typename E, typename F>
+    requires InspectValueStep<std::expected<V, E>, F>
+auto chain_inspect(task<std::expected<V, E>> source, F f) -> task<std::expected<V, E>> {
+    auto result = co_await std::move(source);
+    if (!result) {
+        co_return std::move(result);
+    }
+    if constexpr (std::is_void_v<V>) {
+        std::invoke(std::move(f));
+        co_return std::expected<void, E>{};
+    } else {
+        std::invoke(std::move(f), std::as_const(*result));
+        co_return std::move(result);
+    }
+}
+
+/// Observes a failure without changing the result.
+template <typename V, typename E, typename F>
+    requires InspectErrorStep<std::expected<V, E>, F>
+auto chain_inspect_error(task<std::expected<V, E>> source, F f) -> task<std::expected<V, E>> {
+    auto result = co_await std::move(source);
+    if (!result) {
+        std::invoke(std::move(f), std::as_const(result.error()));
+        co_return std::move(result);
+    }
+    if constexpr (std::is_void_v<V>) {
+        co_return std::expected<void, E>{};
+    } else {
+        co_return std::move(result);
+    }
+}
+
+} // namespace detail
+
+template <TaskValue T>
+template <typename F>
+    requires AsyncThenStep<T, F>
+auto task<T>::and_then(F f) && {
+    return detail::chain_and_then_async(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires SyncThenStep<T, F>
+auto task<T>::and_then(F f) && {
+    return detail::chain_and_then_sync(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires TransformStep<T, F>
+auto task<T>::transform(F f) && {
+    return detail::chain_transform(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires TransformErrorStep<T, F>
+auto task<T>::transform_error(F f) && {
+    return detail::chain_transform_error(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires AsyncRecoverStep<T, F>
+auto task<T>::or_else(F f) && {
+    return detail::chain_or_else_async(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires SyncRecoverStep<T, F>
+auto task<T>::or_else(F f) && {
+    return detail::chain_or_else_sync(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires InspectValueStep<T, F>
+auto task<T>::inspect(F f) && {
+    return detail::chain_inspect(std::move(*this), std::move(f));
+}
+
+template <TaskValue T>
+template <typename F>
+    requires InspectErrorStep<T, F>
+auto task<T>::inspect_error(F f) && {
+    return detail::chain_inspect_error(std::move(*this), std::move(f));
+}
 
 } // namespace muxio

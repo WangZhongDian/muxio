@@ -47,7 +47,8 @@ C++ stackless coroutines suspend cooperatively. The runtime does not preempt a
 CPU loop that never reaches a suspension point. Use a checked yield to cooperate:
 
 ```cpp
-MUXIO_CO_TRY(co_await muxio::yield_now());
+auto yielded = co_await muxio::yield_now();
+if (!yielded) co_return muxio::fail(std::move(yielded).error());
 ```
 
 ## Usage
@@ -58,7 +59,8 @@ Default multi-core runtime:
 #include <muxio/muxio.hpp>
 
 muxio::task<muxio::expected<int, muxio::error_code>> fetch() {
-    MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{10}));
+    auto slept = co_await muxio::sleep_for(std::chrono::milliseconds{10});
+    if (!slept) co_return muxio::fail(std::move(slept).error());
     co_return 42;
 }
 
@@ -165,10 +167,66 @@ that can fail must carry that error explicitly, for example
 `task<muxio::expected<T, muxio::error_code>>` or
   `task<muxio::status<muxio::error_code>>`; system APIs use the explicit
   `muxio::error_code` error type, while user APIs may choose any `E`. Return
-  failures with
-`co_return muxio::fail(ec);`. `MUXIO_CO_TRY(expr)` is valid only when the
-enclosing task returns an expected/status value, and propagates the error from
-that enclosing task. It does not unwrap errors from plain `task<T>`.
+  failures with `co_return muxio::fail(ec);`. In coroutine bodies, use explicit
+  checks so loops, branches, joins and cleanup remain visible in the source.
+
+### Error-handling flows
+
+A task whose value is `std::expected<T, E>` (including `muxio::status<E>`)
+can be lifted into a lazy `flow`. Every flow finishes as an ordinary
+`task<...>`, so `block_on`, `co_await`, `spawn`, `detach`, `timeout` and
+cancellation compose unchanged. Flows are the preferred error-handling API;
+coroutine bodies use explicit checks when loops or branching are needed.
+
+| Method | Continuation | Result |
+| --- | --- | --- |
+| `and_then(f)` | `V -> task<expected<U, E>>` or `V -> expected<U, E>` | `task<expected<U, E>>` |
+| `map(f)` | `V -> U` (synchronous, `U` may be `void`) | `task<expected<U, E>>` |
+| `map_error(f)` | `E -> E2` (synchronous) | `task<expected<V, E2>>` |
+| `recover(f)` | `E -> task<expected<V, E2>>` or `E -> expected<V, E2>` | `task<expected<V, E2>>` |
+| `tap(f)` | `const V& -> ignorable` | `task<expected<V, E>>` |
+| `tap_error(f)` | `const E& -> ignorable` | `task<expected<V, E>>` |
+
+```cpp
+struct AppError { int code; };
+
+muxio::task<std::expected<Response, AppError>> request(Endpoint endpoint) {
+    return muxio::flow(connect(endpoint))
+        .map_error(to_app_error)                       // error_code -> AppError
+        .and_then(send_request)                        // async fallible step
+        .and_then(parse_response)                      // sync fallible step
+        .map(normalize)                                // infallible value map
+        .recover(cached_response)                      // async recovery
+        .tap_error([](const AppError& error) { log(error); })
+        .run();
+}
+```
+
+Rules:
+
+- The error domain is explicit: `and_then` requires the same `E` as the current
+  result. Convert between domains only with `map_error` (keeps the value)
+  or `recover` (recovery: keeps the value type, may change the error type).
+- `V = void` (`muxio::status<E>`) uses nullary continuations, for example
+  `ok_tick().and_then(step)` where `step()` returns `task<status<E>>`.
+- Continuations are moved into the node frame, so move-only values and
+  move-only callables are supported. Nodes stay lazy until awaited/spawned.
+- Use flows for one-shot linear pipelines. Loops and state machines remain
+  ordinary coroutine bodies with explicit checks. A flow can start from either
+  a task or an already-computed `expected`, so synchronous heads such as
+  `TcpListener::bind` do not need a lifting coroutine.
+- A chain node threads exactly one value, and the error stays single-layered.
+  Fan-out/join shapes (`spawn` two tasks, join both) and nested results such as
+  `co_await JoinHandle<T>` → `expected<T, error_code>` (where `T` is itself an
+  `expected`) have no chain equivalent: joining needs an explicit inner check,
+  so keep the orchestration in a coroutine and chain the linear steps.
+- `flow(...).run()` returns a normal lazy task. `xmake run muxio_bench_chain`
+  reports the current per-step overhead; keep very hot per-packet paths inside
+  one coroutine body when a hand-written loop is measurably faster.
+
+Cancellation and timeout behave exactly as for a hand-written coroutine: flow
+steps are ordinary lazy tasks, so `timeout(duration, flow(...).run())` and
+`JoinHandle::cancel()` reach the step that is currently awaiting.
 
 ## Cooperative cancellation and timeout
 
@@ -194,9 +252,11 @@ cancellation should be observed:
 muxio::task<muxio::status<muxio::error_code>> cleanup() {
     {
         auto shield = co_await muxio::cancellation_shield();
-        MUXIO_CO_TRY(co_await muxio::sleep_for(std::chrono::milliseconds{1}));
+        auto slept = co_await muxio::sleep_for(std::chrono::milliseconds{1});
+        if (!slept) co_return muxio::fail(std::move(slept).error());
     }
-    MUXIO_CO_TRY(co_await muxio::cancellation_point());
+    auto cancellation = co_await muxio::cancellation_point();
+    if (!cancellation) co_return muxio::fail(std::move(cancellation).error());
     co_return {};
 }
 ```
@@ -252,9 +312,9 @@ commands. The scheduler hot path does not take an I/O mutex.
 ```cpp
 muxio::task<muxio::status<muxio::error_code>> client() {
     auto connected = co_await muxio::io::net::connect("127.0.0.1:8080");
-    MUXIO_CO_TRY(connected);
+    if (!connected) co_return muxio::fail(std::move(connected).error());
     auto sent = co_await connected->write_all("hello\n");
-    MUXIO_CO_TRY(sent);
+    if (!sent) co_return muxio::fail(std::move(sent).error());
     co_return {};
 }
 ```
@@ -272,13 +332,13 @@ include/muxio/
   core/     error, clock, waker, Runnable, concepts
   runtime/  RuntimeContext, execution context, EventLoop
   sched/    LocalScheduler, WorkStealingScheduler, queues, timers
-  coro/     task and atomic task execution protocol
+  coro/     task, task execution protocol, and error-handling chains
   api/      Runtime, block_on, spawn, timers, timeout
   io/       networking and platform I/O backends
   pal/      native socket ownership and system calls
   sync/     cancellation-aware synchronization primitives
-test/       scheduler, coroutine, synchronization, lifecycle and TCP tests
-bench/      bounded coroutine scheduling and I/O benchmarks
+test/       scheduler, coroutine, error-chain, synchronization, lifecycle and TCP tests
+bench/      bounded coroutine scheduling, error-chain and I/O benchmarks
 ```
 
 ## Build and verification
@@ -292,12 +352,13 @@ xmake build -v
 xmake test -v
 xmake run muxio_bench
 xmake run muxio_bench_io
+xmake run muxio_bench_chain
 ```
 
 The test configuration includes scheduler, coroutine/cancellation/timeout,
-synchronization (Local, one-worker, and four-worker), lifecycle, and TCP cases,
-with ASan/UBSan variants. Optional ThreadSanitizer synchronization tests are
-enabled at configure time:
+task error-chain, synchronization (Local, one-worker, and four-worker),
+lifecycle, and TCP cases, with ASan/UBSan variants. Optional ThreadSanitizer
+synchronization tests are enabled at configure time:
 
 ```sh
 xmake f -m release -y --sync_tsan=y

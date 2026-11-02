@@ -9,6 +9,7 @@ local examples = {
     "once_and_lazy",
     "oneshot_channel",
     "mpsc_channel",
+    "async_chain",
     "custom_awaitable",
     "custom_scheduler",
 }
@@ -27,6 +28,13 @@ if is_plat("linux") then
         set_kind("binary")
         set_default(false)
         add_files("example_tcp_echo.cpp")
+        add_deps("libmuxio")
+        add_cxflags("-fno-exceptions")
+
+    target("example_echo_chain")
+        set_kind("binary")
+        set_default(false)
+        add_files("example_echo_chain.cpp")
         add_deps("libmuxio")
         add_cxflags("-fno-exceptions")
 end

@@ -20,9 +20,24 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   error type `E` explicitly.
 - Valueless success uses `muxio::status<muxio::error_code>` for system APIs;
   failure uses `muxio::fail(ec)` or `muxio::fail(std::errc::...)`.
-- Propagate errors inside coroutines with `MUXIO_CO_TRY(expr)`. It is valid only
-  when the enclosing task returns `expected`/`status`; do not use it to unwrap a
-  plain `task<T>`. Do not hand-write `if (!r) co_return ...` boilerplate.
+- Prefer `flow(...).and_then(...).run()` for linear fallible pipelines. In
+  coroutine bodies with loops, branches or joins, propagate with explicit
+  `if (!result) co_return fail(...)` checks. `MUXIO_CO_TRY` and
+  `MUXIO_CO_TRY_INTO` remain compatibility conveniences only; do not use them
+  in examples or new API documentation.
+- One-shot linear pipelines should use `flow(...).and_then(...).run()`:
+  `and_then` (async or sync fallible continuation), `map` (sync value map),
+  `map_error` (sync error-domain map), `recover` (async or sync recovery),
+  and `tap` / `tap_error` (observation). They operate on expected/status
+  tasks, the finished flow returns an ordinary `task`, and `and_then` requires
+  the same `E`; switch error domains only through `map_error`/`recover`.
+  Keep explicit checks for coroutine bodies with loops and branches.
+- Flows can start from a `task` or a synchronous `expected`, including
+  `spawn`, `detach` and calls such as `TcpListener::bind`. A flow threads one
+  value with a single error layer, so
+  fan-out/join shapes and nested results (`co_await JoinHandle<T>` yields
+  `expected<T, error_code>` even when `T` is itself an `expected`, requiring an
+  explicit inner check) stay in coroutine bodies with the linear steps chained.
 - `task<void>` success is `co_return {};`. A fallible task must explicitly use
   `task<std::expected<T, E>>`; system APIs use
   `task<muxio::expected<T, muxio::error_code>>` or
@@ -31,7 +46,9 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 
 ### Templates & concepts
 - Every template boundary must be constrained by a concept. No bare `typename` generics.
-- Existing concepts: `Awaiter` / `Awaitable` / `PromiseWithWaker` / `PromiseWithExecutor` / `Scheduler`.
+- Existing concepts: `Awaiter` / `Awaitable` / `PromiseWithWaker` / `PromiseWithExecutor` / `Scheduler`,
+  plus the chain-step concepts `AsyncThenStep` / `SyncThenStep` / `TransformStep` / `TransformErrorStep` /
+  `AsyncRecoverStep` / `SyncRecoverStep` / `InspectValueStep` / `InspectErrorStep`.
 - Put new concepts in `core/concepts.hpp`, use `requires` clauses, never `enable_if` / SFINAE.
 
 ### Performance red lines
@@ -48,6 +65,9 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - `co_await` on `task<T>` yields `T` directly. Errors must be explicit in the
   task value, such as `task<std::expected<T, E>>`; `MUXIO_CO_TRY` only applies
   to an enclosing task whose result is `expected`/`status`.
+- Flow stages are lazy and continuations are moved into stage values. Keep the
+  public flow members non-coroutine forwarders: a member coroutine would capture
+  `this` past the lifetime of the temporary flow object.
 
 ### Code style
 - Namespace `muxio`; implementation details in `muxio::detail`.
@@ -56,9 +76,25 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Header-only. Do not add `.cpp` files.
 
 ### Verification
-- After any change: `xmake run muxio_test` must pass all cases.
+- After any change: `xmake test` must pass all cases.
 - Memory/lifetime changes must pass `-fsanitize=address,undefined`.
-- Do not regress the existing benchmarks (`xmake run muxio_bench`) by an order of magnitude.
+- Do not regress the existing benchmarks (`xmake run muxio_bench`,
+  `xmake run muxio_bench_io`) by an order of magnitude; `xmake run
+  muxio_bench_chain` records the per-node error-chain overhead.
+
+### Process and signal safety
+- Never send session-wide signals from background or orphaned shells: no
+  `kill -1`, `kill 0`, `kill -INT $PPID`, or broad `pkill -f` patterns. An
+  orphaned `sh` is reparented to `systemd --user`, so `$PPID` can resolve to the
+  user session manager and permanently end the desktop session.
+- To interrupt a long-running command, use
+  `timeout --signal=INT --kill-after=10s 20s <cmd>`, or record the real PID
+  first and signal that exact PID.
+- Do not run orphaned watchdogs (`(sleep N; kill ...) &`) inside gdb or any
+  other pty-driven session; use gdb's own Python timer with
+  `os.kill(os.getpid(), signal.SIGINT)` or an explicit PID.
+- Keep long builds and tests in managed background jobs, `tmux`, or `setsid`
+  so they are decoupled from the session process group.
 
 ### Compiler support
 - Primary target: GCC 13+.

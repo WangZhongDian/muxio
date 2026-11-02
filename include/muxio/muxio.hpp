@@ -12,6 +12,7 @@
 #include <muxio/runtime/context.hpp>
 #include <muxio/runtime/event_loop.hpp>
 #include <muxio/coro/task.hpp>
+#include <muxio/coro/flow.hpp>
 #include <muxio/api/runtime.hpp>
 #include <muxio/sync/mutex.hpp>
 #include <muxio/sync/rw_lock.hpp>

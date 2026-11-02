@@ -7,12 +7,19 @@ namespace mx = muxio;
 
 mx::task<mx::status<mx::error_code>> demo() {
     auto made = mx::channel::make_oneshot<std::string>();
-    MUXIO_CO_TRY(made);
+    if (!made) {
+        co_return mx::fail(std::move(made).error());
+    }
     auto pair = std::move(*made);
 
-    MUXIO_CO_TRY(co_await pair.sender.send(std::string{"hello from oneshot"}));
+    auto sent = co_await pair.sender.send(std::string{"hello from oneshot"});
+    if (!sent) {
+        co_return mx::fail(std::move(sent).error());
+    }
     auto received = co_await pair.receiver.recv();
-    MUXIO_CO_TRY(received);
+    if (!received) {
+        co_return mx::fail(std::move(received).error());
+    }
     std::printf("received: %s\n", received->c_str());
 
     auto closed = pair.receiver.try_recv();

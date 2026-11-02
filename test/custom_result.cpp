@@ -126,6 +126,26 @@ mx::task<CustomResult> successful_producer() {
     co_return 42;
 }
 
+CustomResult sync_producer() { return 42; }
+
+mx::task<CustomResult> bind_awaited_success() {
+    MUXIO_CO_TRY_INTO(value, co_await successful_producer());
+    static_assert(std::same_as<decltype(value), int>);
+    co_return value + 1;
+}
+
+mx::task<CustomResult> bind_sync_success() {
+    MUXIO_CO_TRY_INTO(value, sync_producer());
+    static_assert(std::same_as<decltype(value), int>);
+    co_return value + 1;
+}
+
+mx::task<CustomResult> bind_propagates() {
+    MUXIO_CO_TRY_INTO(value, co_await producer());
+    static_assert(std::same_as<decltype(value), int>);
+    co_return value;
+}
+
 mx::task<CustomStatus> status_task(bool should_fail) {
     if (should_fail) {
         co_return mx::fail_as<CustomError>(CustomError{23});
@@ -191,6 +211,24 @@ int main() {
         CHECK(failed.has_value());
         CHECK(!failed->has_value());
         CHECK(failed->error() == CustomError{17});
+    }
+
+    {
+        mx::LocalRuntime runtime;
+        auto awaited = runtime.block_on(bind_awaited_success());
+        CHECK(awaited.has_value());
+        CHECK(awaited->has_value());
+        CHECK(**awaited == 43);
+
+        auto sync = runtime.block_on(bind_sync_success());
+        CHECK(sync.has_value());
+        CHECK(sync->has_value());
+        CHECK(**sync == 43);
+
+        auto propagated = runtime.block_on(bind_propagates());
+        CHECK(propagated.has_value());
+        CHECK(!propagated->has_value());
+        CHECK(propagated->error() == CustomError{17});
     }
 
     if (failures == 0) {
