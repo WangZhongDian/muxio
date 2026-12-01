@@ -67,36 +67,3 @@ template <detail::ExpectedError E, typename T>
 }
 
 } // namespace muxio
-
-/// Short-circuit error propagation inside a coroutine whose result is
-/// `task<expected<T, E>>` or `task<status<E>>`. The propagated error keeps the
-/// exact error type `E`; this macro must not be used with a bare `task<T>`.
-///
-///     auto result = co_await do_io();
-///     MUXIO_CO_TRY(result);
-///     use(*result);
-#define MUXIO_CO_TRY(expr)                                                        \
-    if (auto&& _muxio_try_ = (expr); !_muxio_try_)                                \
-        co_return ::muxio::fail(std::move(_muxio_try_).error())
-
-/// Bind the success value of a fallible coroutine step while propagating the
-/// error, as the one-line form of the common
-///
-///     auto result = co_await do_io();
-///     MUXIO_CO_TRY(result);
-///     use(*result);
-///
-/// pattern:
-///
-///     MUXIO_CO_TRY_INTO(value, co_await do_io());
-///     use(value);
-///
-/// `value` has the exact value type `T` of the enclosing `expected<T, E>`
-/// result and the error keeps that exact `E`. The macro expands to statements:
-/// use it as its own statement, never as the unbraced body of an `if`/`else`.
-/// Only value-bearing results are accepted; use `MUXIO_CO_TRY` for `status<E>`.
-#define MUXIO_CO_TRY_INTO(name, expr)                                             \
-    auto&& _muxio_try_##name = (expr);                                            \
-    if (!_muxio_try_##name)                                                       \
-        co_return ::muxio::fail(std::move(_muxio_try_##name).error());            \
-    auto name = std::move(*_muxio_try_##name)

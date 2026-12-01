@@ -29,7 +29,7 @@ xmake run muxio_bench_io          # Single-connection 1-byte TCP loopback round-
 
 | Target | Source | Focus |
 | --- | --- | --- |
-| `muxio_bench_memory` | `bench_memory.cpp` | Exact byte-level heap accounting (`operator new`/`delete` + `malloc_usable_size` + `/proc/self/status` `VmRSS`/`VmHWM`) for 10,000 and 100,000 coroutines: unspawned frames, active spawned tasks, detached tasks, armed timers, mutex waiters, and zero-allocation wakeup verification |
+| `muxio_bench_memory` | `bench_memory.cpp` | Exact byte-level heap accounting (`operator new`/`delete` + `malloc_usable_size` + `/proc/self/status` `VmRSS`/`VmHWM`) for 10,000 and 100,000 coroutines: unspawned frames, active spawned tasks, detached tasks, armed timers, mutex waiters, pooled frame allocation, and zero-allocation wakeup verification |
 | `muxio_bench_sched` | `bench_sched.cpp` | 10,000-coroutine `spawn` + `JoinHandle` wave, 10,000 / 50,000 `detach` storm, 10,000 concurrent coroutines x 100 yields (1,000,000 switches), 10,000-deep symmetric transfer call chain, and multi-thread `RuntimeHandle` external injection across `LocalRuntime` and `WorkStealingScheduler` |
 | `muxio_bench_timer` | `bench_timer.cpp` | 10,000 simultaneous timers (same-deadline and scrambled deadlines), 10,000-timer O(log n) indexed min-heap cancellation storm, and `timeout()` fast-path arm/disarm vs expiration storm |
 | `muxio_bench_sync` | `bench_sync.cpp` | `sync::Mutex` uncontended & 10,000-waiter contention, `sync::Semaphore` 10,000-task concurrency limiter, `sync::RwLock` 95/5 read-heavy & 50/50 write-heavy contention, `sync::Event` 10,000-waiter thundering-herd broadcast, and `sync::Lazy<T>` 10,000-caller single-flight initialization |

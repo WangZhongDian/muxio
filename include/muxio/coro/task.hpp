@@ -3,14 +3,13 @@
 #include <atomic>
 #include <cassert>
 #include <concepts>
-#include <condition_variable>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <mutex>
 #include <new>
 #include <optional>
+#include <thread>
 #include <type_traits>
 #include <variant>
 #include <utility>
@@ -20,6 +19,7 @@
 #include <muxio/core/error.hpp>
 #include <muxio/core/runnable.hpp>
 #include <muxio/core/waker.hpp>
+#include <muxio/detail/frame_pool.hpp>
 #include <muxio/runtime/context.hpp>
 
 namespace muxio {
@@ -32,13 +32,22 @@ namespace detail {
 struct CancellationNode;
 
 struct CancellationState {
-    std::mutex mutex;
-    std::condition_variable callback_done;
+    // A task-local spinlock keeps the control block trivially destructible so
+    // it can live inside the coroutine frame allocation. Contention only
+    // occurs on cancellation and completion registration, never on wake/poll.
+    std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
     CancellationNode* head = nullptr;
     // Sticky request publication is independent of worker-side delivery. arm()
     // must observe a request made while its coroutine is still running.
     std::atomic<bool> terminal{false};
     std::atomic<std::uint32_t> mask_depth{0};
+
+    void acquire() noexcept {
+        while (lock_.test_and_set(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+    void release() noexcept { lock_.clear(std::memory_order_release); }
 
     [[nodiscard]] bool pending() const noexcept {
         return terminal.load(std::memory_order_acquire) &&
@@ -54,8 +63,7 @@ struct CancellationNode {
     void* ctx = nullptr;
     CancellationState* owner = nullptr;
     bool active = false;
-    bool in_callback = false;
-    bool disarm_waiting = false;
+    std::atomic<bool> in_callback{false};
 
     // Returns false when cancellation already detached the node. Otherwise the
     // node is unlinked and no callback can still be using its awaiter.
@@ -64,7 +72,8 @@ struct CancellationNode {
 
 /// Execution state of one independently scheduled task. Unlike a coroutine
 /// frame, this object survives every nested awaiter and the root frame itself.
-/// It is allocated when a root task is bound, never on the poll/wake hot path.
+/// It lives in the same pooled block as the root frame and is constructed when
+/// the root task is bound, never on the poll/wake hot path.
 struct TaskControl : Runnable, CancellationState {
     // scheduled_bit retains the control from the winning schedule() through
     // queue publication/pop; execute() transfers that retain to running_bit.
@@ -144,29 +153,33 @@ struct TaskControl : Runnable, CancellationState {
     }
 
     // The single owner may register one completion callback. Registration and
-    // terminal publication share the existing per-task cancellation mutex, so
-    // completing between await_ready and await_suspend cannot lose a wakeup.
+    // terminal publication share the existing per-task lock, so completing
+    // between await_ready and await_suspend cannot lose a wakeup.
     [[nodiscard]] bool arm_completion(void* ctx, void (*fn)(void*) noexcept) noexcept {
-        std::lock_guard lock{mutex};
+        acquire();
         if (completed()) {
+            release();
             return false;
         }
         completion_ctx = ctx;
         completion_fn = fn;
+        release();
         return true;
     }
 
     void disarm_completion(void* ctx) noexcept {
-        std::lock_guard lock{mutex};
+        acquire();
         if (completion_ctx == ctx) {
             completion_fn = nullptr;
             completion_ctx = nullptr;
         }
-        // Acquiring this mutex also waits out a callback already in flight.
+        // Acquiring this lock also waits out a callback already in flight.
+        release();
     }
 
-    // Called with mutex held. Callbacks only wake a waiter; they must not
-    // reenter this control. The waiter must disarm before reclaiming its frame.
+    // Called with the state lock held. Callbacks only wake a waiter; they must
+    // not reenter this control. The waiter must disarm before reclaiming its
+    // frame.
     void notify_completion() noexcept {
         auto fn = std::exchange(completion_fn, nullptr);
         void* ctx = std::exchange(completion_ctx, nullptr);
@@ -176,20 +189,24 @@ struct TaskControl : Runnable, CancellationState {
     }
 
     // true transfers exclusive reclamation to the owner. Otherwise the owner
-    // relinquishes ALL access at mutex unlock; cancellation and reclamation are
+    // relinquishes ALL access at lock release; cancellation and reclamation are
     // handed to a worker atomically with respect to terminal completion.
     [[nodiscard]] bool release_owner() noexcept {
-        std::lock_guard lock{mutex};
+        acquire();
         if (completed()) {
-            // Completion's mutex-unlock joins the worker tail, including the
+            // Completion's lock release joins the worker tail, including the
             // completion Waker. A queued/running control cannot be reclaimed.
             assert((state.load(std::memory_order_relaxed) &
                     (scheduled_bit | running_bit | reclaiming_bit)) == 0);
             state.fetch_or(reclaiming_bit, std::memory_order_acq_rel);
+            release();
             return true;
         }
         state.fetch_or(orphaned_bit, std::memory_order_acq_rel);
+        // Cancel under the lock: completion cannot reclaim the frame between
+        // publishing the orphan bit and delivering the request.
         cancel();
+        release();
         return false;
     }
 
@@ -198,22 +215,22 @@ struct TaskControl : Runnable, CancellationState {
         // Suspended awaiters may still disarm nodes owned by this control when
         // their destructors run. Keep the control alive through frame teardown,
         // including sync registration/wake fences and cancellation callbacks.
+        // The control is trivially destructible and lives in the same pooled
+        // block, so frame destruction releases both at once.
         root.destroy();
-        delete this;
     }
 
     void finish_completed() noexcept {
         bool reclaim = false;
-        {
-            std::lock_guard lock{mutex};
-            finish_task();
-            state.fetch_or(completed_bit, std::memory_order_release);
-            notify_completion();
-            reclaim = detached || (state.load(std::memory_order_relaxed) & orphaned_bit) != 0;
-            state.fetch_and(~(running_bit | scheduled_bit), std::memory_order_acq_rel);
-            // For an owned task, unlocking is the worker's LAST access to the
-            // control or frame. An awakened owner cannot reclaim before this.
-        }
+        acquire();
+        finish_task();
+        state.fetch_or(completed_bit, std::memory_order_release);
+        notify_completion();
+        reclaim = detached || (state.load(std::memory_order_relaxed) & orphaned_bit) != 0;
+        state.fetch_and(~(running_bit | scheduled_bit), std::memory_order_acq_rel);
+        // For an owned task, unlocking is the worker's LAST access to the
+        // control or frame. An awakened owner cannot reclaim before this.
+        release();
         if (reclaim) {
             reclaim_root();
         }
@@ -265,6 +282,9 @@ struct TaskControl : Runnable, CancellationState {
     }
 };
 
+static_assert(std::is_trivially_destructible_v<TaskControl>,
+              "TaskControl is embedded in the coroutine frame allocation");
+
 template <TaskValue T>
 struct TaskResultStorage {
     std::optional<T> result_{};
@@ -284,6 +304,28 @@ struct TaskPromiseBase : TaskResultStorage<T> {
     using Handle = std::coroutine_handle<Derived>;
     using result_type = T;
 
+    // The control block precedes the coroutine frame in one pooled allocation.
+    // Only root tasks construct it; nested task frames reserve but ignore it.
+    static constexpr std::size_t control_prefix =
+        (sizeof(TaskControl) + alignof(std::max_align_t) - 1) &
+        ~(alignof(std::max_align_t) - 1);
+
+    [[nodiscard]] static void* operator new(std::size_t frame_size) {
+        void* block = FramePool::allocate(control_prefix + frame_size);
+        if (block == nullptr) {
+            std::terminate();
+        }
+        return static_cast<char*>(block) + control_prefix;
+    }
+
+    static void operator delete(void* frame, std::size_t frame_size) noexcept {
+        if (frame == nullptr) {
+            return;
+        }
+        FramePool::deallocate(static_cast<char*>(frame) - control_prefix,
+                              control_prefix + frame_size);
+    }
+
     std::coroutine_handle<> continuation_{};
     TaskControl* control_ = nullptr;
     CancellationState* cancellation_root_ = nullptr;
@@ -293,10 +335,9 @@ struct TaskPromiseBase : TaskResultStorage<T> {
     }
 
     void bind(RuntimeContext* runtime, bool tracked) noexcept {
-        control_ = new (std::nothrow) TaskControl{};
-        if (control_ == nullptr) {
-            std::terminate();
-        }
+        auto* frame = Handle::from_promise(*static_cast<Derived*>(this)).address();
+        control_ = new (static_cast<void*>(static_cast<char*>(frame) - control_prefix))
+            TaskControl{};
         control_->runtime = runtime;
         control_->root = Handle::from_promise(*static_cast<Derived*>(this));
         control_->current = control_->root;
@@ -349,20 +390,23 @@ struct TaskPromiseBase : TaskResultStorage<T> {
 };
 
 inline bool CancellationState::arm(CancellationNode& node) noexcept {
-    std::lock_guard lock{mutex};
-    assert(!node.active && !node.in_callback);
+    acquire();
+    assert(!node.active && !node.in_callback.load(std::memory_order_relaxed));
     node.owner = this;
     if (mask_depth.load(std::memory_order_acquire) != 0) {
         // Shielded async cleanup accepts registration but is not cancellable.
         // The guard is tied to the control, so migration between workers is OK.
+        release();
         return true;
     }
     if (terminal.load(std::memory_order_acquire)) {
+        release();
         return false;
     }
     node.next = head;
     node.active = true;
     head = &node;
+    release();
     return true;
 }
 
@@ -370,26 +414,19 @@ inline void CancellationState::cancel_all(bool force) noexcept {
     terminal.store(true, std::memory_order_release);
     for (;;) {
         CancellationNode* node = nullptr;
-        {
-            std::lock_guard lock{mutex};
-            if ((!force && mask_depth.load(std::memory_order_acquire) != 0) || head == nullptr) {
-                return;
-            }
-            node = std::exchange(head, head->next);
-            node->active = false;
-            node->in_callback = true;
+        acquire();
+        if ((!force && mask_depth.load(std::memory_order_acquire) != 0) || head == nullptr) {
+            release();
+            return;
         }
-        // Rollback may take another mutex or issue reactor commands. Neither is
-        // permitted while holding the cancellation-state mutex.
+        node = std::exchange(head, head->next);
+        node->active = false;
+        node->in_callback.store(true, std::memory_order_release);
+        release();
+        // Rollback may take another lock or issue reactor commands. Neither is
+        // permitted while holding the cancellation-state lock.
         node->fn(node);
-        const bool notify = [&]() noexcept {
-            std::lock_guard lock{mutex};
-            node->in_callback = false;
-            return node->disarm_waiting;
-        }();
-        if (notify) {
-            callback_done.notify_all();
-        }
+        node->in_callback.store(false, std::memory_order_release);
     }
 }
 
@@ -397,8 +434,8 @@ inline bool CancellationNode::disarm() noexcept {
     if (owner == nullptr) {
         return false;
     }
-    std::unique_lock lock{owner->mutex};
     for (;;) {
+        owner->acquire();
         if (active) {
             CancellationNode** link = &owner->head;
             while (*link != nullptr && *link != this) {
@@ -409,15 +446,19 @@ inline bool CancellationNode::disarm() noexcept {
             }
             active = false;
             next = nullptr;
+            owner->release();
             return true;
         }
-        if (!in_callback) {
+        if (!in_callback.load(std::memory_order_acquire)) {
+            owner->release();
             return false;
         }
-        // cancel_all deliberately invokes rollback outside its mutex. Wait for
+        // cancel_all deliberately invokes rollback outside its lock. Wait for
         // that callback before allowing the awaiting frame to be reclaimed.
-        disarm_waiting = true;
-        owner->callback_done.wait(lock, [this]() noexcept { return !in_callback; });
+        owner->release();
+        while (in_callback.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
     }
 }
 
@@ -598,252 +639,8 @@ public:
         return Awaiter{std::exchange(h_, {})};
     }
 
-    // Low-level error adapters retained for compatibility. Prefer flow(...)
-    // with and_then/map/map_error/recover/tap/tap_error in new code. They exist
-    // only when the task value is an expected/status result and each node still
-    // returns an ordinary task. Error domains are never converted implicitly.
-    template <typename F>
-        requires AsyncThenStep<T, F>
-    [[nodiscard]] auto and_then(F f) &&;
-
-    template <typename F>
-        requires SyncThenStep<T, F>
-    [[nodiscard]] auto and_then(F f) &&;
-
-    template <typename F>
-        requires TransformStep<T, F>
-    [[nodiscard]] auto transform(F f) &&;
-
-    template <typename F>
-        requires TransformErrorStep<T, F>
-    [[nodiscard]] auto transform_error(F f) &&;
-
-    template <typename F>
-        requires AsyncRecoverStep<T, F>
-    [[nodiscard]] auto or_else(F f) &&;
-
-    template <typename F>
-        requires SyncRecoverStep<T, F>
-    [[nodiscard]] auto or_else(F f) &&;
-
-    template <typename F>
-        requires InspectValueStep<T, F>
-    [[nodiscard]] auto inspect(F f) &&;
-
-    template <typename F>
-        requires InspectErrorStep<T, F>
-    [[nodiscard]] auto inspect_error(F f) &&;
-
 private:
     Handle h_{};
 };
-
-namespace detail {
-
-/// Awaits `source`, then runs a fallible async continuation.  The public member
-/// is a plain forwarder instead of a coroutine: `*this` refers to a temporary
-/// task whose lifetime ends before a coroutine body would first run, so the
-/// task moves into this helper frame at call time.
-template <typename V, typename E, typename F>
-    requires AsyncThenStep<std::expected<V, E>, F>
-auto chain_and_then_async(task<std::expected<V, E>> source, F f) -> invoke_step_result_t<V, F> {
-    auto result = co_await std::move(source);
-    if (!result) {
-        co_return ::muxio::fail(std::move(result).error());
-    }
-    if constexpr (std::is_void_v<V>) {
-        co_return co_await std::invoke(std::move(f));
-    } else {
-        co_return co_await std::invoke(std::move(f), std::move(*result));
-    }
-}
-
-/// Awaits `source`, then runs a fallible synchronous continuation.
-template <typename V, typename E, typename F>
-    requires SyncThenStep<std::expected<V, E>, F>
-auto chain_and_then_sync(task<std::expected<V, E>> source, F f)
-    -> task<std::remove_cvref_t<invoke_step_result_t<V, F>>> {
-    auto result = co_await std::move(source);
-    if (!result) {
-        co_return ::muxio::fail(std::move(result).error());
-    }
-    if constexpr (std::is_void_v<V>) {
-        co_return std::invoke(std::move(f));
-    } else {
-        co_return std::invoke(std::move(f), std::move(*result));
-    }
-}
-
-/// Awaits `source`, then maps the value synchronously.
-template <typename V, typename E, typename F>
-    requires TransformStep<std::expected<V, E>, F>
-auto chain_transform(task<std::expected<V, E>> source, F f)
-    -> task<std::expected<std::remove_cvref_t<invoke_step_result_t<V, F>>, E>> {
-    using mapped_value = std::remove_cvref_t<invoke_step_result_t<V, F>>;
-    auto result = co_await std::move(source);
-    if (!result) {
-        co_return ::muxio::fail(std::move(result).error());
-    }
-    if constexpr (std::is_void_v<V>) {
-        if constexpr (std::is_void_v<mapped_value>) {
-            std::invoke(std::move(f));
-            co_return std::expected<void, E>{};
-        } else {
-            co_return std::expected<mapped_value, E>{std::invoke(std::move(f))};
-        }
-    } else {
-        if constexpr (std::is_void_v<mapped_value>) {
-            std::invoke(std::move(f), std::move(*result));
-            co_return std::expected<void, E>{};
-        } else {
-            co_return std::expected<mapped_value, E>{
-                std::invoke(std::move(f), std::move(*result))};
-        }
-    }
-}
-
-/// Awaits `source`, then maps the error synchronously, keeping the value.
-template <typename V, typename E, typename F>
-    requires TransformErrorStep<std::expected<V, E>, F>
-auto chain_transform_error(task<std::expected<V, E>> source, F f)
-    -> task<std::expected<V, std::remove_cvref_t<invoke_step_result_t<E, F>>>> {
-    using mapped_error = std::remove_cvref_t<invoke_step_result_t<E, F>>;
-    auto result = co_await std::move(source);
-    if (!result) {
-        co_return ::muxio::fail(std::invoke(std::move(f), std::move(result).error()));
-    }
-    if constexpr (std::is_void_v<V>) {
-        co_return std::expected<void, mapped_error>{};
-    } else {
-        co_return std::expected<V, mapped_error>{std::move(*result)};
-    }
-}
-
-/// Awaits `source`; on failure awaits an async recovery, otherwise forwards the
-/// original value.  The recovery keeps the value type and may select a new E.
-template <typename V, typename E, typename F>
-    requires AsyncRecoverStep<std::expected<V, E>, F>
-auto chain_or_else_async(task<std::expected<V, E>> source, F f) -> invoke_step_result_t<E, F> {
-    using recovery_result = invoke_step_result_t<E, F>;
-    using mapped_error = task_expected_error_t<recovery_result>;
-    auto result = co_await std::move(source);
-    if (result) {
-        if constexpr (std::is_void_v<V>) {
-            co_return std::expected<void, mapped_error>{};
-        } else {
-            co_return std::expected<V, mapped_error>{std::move(*result)};
-        }
-    }
-    co_return co_await std::invoke(std::move(f), std::move(result).error());
-}
-
-/// Awaits `source`; on failure runs a synchronous recovery.
-template <typename V, typename E, typename F>
-    requires SyncRecoverStep<std::expected<V, E>, F>
-auto chain_or_else_sync(task<std::expected<V, E>> source, F f)
-    -> task<std::remove_cvref_t<invoke_step_result_t<E, F>>> {
-    using recovery_result = std::remove_cvref_t<invoke_step_result_t<E, F>>;
-    using mapped_error = typename ExpectedTraits<recovery_result>::error_type;
-    auto result = co_await std::move(source);
-    if (result) {
-        if constexpr (std::is_void_v<V>) {
-            co_return std::expected<void, mapped_error>{};
-        } else {
-            co_return std::expected<V, mapped_error>{std::move(*result)};
-        }
-    }
-    co_return std::invoke(std::move(f), std::move(result).error());
-}
-
-/// Observes a successful value without changing the result.
-template <typename V, typename E, typename F>
-    requires InspectValueStep<std::expected<V, E>, F>
-auto chain_inspect(task<std::expected<V, E>> source, F f) -> task<std::expected<V, E>> {
-    auto result = co_await std::move(source);
-    if (!result) {
-        co_return std::move(result);
-    }
-    if constexpr (std::is_void_v<V>) {
-        std::invoke(std::move(f));
-        co_return std::expected<void, E>{};
-    } else {
-        std::invoke(std::move(f), std::as_const(*result));
-        co_return std::move(result);
-    }
-}
-
-/// Observes a failure without changing the result.
-template <typename V, typename E, typename F>
-    requires InspectErrorStep<std::expected<V, E>, F>
-auto chain_inspect_error(task<std::expected<V, E>> source, F f) -> task<std::expected<V, E>> {
-    auto result = co_await std::move(source);
-    if (!result) {
-        std::invoke(std::move(f), std::as_const(result.error()));
-        co_return std::move(result);
-    }
-    if constexpr (std::is_void_v<V>) {
-        co_return std::expected<void, E>{};
-    } else {
-        co_return std::move(result);
-    }
-}
-
-} // namespace detail
-
-template <TaskValue T>
-template <typename F>
-    requires AsyncThenStep<T, F>
-auto task<T>::and_then(F f) && {
-    return detail::chain_and_then_async(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires SyncThenStep<T, F>
-auto task<T>::and_then(F f) && {
-    return detail::chain_and_then_sync(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires TransformStep<T, F>
-auto task<T>::transform(F f) && {
-    return detail::chain_transform(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires TransformErrorStep<T, F>
-auto task<T>::transform_error(F f) && {
-    return detail::chain_transform_error(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires AsyncRecoverStep<T, F>
-auto task<T>::or_else(F f) && {
-    return detail::chain_or_else_async(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires SyncRecoverStep<T, F>
-auto task<T>::or_else(F f) && {
-    return detail::chain_or_else_sync(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires InspectValueStep<T, F>
-auto task<T>::inspect(F f) && {
-    return detail::chain_inspect(std::move(*this), std::move(f));
-}
-
-template <TaskValue T>
-template <typename F>
-    requires InspectErrorStep<T, F>
-auto task<T>::inspect_error(F f) && {
-    return detail::chain_inspect_error(std::move(*this), std::move(f));
-}
 
 } // namespace muxio

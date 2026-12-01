@@ -92,16 +92,16 @@ static_assert(HasResultError<CustomStatus>);
 static_assert(!HasResultError<int>);
 static_assert(!HasResultError<mx::task<int>>);
 
-// MUXIO_CO_TRY's error return must be constructible for the enclosing result,
-// and must not make a plain task<T> an error-propagating task by accident.
+// An explicit error return must be constructible for the enclosing result, and
+// must not make a plain task<T> an error-propagating task by accident.
 template <typename Enclosing, typename Error>
-concept CanCoTryReturn =
+concept CanPropagateReturn =
     std::constructible_from<Enclosing, std::unexpected<Error>>;
 
-static_assert(CanCoTryReturn<CustomResult, CustomError>);
-static_assert(CanCoTryReturn<CustomStatus, CustomError>);
-static_assert(!CanCoTryReturn<CustomResult, OtherError>);
-static_assert(!CanCoTryReturn<int, CustomError>);
+static_assert(CanPropagateReturn<CustomResult, CustomError>);
+static_assert(CanPropagateReturn<CustomStatus, CustomError>);
+static_assert(!CanPropagateReturn<CustomResult, OtherError>);
+static_assert(!CanPropagateReturn<int, CustomError>);
 
 static int failures = 0;
 
@@ -118,7 +118,8 @@ mx::task<CustomResult> producer() {
 }
 
 mx::task<CustomResult> propagate() {
-    MUXIO_CO_TRY(co_await producer());
+    auto&& _muxio_try_121 = co_await producer();
+    if (!_muxio_try_121) co_return mx::fail(std::move(_muxio_try_121).error());
     co_return 42;
 }
 
@@ -129,19 +130,25 @@ mx::task<CustomResult> successful_producer() {
 CustomResult sync_producer() { return 42; }
 
 mx::task<CustomResult> bind_awaited_success() {
-    MUXIO_CO_TRY_INTO(value, co_await successful_producer());
+    auto&& _muxio_try_132 = co_await successful_producer();
+    if (!_muxio_try_132) co_return mx::fail(std::move(_muxio_try_132).error());
+    auto value = std::move(*_muxio_try_132);
     static_assert(std::same_as<decltype(value), int>);
     co_return value + 1;
 }
 
 mx::task<CustomResult> bind_sync_success() {
-    MUXIO_CO_TRY_INTO(value, sync_producer());
+    auto&& _muxio_try_138 = sync_producer();
+    if (!_muxio_try_138) co_return mx::fail(std::move(_muxio_try_138).error());
+    auto value = std::move(*_muxio_try_138);
     static_assert(std::same_as<decltype(value), int>);
     co_return value + 1;
 }
 
 mx::task<CustomResult> bind_propagates() {
-    MUXIO_CO_TRY_INTO(value, co_await producer());
+    auto&& _muxio_try_144 = co_await producer();
+    if (!_muxio_try_144) co_return mx::fail(std::move(_muxio_try_144).error());
+    auto value = std::move(*_muxio_try_144);
     static_assert(std::same_as<decltype(value), int>);
     co_return value;
 }
@@ -154,7 +161,8 @@ mx::task<CustomStatus> status_task(bool should_fail) {
 }
 
 mx::task<CustomStatus> propagate_status() {
-    MUXIO_CO_TRY(co_await status_task(true));
+    auto&& _muxio_try_157 = co_await status_task(true);
+    if (!_muxio_try_157) co_return mx::fail(std::move(_muxio_try_157).error());
     co_return {};
 }
 
@@ -166,6 +174,22 @@ mx::task<int> await_answer() {
     auto value = co_await answer();
     static_assert(std::same_as<decltype(value), int>);
     co_return value;
+}
+
+struct LazyAppError {
+    int code = 0;
+
+    LazyAppError() = default;
+    explicit LazyAppError(int value) : code(value) {}
+    LazyAppError(mx::error_code error) : code(error.value()) {}
+
+    friend constexpr bool operator==(LazyAppError, LazyAppError) = default;
+};
+
+mx::task<mx::expected<int, LazyAppError>> lazy_custom_ok() { co_return 9; }
+
+mx::task<mx::expected<int, LazyAppError>> lazy_custom_fail() {
+    co_return mx::fail(LazyAppError{31});
 }
 
 int main() {
@@ -229,6 +253,28 @@ int main() {
         CHECK(propagated.has_value());
         CHECK(!propagated->has_value());
         CHECK(propagated->error() == CustomError{17});
+    }
+
+    {
+        mx::LocalRuntime runtime;
+        mx::sync::Lazy<int, LazyAppError> lazy;
+        auto ok = runtime.block_on(lazy.get_or_init([] { return lazy_custom_ok(); }));
+        CHECK(ok.has_value());
+        CHECK(ok->has_value());
+        CHECK(**ok == 9);
+        auto cached = lazy.get();
+        CHECK(cached.has_value());
+        CHECK(cached->get() == 9);
+
+        mx::sync::Lazy<int, LazyAppError> retry;
+        auto failed = runtime.block_on(retry.get_or_init([] { return lazy_custom_fail(); }));
+        CHECK(failed.has_value());
+        CHECK(!failed->has_value());
+        CHECK(failed->error() == LazyAppError{31});
+        auto recovered = runtime.block_on(retry.get_or_init([] { return lazy_custom_ok(); }));
+        CHECK(recovered.has_value());
+        CHECK(recovered->has_value());
+        CHECK(**recovered == 9);
     }
 
     if (failures == 0) {

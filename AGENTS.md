@@ -22,9 +22,8 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   failure uses `muxio::fail(ec)` or `muxio::fail(std::errc::...)`.
 - Prefer `flow(...).and_then(...).run()` for linear fallible pipelines. In
   coroutine bodies with loops, branches or joins, propagate with explicit
-  `if (!result) co_return fail(...)` checks. `MUXIO_CO_TRY` and
-  `MUXIO_CO_TRY_INTO` remain compatibility conveniences only; do not use them
-  in examples or new API documentation.
+  `if (!result) co_return fail(...)` checks. There are no error-propagation
+  macros and no chain members on `task<T>`; use `flow` or explicit checks.
 - One-shot linear pipelines should use `flow(...).and_then(...).run()`:
   `and_then` (async or sync fallible continuation), `map` (sync value map),
   `map_error` (sync error-domain map), `recover` (async or sync recovery),
@@ -57,14 +56,16 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - `Waker` stays a 16-byte POD. Do not add fields.
 - Timer cancellation must be O(log n) (maintain `TimerEntry::index`).
 - Until frames are arena-allocated, do not introduce allocation on the poll path.
+  Coroutine frames and `TaskControl` use `detail::FramePool`; keep them one
+  pooled allocation and keep `TaskControl` trivially destructible.
 
 ### Coroutine conventions
 - `task<T>` is lazy (`initial_suspend` = `suspend_always`).
 - `final_suspend` uses symmetric transfer. Never change it to `suspend_never`.
 - Detached tasks self-destroy via the in-frame `Reaper`. **Never `destroy()` yourself inside `final_suspend`.**
 - `co_await` on `task<T>` yields `T` directly. Errors must be explicit in the
-  task value, such as `task<std::expected<T, E>>`; `MUXIO_CO_TRY` only applies
-  to an enclosing task whose result is `expected`/`status`.
+  task value, such as `task<std::expected<T, E>>`; propagate them with explicit
+  checks or `flow(...)`.
 - Flow stages are lazy and continuations are moved into stage values. Keep the
   public flow members non-coroutine forwarders: a member coroutine would capture
   `this` past the lifetime of the temporary flow object.

@@ -22,12 +22,17 @@ namespace muxio::sync {
 /// operation error. An abruptly aborted initializer releases its claim during
 /// frame teardown. Returned references do not synchronize mutations of T and
 /// cannot outlive this Lazy. T must be a value type; Lazy<void> is not supported.
-template <typename T>
+///
+/// The error domain is explicit and defaults to `muxio::error_code`. Custom
+/// error types must be constructible from `muxio::error_code` so the runtime's
+/// cancellation and state failures use the same single error layer.
+template <typename T, LazyError E = error_code>
     requires LazyValue<T>
 class Lazy {
 public:
     using Reference = std::reference_wrapper<T>;
-    using Result = expected<Reference, error_code>;
+    using ConstReference = std::reference_wrapper<const T>;
+    using Result = expected<Reference, E>;
 
     Lazy() = default;
     Lazy(const Lazy&) = delete;
@@ -36,50 +41,63 @@ public:
     [[nodiscard]] bool initialized() const noexcept { return once_.initialized(); }
     [[nodiscard]] bool running() const noexcept { return once_.running(); }
 
-    [[nodiscard]] auto get() noexcept -> expected<Reference, error_code> {
+    [[nodiscard]] auto get() noexcept -> expected<Reference, E> {
         std::lock_guard lock{value_mutex_};
         if (!value_) {
-            return fail(std::errc::operation_in_progress);
+            return fail_as<E>(std::make_error_code(std::errc::operation_in_progress));
         }
         return Reference{*value_};
     }
 
-    [[nodiscard]] auto get() const noexcept -> expected<std::reference_wrapper<const T>, error_code> {
+    [[nodiscard]] auto get() const noexcept -> expected<ConstReference, E> {
         std::lock_guard lock{value_mutex_};
         if (!value_) {
-            return fail(std::errc::operation_in_progress);
+            return fail_as<E>(std::make_error_code(std::errc::operation_in_progress));
         }
-        return std::reference_wrapper<const T>{*value_};
+        return ConstReference{*value_};
     }
 
     // Own the closure in the lazy coroutine frame before initial_suspend.
     // Factories have an explicit boundary: they return either task<T> for a
-    // non-failing initializer or task<expected<T, error_code>> for one using the runtime's
-    // error_code API. Other awaitable/result shapes are rejected at compile time.
+    // non-failing initializer or task<expected<T, E>> for one using the same
+    // error domain as the Lazy. Other awaitable/result shapes are rejected at
+    // compile time.
     template <typename Factory>
-        requires LazyFactory<Factory, T>
+        requires LazyFactory<Factory, T, E>
     [[nodiscard]] auto get_or_init(Factory factory) -> task<Result> {
-        MUXIO_CO_TRY(co_await cancellation_point());
+        auto cancellation = co_await cancellation_point();
+        if (!cancellation) {
+            co_return fail_as<E>(std::move(cancellation).error());
+        }
         while (!initialized()) {
-            MUXIO_CO_TRY(co_await cancellation_point());
+            auto checkpoint = co_await cancellation_point();
+            if (!checkpoint) {
+                co_return fail_as<E>(std::move(checkpoint).error());
+            }
             if (!once_.claim()) {
-                MUXIO_CO_TRY(co_await once_.wait());
+                auto waited = co_await once_.wait();
+                if (!waited) {
+                    co_return fail_as<E>(std::move(waited).error());
+                }
                 continue;
             }
 
             ClaimGuard guard{once_};
             using FactoryTask = std::remove_cvref_t<decltype(std::invoke(factory))>;
-            if constexpr (std::same_as<FactoryTask, task<expected<T, error_code>>>) {
+            if constexpr (std::same_as<FactoryTask, task<expected<T, E>>>) {
                 auto result = co_await std::invoke(factory);
                 if (!result) {
                     once_.abort();
                     guard.disarm();
-                    co_return fail(result.error());
+                    co_return fail(std::move(result).error());
                 }
                 // The factory may have handled a cancellation error itself. Do
                 // not publish a value while this unmasked operation is still
                 // cancelled; ClaimGuard aborts exactly once on early return.
-                MUXIO_CO_TRY(co_await cancellation_point());
+                auto published = co_await cancellation_point();
+                if (!published) {
+                    co_return fail_as<E>(std::move(published).error());
+                }
                 {
                     std::lock_guard lock{value_mutex_};
                     value_.emplace(std::move(*result));
@@ -88,7 +106,10 @@ public:
                 auto value = co_await std::invoke(factory);
                 // A task<T> factory is infallible; cancellation is checked
                 // before publication so the claim is still rolled back.
-                MUXIO_CO_TRY(co_await cancellation_point());
+                auto published = co_await cancellation_point();
+                if (!published) {
+                    co_return fail_as<E>(std::move(published).error());
+                }
                 {
                     std::lock_guard lock{value_mutex_};
                     value_.emplace(std::move(value));

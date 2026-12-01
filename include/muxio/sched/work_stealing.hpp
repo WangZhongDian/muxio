@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <muxio/runtime/context.hpp>
@@ -18,8 +19,11 @@ struct WorkStealingOptions {
     std::size_t local_queue_capacity = 256;
 };
 
-/// M:N cooperative scheduler. Owners normally pop LIFO for locality, but
-/// periodically service injection and their oldest local work for fairness.
+/// M:N cooperative scheduler with a persistent worker pool. Threads are created
+/// on the first run and stay parked between block_on sessions, so repeated runs
+/// do not pay OS thread creation. Owners normally pop LIFO for locality, but a
+/// single LIFO slot accelerates request/response ping-pong and every 16 turns
+/// service injection and the oldest local work for fairness.
 class WorkStealingScheduler {
 public:
     static constexpr bool background_events = true;
@@ -30,24 +34,33 @@ public:
         for (std::size_t i = 0; i < worker_count_; ++i) {
             workers_.push_back(std::make_unique<Worker>(options.local_queue_capacity));
         }
+        threads_.reserve(worker_count_ > 0 ? worker_count_ - 1 : 0);
+        // Start the persistent pool at construction; peers wait for a run
+        // session and never touch the runtime context before one begins.
+        start_workers();
     }
 
     WorkStealingScheduler(const WorkStealingScheduler&) = delete;
     WorkStealingScheduler& operator=(const WorkStealingScheduler&) = delete;
 
-    ~WorkStealingScheduler() { join(); }
+    ~WorkStealingScheduler() { shutdown(); }
 
     [[nodiscard]] std::size_t worker_count() const noexcept { return worker_count_; }
 
     void schedule(Runnable* r) noexcept {
         // Account before publication: a thief may consume the node immediately.
         ready_.fetch_add(1, std::memory_order_release);
-        if (t_scheduler != this || t_worker_index >= worker_count_ ||
-            !workers_[t_worker_index]->queue.push(r)) {
+        if (t_scheduler == this && t_worker_index < worker_count_) {
+            Worker& worker = *workers_[t_worker_index];
+            if (worker.lifo_slot == nullptr) {
+                worker.lifo_slot = r;
+            } else if (!worker.queue.push(r)) {
+                injection_.push(r);
+            }
+        } else {
             injection_.push(r);
         }
-        wake_epoch_.fetch_add(1, std::memory_order_release);
-        wake_epoch_.notify_one();
+        wake_one();
     }
 
     /// Count before the intrusive node becomes visible to a consumer.
@@ -55,23 +68,31 @@ public:
         ready_.fetch_add(1, std::memory_order_release);
     }
 
-    /// Foreign runnables live in RuntimeContext's MPSC lane. Wake every idle
-    /// consumer because one publication may have raced several parking workers.
-    void wake() noexcept {
-        wake_epoch_.fetch_add(1, std::memory_order_release);
-        wake_epoch_.notify_all();
-    }
+    /// Foreign runnables live in RuntimeContext's MPSC lane. One worker is
+    /// enough: it drains that lane and other workers can steal local work.
+    void wake() noexcept { wake_one(); }
 
     void run(RuntimeContext& runtime) noexcept {
         runtime_ = &runtime;
-        stopping_.store(false, std::memory_order_relaxed);
-        // block_on enqueues its root before run(); preserve that ready count.
-        threads_.reserve(worker_count_ - 1);
-        for (std::size_t i = 1; i < worker_count_; ++i) {
-            threads_.emplace_back([this, i]() noexcept { worker_loop(i); });
+        start_workers();
+        entered_.store(0, std::memory_order_release);
+        session_active_.store(true, std::memory_order_release);
+        session_generation_.fetch_add(1, std::memory_order_acq_rel);
+        wake_all();
+        // Wait until every peer has joined this generation. Peers may finish
+        // the entire workload before the caller reaches worker_session, so the
+        // barrier counts entries rather than currently-parked peers.
+        while (entered_.load(std::memory_order_acquire) < worker_count_ - 1) {
+            std::this_thread::yield();
         }
-        worker_loop(0);
-        join();
+        worker_session(0);
+        session_active_.store(false, std::memory_order_release);
+        wake_all();
+        // Do not let Runtime deactivate or destroy its context while a peer is
+        // still between its last quiescence check and its parking point.
+        while (parked_.load(std::memory_order_acquire) < worker_count_ - 1) {
+            std::this_thread::yield();
+        }
     }
 
 private:
@@ -80,6 +101,7 @@ private:
 
         detail::WorkDeque queue;
         std::size_t turn = 0;
+        Runnable* lifo_slot = nullptr;
     };
 
     [[nodiscard]] static std::size_t normalize_worker_count(std::size_t requested) noexcept {
@@ -101,6 +123,13 @@ private:
         Worker& worker = *workers_[index];
         const std::size_t turn = worker.turn++ % 16;
         Runnable* r = nullptr;
+        // A task that wakes itself or hands work to the same worker resumes from
+        // the single LIFO slot without touching the shared queue. Skip the slot
+        // on fairness turns so a yield loop cannot monopolize the worker.
+        if (turn != 0 && turn != 8 && worker.lifo_slot != nullptr) {
+            r = std::exchange(worker.lifo_slot, nullptr);
+            return take(r);
+        }
         // Separate slots ensure neither a busy injector nor an endlessly
         // yielding LIFO task can starve the oldest local peer (even with M=1).
         if (turn == 0) {
@@ -108,46 +137,50 @@ private:
             if (r != nullptr) {
                 return take(r);
             }
-            if (r = injection_.pop(); r != nullptr) {
+            if ((r = injection_.pop()) != nullptr) {
                 return take(r);
             }
         } else if (turn == 8) {
-            if (r = worker.queue.steal(); r != nullptr) {
+            if ((r = worker.queue.steal()) != nullptr) {
                 return take(r);
             }
         }
-        if (r = worker.queue.pop(); r != nullptr) {
+        if ((r = worker.queue.pop()) != nullptr) {
             return take(r);
         }
-        if (r = runtime_->next_external(); r != nullptr) {
+        if ((r = runtime_->next_external()) != nullptr) {
             return take(r);
         }
-        if (r = injection_.pop(); r != nullptr) {
+        if ((r = injection_.pop()) != nullptr) {
             return take(r);
         }
         for (std::size_t offset = 1; r == nullptr && offset < worker_count_; ++offset) {
             const std::size_t victim = (index + offset) % worker_count_;
-            if (r = workers_[victim]->queue.steal(); r != nullptr) {
+            if ((r = workers_[victim]->queue.steal()) != nullptr) {
                 return take(r);
             }
+        }
+        // Fairness turns skip the slot up front, but a task left there must
+        // still run when no shared queue has work.
+        if (worker.lifo_slot != nullptr) {
+            r = std::exchange(worker.lifo_slot, nullptr);
+            return take(r);
         }
         return nullptr;
     }
 
-    void worker_loop(std::size_t index) noexcept {
+    /// One block_on session for worker `index`. The caller runs this on its own
+    /// thread; peers run it inside their persistent thread loop.
+    void worker_session(std::size_t index) noexcept {
         RuntimeScope runtime_scope{runtime_};
         WorkerScope worker_scope{this, index};
-        while (!stopping_.load(std::memory_order_acquire)) {
-            // Snapshot before checking queues. Publication or shutdown between
-            // the check and wait changes the value, so notification cannot be lost.
-            const std::uint32_t epoch = wake_epoch_.load(std::memory_order_acquire);
+        while (!shutdown_.load(std::memory_order_acquire) &&
+               session_active_.load(std::memory_order_acquire)) {
             if (runtime_->quiescent()) {
-                // The admission gate proves there is no accepted task left to
-                // publish. Once external admission closes, only an executing
-                // task can create more work, and its active count closes the
-                // gate. All workers may now retire; no separate idle counter
-                // may override this linearization point.
-                stop();
+                // Any worker may observe the final state. Closing the session
+                // and broadcasting is required: one notify_one may have woken a
+                // peer while the calling worker is still asleep.
+                end_session();
                 break;
             }
             if (Runnable* r = next(index); r != nullptr) {
@@ -159,18 +192,89 @@ private:
                 std::this_thread::yield();
                 continue;
             }
-            wake_epoch_.wait(epoch, std::memory_order_acquire);
+            // Snapshot before the final exit checks. A publication or session
+            // end after the snapshot changes the value, so the wait cannot lose
+            // the corresponding notification.
+            const std::uint32_t observed = wake_epoch_.load(std::memory_order_acquire);
+            if (runtime_->quiescent()) {
+                end_session();
+                break;
+            }
+            if (!session_active_.load(std::memory_order_acquire)) {
+                break;
+            }
+            wake_epoch_.wait(observed, std::memory_order_acquire);
         }
     }
 
-    void stop() noexcept {
-        stopping_.store(true, std::memory_order_release);
+    void end_session() noexcept {
+        if (session_active_.exchange(false, std::memory_order_acq_rel)) {
+            wake_all();
+        }
+    }
+
+    void peer_loop(std::size_t index) noexcept {
+        // A peer is considered parked from thread start until it joins a
+        // session. This closes the race where a just-created thread observes a
+        // session that already ended and never publishes an acknowledgement.
+        bool parked = true;
+        parked_.fetch_add(1, std::memory_order_release);
+        started_.fetch_add(1, std::memory_order_release);
+        std::uint64_t seen_generation = 0;
+        for (;;) {
+            while (!shutdown_.load(std::memory_order_acquire) &&
+                   session_generation_.load(std::memory_order_acquire) == seen_generation) {
+                const std::uint32_t epoch = wake_epoch_.load(std::memory_order_acquire);
+                if (shutdown_.load(std::memory_order_acquire) ||
+                    session_generation_.load(std::memory_order_acquire) != seen_generation) {
+                    break;
+                }
+                wake_epoch_.wait(epoch, std::memory_order_acquire);
+            }
+            if (shutdown_.load(std::memory_order_acquire)) {
+                return;
+            }
+            seen_generation = session_generation_.load(std::memory_order_acquire);
+            if (parked) {
+                parked_.fetch_sub(1, std::memory_order_release);
+                parked = false;
+            }
+            entered_.fetch_add(1, std::memory_order_release);
+            worker_session(index);
+            parked_.fetch_add(1, std::memory_order_release);
+            parked = true;
+        }
+    }
+
+    void start_workers() noexcept {
+        if (!threads_.empty() || worker_count_ <= 1) {
+            return;
+        }
+        for (std::size_t i = 1; i < worker_count_; ++i) {
+            threads_.emplace_back([this, i]() noexcept { peer_loop(i); });
+        }
+        // A late-started peer must join the pool before the first session can
+        // finish; otherwise it could observe a completed session and park
+        // without ever publishing a parked acknowledgement.
+        while (started_.load(std::memory_order_acquire) < threads_.size()) {
+            std::this_thread::yield();
+        }
+    }
+
+    void wake_one() noexcept {
+        wake_epoch_.fetch_add(1, std::memory_order_release);
+        wake_epoch_.notify_one();
+    }
+
+    void wake_all() noexcept {
         wake_epoch_.fetch_add(1, std::memory_order_release);
         wake_epoch_.notify_all();
     }
 
-    void join() noexcept {
-        stop();
+    void shutdown() noexcept {
+        shutdown_.store(true, std::memory_order_release);
+        session_active_.store(false, std::memory_order_release);
+        wake_all();
         for (auto& thread : threads_) {
             if (thread.joinable()) {
                 thread.join();
@@ -185,7 +289,12 @@ private:
     std::vector<std::thread> threads_{};
     RuntimeContext* runtime_ = nullptr;
     std::atomic<std::size_t> ready_{0};
-    std::atomic<bool> stopping_{false};
+    std::atomic<std::size_t> parked_{0};
+    std::atomic<std::size_t> started_{0};
+    std::atomic<std::size_t> entered_{0};
+    std::atomic<std::uint64_t> session_generation_{0};
+    std::atomic<bool> session_active_{false};
+    std::atomic<bool> shutdown_{false};
     std::atomic<std::uint32_t> wake_epoch_{0};
 };
 

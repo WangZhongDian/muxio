@@ -40,17 +40,20 @@ mx::task<mx::expected<int, mx::error_code>> fail_now() {
 
 mx::task<mx::expected<int, mx::error_code>> propagate() {
     auto r = co_await fail_now();
-    MUXIO_CO_TRY(r);
+    auto&& _muxio_try_43 = r;
+    if (!_muxio_try_43) co_return mx::fail(std::move(_muxio_try_43).error());
     co_return *r;
 }
 
 mx::task<mx::status<mx::error_code>> sleep_ms(int ms) {
-    MUXIO_CO_TRY(co_await mx::sleep_for(std::chrono::milliseconds{ms}));
+    auto&& _muxio_try_48 = co_await mx::sleep_for(std::chrono::milliseconds{ms});
+    if (!_muxio_try_48) co_return mx::fail(std::move(_muxio_try_48).error());
     co_return {};
 }
 
 mx::task<mx::expected<int, mx::error_code>> slow_ms(int ms) {
-    MUXIO_CO_TRY(co_await mx::sleep_for(std::chrono::milliseconds{ms}));
+    auto&& _muxio_try_53 = co_await mx::sleep_for(std::chrono::milliseconds{ms});
+    if (!_muxio_try_53) co_return mx::fail(std::move(_muxio_try_53).error());
     co_return 7;
 }
 
@@ -65,7 +68,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_timeout_expire() {
 }
 
 mx::task<mx::status<mx::error_code>> inc_after(std::atomic<int>* c, int ms) {
-    MUXIO_CO_TRY(co_await mx::sleep_for(std::chrono::milliseconds{ms}));
+    auto&& _muxio_try_68 = co_await mx::sleep_for(std::chrono::milliseconds{ms});
+    if (!_muxio_try_68) co_return mx::fail(std::move(_muxio_try_68).error());
     c->fetch_add(1, std::memory_order_relaxed);
     co_return {};
 }
@@ -73,10 +77,12 @@ mx::task<mx::status<mx::error_code>> inc_after(std::atomic<int>* c, int ms) {
 mx::task<mx::expected<int, mx::error_code>> test_spawn() {
     std::atomic<int> counter{0};
     auto spawned = mx::spawn(inc_after(&counter, 5));
-    MUXIO_CO_TRY(spawned);
+    auto&& _muxio_try_76 = spawned;
+    if (!_muxio_try_76) co_return mx::fail(std::move(_muxio_try_76).error());
     auto h = std::move(*spawned);
     auto result = co_await std::move(h);
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_79 = result;
+    if (!_muxio_try_79) co_return mx::fail(std::move(_muxio_try_79).error());
     co_return counter.load(std::memory_order_relaxed);
 }
 
@@ -103,7 +109,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_results() {
         auto child = std::move(*spawned);
         if (i % 4 == 0) {
             while (!child.done()) {
-                MUXIO_CO_TRY(co_await mx::yield_now());
+                auto&& _muxio_try_106 = co_await mx::yield_now();
+                if (!_muxio_try_106) co_return mx::fail(std::move(_muxio_try_106).error());
             }
         }
         auto result = co_await child;
@@ -187,7 +194,8 @@ private:
 mx::task<mx::status<mx::error_code>> join_cancellable_child(JoinCancellationState* state) {
     JoinCancellationGuard guard{state};
     state->started.store(true, std::memory_order_release);
-    MUXIO_CO_TRY(co_await JoinPendingAwaiter{state});
+    auto&& _muxio_try_190 = co_await JoinPendingAwaiter{state};
+    if (!_muxio_try_190) co_return mx::fail(std::move(_muxio_try_190).error());
     state->resumed.store(true, std::memory_order_release);
     co_return {};
 }
@@ -200,7 +208,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_cancel_completion() {
     }
     auto child = std::move(*spawned);
     while (!state.started.load(std::memory_order_acquire)) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto&& _muxio_try_203 = co_await mx::yield_now();
+        if (!_muxio_try_203) co_return mx::fail(std::move(_muxio_try_203).error());
     }
     child.cancel();
     auto result = co_await std::move(child);
@@ -212,12 +221,14 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_cancel_completion() {
 
 mx::task<mx::status<mx::error_code>> join_cancellable_parent(JoinCancellationState* state) {
     auto spawned = mx::spawn(join_cancellable_child(state));
-    MUXIO_CO_TRY(spawned);
+    auto&& _muxio_try_215 = spawned;
+    if (!_muxio_try_215) co_return mx::fail(std::move(_muxio_try_215).error());
     auto child = std::move(*spawned);
     state->parent_waiting.store(true, std::memory_order_release);
     auto result = co_await std::move(child);
     state->parent_resumed.store(true, std::memory_order_release);
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_220 = result;
+    if (!_muxio_try_220) co_return mx::fail(std::move(_muxio_try_220).error());
     co_return {};
 }
 
@@ -231,7 +242,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_parent_cancellation() {
         auto parent = std::move(*spawned);
         while (!state.started.load(std::memory_order_acquire) ||
                !state.parent_waiting.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_234 = co_await mx::yield_now();
+            if (!_muxio_try_234) co_return mx::fail(std::move(_muxio_try_234).error());
         }
         parent.cancel();
         auto result = co_await std::move(parent);
@@ -257,7 +269,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_parent_completion_race() 
         auto parent = std::move(*spawned);
         while (!state.suspended.load(std::memory_order_acquire) ||
                !state.parent_waiting.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_260 = co_await mx::yield_now();
+            if (!_muxio_try_260) co_return mx::fail(std::move(_muxio_try_260).error());
         }
         // Child completion may already be notifying the parent on another
         // worker when cancellation tears down that parent's JoinHandle awaiter.
@@ -311,7 +324,8 @@ mx::task<mx::status<mx::error_code>> join_event_child(JoinFrameToken token, mx::
     (void)token;
     mx::sync::Event::WaitAwaitable wait{event};
     JoinObservedEventWait observed{wait, registered};
-    MUXIO_CO_TRY(co_await observed);
+    auto&& _muxio_try_314 = co_await observed;
+    if (!_muxio_try_314) co_return mx::fail(std::move(_muxio_try_314).error());
     resumed.store(true, std::memory_order_release);
     co_return {};
 }
@@ -332,7 +346,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_queued_cancellation() {
             co_return false;
         }
     }
-    MUXIO_CO_TRY(co_await mx::yield_now());
+    auto&& _muxio_try_335 = co_await mx::yield_now();
+    if (!_muxio_try_335) co_return mx::fail(std::move(_muxio_try_335).error());
     if (!entered.load(std::memory_order_acquire) ||
         destroyed.load(std::memory_order_acquire) != 1) {
         co_return false;
@@ -347,13 +362,15 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_queued_cancellation() {
     }
     auto child = std::move(*spawned);
     while (!registered.load(std::memory_order_acquire)) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto&& _muxio_try_350 = co_await mx::yield_now();
+        if (!_muxio_try_350) co_return mx::fail(std::move(_muxio_try_350).error());
     }
     // Event notification queued a cooperative poll. Dropping ownership must
     // leave the control retained until cancellation is delivered and propagated.
     event.set();
     child = {};
-    MUXIO_CO_TRY(co_await mx::yield_now());
+    auto&& _muxio_try_356 = co_await mx::yield_now();
+    if (!_muxio_try_356) co_return mx::fail(std::move(_muxio_try_356).error());
     co_return !resumed.load(std::memory_order_acquire) &&
               destroyed.load(std::memory_order_acquire) == 2;
 }
@@ -371,7 +388,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_join_sync_wake_cancellation() 
         }
         auto child = std::move(*spawned);
         while (!registered.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_374 = co_await mx::yield_now();
+            if (!_muxio_try_374) co_return mx::fail(std::move(_muxio_try_374).error());
         }
         // Exercise a copied Waker on an external notifier against both the
         // cancellation callback and the awaiter's ordinary destructor cleanup.
@@ -409,10 +427,13 @@ mx::task<mx::expected<int, mx::error_code>> cooperative_cleanup_child(Cooperativ
         auto nested = co_await mx::cancellation_shield();
         state.cleanup_started.store(true, std::memory_order_release);
         while (!state.release_cleanup.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_412 = co_await mx::yield_now();
+            if (!_muxio_try_412) co_return mx::fail(std::move(_muxio_try_412).error());
         }
-        MUXIO_CO_TRY(co_await mx::sleep_for(1ms));
-        MUXIO_CO_TRY(co_await mx::cancellation_point());
+        auto&& _muxio_try_414 = co_await mx::sleep_for(1ms);
+        if (!_muxio_try_414) co_return mx::fail(std::move(_muxio_try_414).error());
+        auto&& _muxio_try_415 = co_await mx::cancellation_point();
+        if (!_muxio_try_415) co_return mx::fail(std::move(_muxio_try_415).error());
         state.cleaned.store(true, std::memory_order_release);
     }
     const auto sticky = co_await mx::cancellation_point();
@@ -434,7 +455,8 @@ mx::task<mx::status<mx::error_code>> cooperative_parent(CooperativeState& state,
         result = std::move(*timed_result);
     } else {
         auto spawned = mx::spawn(cooperative_cleanup_child(state));
-        MUXIO_CO_TRY(spawned);
+        auto&& _muxio_try_437 = spawned;
+        if (!_muxio_try_437) co_return mx::fail(std::move(_muxio_try_437).error());
         auto child = std::move(*spawned);
         auto joined = co_await std::move(child);
         if (!joined) {
@@ -444,7 +466,8 @@ mx::task<mx::status<mx::error_code>> cooperative_parent(CooperativeState& state,
     }
     state.parent_saw_cleanup.store(state.cleaned.load(std::memory_order_acquire),
                                    std::memory_order_release);
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_447 = result;
+    if (!_muxio_try_447) co_return mx::fail(std::move(_muxio_try_447).error());
     co_return {};
 }
 
@@ -475,7 +498,8 @@ struct ForeignSuspension {
 mx::task<mx::status<mx::error_code>> foreign_child(JoinCancellationState& state) {
     JoinCancellationGuard guard{&state};
     co_await ForeignSuspension{state};
-    MUXIO_CO_TRY(co_await mx::cancellation_point());
+    auto&& _muxio_try_478 = co_await mx::cancellation_point();
+    if (!_muxio_try_478) co_return mx::fail(std::move(_muxio_try_478).error());
     co_return {};
 }
 
@@ -488,7 +512,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_cancellation_contract() {
         }
         auto child = std::move(*spawned);
         while (!state.started.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_491 = co_await mx::yield_now();
+            if (!_muxio_try_491) co_return mx::fail(std::move(_muxio_try_491).error());
         }
         child.cancel();
         auto result = co_await child;
@@ -505,7 +530,8 @@ mx::task<mx::expected<bool, mx::error_code>> test_cancellation_contract() {
         }
         auto parent = std::move(*spawned);
         while (!(timed ? state.cleanup_started : state.started).load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_508 = co_await mx::yield_now();
+            if (!_muxio_try_508) co_return mx::fail(std::move(_muxio_try_508).error());
         }
         parent.cancel();
         state.release_cleanup.store(true, std::memory_order_release);
@@ -544,14 +570,16 @@ mx::task<mx::expected<bool, mx::error_code>> test_cancellation_contract() {
         }
         auto child = std::move(*spawned);
         while (!state.suspended.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_547 = co_await mx::yield_now();
+            if (!_muxio_try_547) co_return mx::fail(std::move(_muxio_try_547).error());
         }
         if (abrupt) {
             child.abort();
         } else {
             child.cancel();
             for (int poll = 0; poll < 64; ++poll) {
-                MUXIO_CO_TRY(co_await mx::yield_now());
+                auto&& _muxio_try_554 = co_await mx::yield_now();
+                if (!_muxio_try_554) co_return mx::fail(std::move(_muxio_try_554).error());
                 if (child.done() || state.resumed.load(std::memory_order_acquire)) {
                     co_return false;
                 }
@@ -599,7 +627,8 @@ mx::task<mx::expected<int, mx::error_code>> test_detach() {
         co_return -1;
     }
     while (counter.load(std::memory_order_relaxed) != 1) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto&& _muxio_try_602 = co_await mx::yield_now();
+        if (!_muxio_try_602) co_return mx::fail(std::move(_muxio_try_602).error());
     }
     co_return counter.load(std::memory_order_relaxed);
 }
@@ -616,9 +645,23 @@ mx::task<mx::expected<int, mx::error_code>> test_many_sleeps() {
     auto b = std::move(*spawned_b);
     auto c = std::move(*spawned_c);
     while (!a.done() || !b.done() || !c.done()) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto&& _muxio_try_619 = co_await mx::yield_now();
+        if (!_muxio_try_619) co_return mx::fail(std::move(_muxio_try_619).error());
     }
     co_return fired.load(std::memory_order_relaxed);
+}
+
+mx::task<mx::expected<int, mx::error_code>> test_interval() {
+    mx::Interval interval{5ms};
+    int ticks = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto ticked = co_await interval.tick();
+        if (!ticked) {
+            co_return mx::fail(ticked.error());
+        }
+        ++ticks;
+    }
+    co_return ticks;
 }
 
 int main(int argc, char** argv) {
@@ -729,6 +772,14 @@ int main(int argc, char** argv) {
     {
         auto r = run(test_many_sleeps());
         CHECK(r.has_value() && *r == 3);
+    }
+    {
+        const auto started = std::chrono::steady_clock::now();
+        auto r = run(test_interval());
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        CHECK(r.has_value() && *r == 3);
+        CHECK(elapsed >= 10ms);
+        CHECK(elapsed < 500ms);
     }
 
     if (g_fail == 0) {

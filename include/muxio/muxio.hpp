@@ -24,5 +24,6 @@
 #include <muxio/channel/oneshot.hpp>
 #include <muxio/channel/mpsc.hpp>
 #if defined(__linux__)
+#  include <muxio/io/stream.hpp>
 #  include <muxio/io/net/tcp.hpp>
 #endif

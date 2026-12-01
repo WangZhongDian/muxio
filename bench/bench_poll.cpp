@@ -27,7 +27,8 @@ mx::task<void> pingpong(long n, std::coroutine_handle<>* out) {
 mx::task<mx::status<mx::error_code>> yield_loop(long n) {
     for (long i = 0; i < n; ++i) {
         auto yielded = co_await mx::yield_now();
-        MUXIO_CO_TRY(yielded);
+        auto&& _muxio_try_30 = yielded;
+        if (!_muxio_try_30) co_return mx::fail(std::move(_muxio_try_30).error());
     }
     co_return mx::status<mx::error_code>{};
 }

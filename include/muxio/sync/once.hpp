@@ -178,7 +178,10 @@ private:
 
 inline auto OnceFlag::wait() -> task<status<error_code>> {
     Awaitable await{*this};
-    MUXIO_CO_TRY(co_await await);
+    auto observed = co_await await;
+    if (!observed) {
+        co_return fail(std::move(observed).error());
+    }
     co_return status<error_code>{};
 }
 

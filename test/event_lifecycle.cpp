@@ -45,9 +45,8 @@ static void test_inline_timer_retirement() {
             entry.deadline_ns = mx::Clock::now_ns();
             entry.waker = mx::Waker{&wakes, &count_wake};
             events.add_timer(&entry);
-            CHECK(!entry.command_done_.load(std::memory_order_acquire));
+            CHECK(entry.index != mx::TimerQueue::npos);
             events.remove_timer(&entry);
-            CHECK(entry.command_done_.load(std::memory_order_acquire));
             CHECK(entry.index == mx::TimerQueue::npos);
             events.remove_timer(&entry); // Destructor cleanup is idempotent.
         }
@@ -73,12 +72,12 @@ static void test_inline_io_retirement() {
             {
                 mx::IoRegistration registration;
                 registration.read_waker = mx::Waker{&wakes, &count_wake};
-                CHECK(events.submit_io(&registration, sockets[0], mx::IoEvent::readable));
-                CHECK(!registration.command_done_.load(std::memory_order_acquire));
+                CHECK(events.register_io(&registration, sockets[0]));
+                CHECK(registration.registered);
                 events.remove_io(&registration);
                 CHECK(registration.command_done_.load(std::memory_order_acquire));
                 CHECK(!registration.registered);
-                CHECK(!registration.submit_error);
+                CHECK(!registration.error());
                 events.remove_io(&registration);
             }
             // Make a stale registration observable on the next epoll batch.
@@ -116,21 +115,22 @@ struct ObservedSocket {
 static mx::task<mx::expected<std::size_t, mx::error_code>> observed_socket_read(mx::io::net::Socket& socket,
                                                                SocketCancellationState& state) {
     auto operation = mx::io::detail::SocketAwaitable{
-        socket.native_handle(), mx::io::detail::SocketOperation::read,
+        socket.state(), mx::io::detail::SocketOperation::read,
         [&state](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t, mx::error_code> {
             state.attempts.fetch_add(1, std::memory_order_relaxed);
             return mx::io::detail::read_socket(fd, &state.byte, 1);
         }};
     ObservedSocket observed{operation, state.armed};
     auto result = co_await observed;
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_126 = result;
+    if (!_muxio_try_126) co_return mx::fail(std::move(_muxio_try_126).error());
     co_return *result;
 }
 
 static mx::task<mx::expected<std::size_t, mx::error_code>> successful_write_wins(mx::io::net::Socket& socket,
                                                                 mx::detail::TaskControl*& control) {
     auto operation = mx::io::detail::SocketAwaitable{
-        socket.native_handle(), mx::io::detail::SocketOperation::write,
+        socket.state(), mx::io::detail::SocketOperation::write,
         [&control](mx::pal::NativeSocket fd) noexcept -> mx::expected<std::size_t, mx::error_code> {
             auto written = mx::io::detail::write_socket(fd, "y", 1);
             if (written) {
@@ -139,13 +139,15 @@ static mx::task<mx::expected<std::size_t, mx::error_code>> successful_write_wins
             return written;
         }};
     auto result = co_await operation;
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_142 = result;
+    if (!_muxio_try_142) co_return mx::fail(std::move(_muxio_try_142).error());
     co_return *result;
 }
 
 static mx::task<mx::expected<bool, mx::error_code>> ready_socket_checkpoint(std::atomic<int>& attempts) {
     auto operation = mx::io::detail::SocketAwaitable{
-        -1, mx::io::detail::SocketOperation::read,
+        std::shared_ptr<mx::io::detail::SocketStateBase>{},
+        mx::io::detail::SocketOperation::read,
         [&attempts](mx::pal::NativeSocket) noexcept -> mx::expected<std::size_t, mx::error_code> {
             attempts.fetch_add(1, std::memory_order_relaxed);
             return std::size_t{1};
@@ -182,7 +184,8 @@ static mx::task<mx::expected<bool, mx::error_code>> socket_cancellation_checkpoi
     }
     auto child = std::move(*child_spawned);
     while (!state.armed.load(std::memory_order_acquire)) {
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto&& _muxio_try_185 = co_await mx::yield_now();
+        if (!_muxio_try_185) co_return mx::fail(std::move(_muxio_try_185).error());
     }
     const auto sent = ::write(writer.native_handle(), "x", 1);
     child.cancel();
@@ -210,7 +213,8 @@ static mx::task<mx::expected<bool, mx::error_code>> socket_cancellation_checkpoi
     }
 
     auto listener = mx::io::net::TcpListener::bind(0);
-    MUXIO_CO_TRY(listener);
+    auto&& _muxio_try_213 = listener;
+    if (!_muxio_try_213) co_return mx::fail(std::move(_muxio_try_213).error());
     auto connecting_spawned = mx::spawn(mx::io::net::connect(listener->local_endpoint()));
     if (!connecting_spawned) {
         co_return false;
@@ -275,7 +279,8 @@ static mx::task<mx::status<mx::error_code>> sleeping_child(FrameToken token, Sle
     (void)token;
     auto sleep = mx::sleep_for(1h);
     ObservedSleep observed{sleep, state.armed};
-    MUXIO_CO_TRY(co_await observed);
+    auto&& _muxio_try_278 = co_await observed;
+    if (!_muxio_try_278) co_return mx::fail(std::move(_muxio_try_278).error());
     state.resumed.store(true, std::memory_order_release);
     co_return {};
 }
@@ -289,7 +294,8 @@ static mx::task<mx::expected<bool, mx::error_code>> cancel_sleeping_children() {
         }
         auto child = std::move(*child_spawned);
         while (!state.armed.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_292 = co_await mx::yield_now();
+            if (!_muxio_try_292) co_return mx::fail(std::move(_muxio_try_292).error());
         }
         child.cancel();
         auto result = co_await child;
@@ -299,7 +305,8 @@ static mx::task<mx::expected<bool, mx::error_code>> cancel_sleeping_children() {
             co_return false;
         }
         // Force a later reactor pass after the cancelled frame was reclaimed.
-        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+        auto&& _muxio_try_302 = co_await mx::sleep_for(0ns);
+        if (!_muxio_try_302) co_return mx::fail(std::move(_muxio_try_302).error());
     }
     co_return true;
 }
@@ -314,17 +321,20 @@ static mx::task<mx::expected<bool, mx::error_code>> drop_sleeping_children() {
             }
             auto child = std::move(*child_spawned);
             while (!state.armed.load(std::memory_order_acquire)) {
-                MUXIO_CO_TRY(co_await mx::yield_now());
+                auto&& _muxio_try_317 = co_await mx::yield_now();
+                if (!_muxio_try_317) co_return mx::fail(std::move(_muxio_try_317).error());
             }
         }
         while (state.destroyed.load(std::memory_order_acquire) == 0) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_321 = co_await mx::yield_now();
+            if (!_muxio_try_321) co_return mx::fail(std::move(_muxio_try_321).error());
         }
         if (state.resumed.load(std::memory_order_acquire) ||
             state.destroyed.load(std::memory_order_acquire) != 1) {
             co_return false;
         }
-        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+        auto&& _muxio_try_327 = co_await mx::sleep_for(0ns);
+        if (!_muxio_try_327) co_return mx::fail(std::move(_muxio_try_327).error());
     }
     co_return true;
 }
@@ -347,7 +357,8 @@ static mx::task<mx::expected<bool, mx::error_code>> timeout_completion_and_expir
             state.destroyed.load(std::memory_order_acquire) != 1) {
             co_return false;
         }
-        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+        auto&& _muxio_try_350 = co_await mx::sleep_for(0ns);
+        if (!_muxio_try_350) co_return mx::fail(std::move(_muxio_try_350).error());
     }
     co_return true;
 }
@@ -358,7 +369,8 @@ static mx::task<mx::status<mx::error_code>> timeout_parent(FrameToken token, Sle
     auto result = co_await mx::timeout(
         1h, sleeping_child(FrameToken{child_state.destroyed}, child_state));
     resumed.store(true, std::memory_order_release);
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_361 = result;
+    if (!_muxio_try_361) co_return mx::fail(std::move(_muxio_try_361).error());
     co_return {};
 }
 
@@ -374,7 +386,8 @@ static mx::task<mx::expected<bool, mx::error_code>> cancel_timeout_parents() {
         }
         auto parent = std::move(*parent_spawned);
         while (!child_state.armed.load(std::memory_order_acquire)) {
-            MUXIO_CO_TRY(co_await mx::yield_now());
+            auto&& _muxio_try_377 = co_await mx::yield_now();
+            if (!_muxio_try_377) co_return mx::fail(std::move(_muxio_try_377).error());
         }
         parent.cancel();
         auto result = co_await parent;
@@ -387,13 +400,15 @@ static mx::task<mx::expected<bool, mx::error_code>> cancel_timeout_parents() {
             child_state.destroyed.load(std::memory_order_acquire) != 1) {
             co_return false;
         }
-        MUXIO_CO_TRY(co_await mx::sleep_for(0ns));
+        auto&& _muxio_try_390 = co_await mx::sleep_for(0ns);
+        if (!_muxio_try_390) co_return mx::fail(std::move(_muxio_try_390).error());
     }
     co_return true;
 }
 
 static mx::task<mx::expected<int, mx::error_code>> short_sleep() {
-    MUXIO_CO_TRY(co_await mx::sleep_for(1ms));
+    auto&& _muxio_try_396 = co_await mx::sleep_for(1ms);
+    if (!_muxio_try_396) co_return mx::fail(std::move(_muxio_try_396).error());
     co_return 42;
 }
 

@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -13,14 +14,14 @@
 namespace muxio {
 
 /// Intrusive timer node. Lives inside the awaiting coroutine frame, so arming
-/// and disarming a timer never allocates.
+/// and disarming a timer never allocates. `index` is maintained by the owning
+/// sharded queue.
 struct TimerEntry {
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
     std::uint64_t deadline_ns = 0;
-    std::size_t index = static_cast<std::size_t>(-1);
+    std::size_t index = npos;
     Waker waker{};
-    std::atomic<TimerEntry*> next_{nullptr};
-    std::atomic<bool> command_done_{true};
-    bool remove_command_ = false;
 };
 
 /// Indexed binary min-heap over `TimerEntry*`.
@@ -29,7 +30,7 @@ struct TimerEntry {
 /// O(n); this is what makes cancellation cheap.
 class TimerQueue {
 public:
-    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+    static constexpr std::size_t npos = TimerEntry::npos;
 
     void push(TimerEntry* e) noexcept {
         assert(e->index == npos);
@@ -56,23 +57,20 @@ public:
         }
     }
 
-    /// Fire every timer whose deadline is `<= now_ns`. Returns true if at least
-    /// one timer fired.
-    bool fire_expired(std::uint64_t now_ns) noexcept {
-        bool fired = false;
-        while (!heap_.empty() && heap_.front()->deadline_ns <= now_ns) {
-            TimerEntry* e = heap_.front();
-            remove(e);
-            e->waker.wake();
-            fired = true;
-        }
-        return fired;
-    }
-
     [[nodiscard]] bool empty() const noexcept { return heap_.empty(); }
 
     [[nodiscard]] std::uint64_t next_deadline_ns() const noexcept {
         return heap_.empty() ? UINT64_MAX : heap_.front()->deadline_ns;
+    }
+
+    /// Detach the earliest timer whose deadline is `<= now_ns`.
+    [[nodiscard]] TimerEntry* pop_expired(std::uint64_t now_ns) noexcept {
+        if (heap_.empty() || heap_.front()->deadline_ns > now_ns) {
+            return nullptr;
+        }
+        TimerEntry* e = heap_.front();
+        remove(e);
+        return e;
     }
 
 private:
@@ -112,6 +110,74 @@ private:
     }
 
     std::vector<TimerEntry*> heap_;
+};
+
+/// Sharded timer store. Every shard owns a heap and a mutex, so arming and
+/// cancelling a timer never needs a reactor round trip and never spins waiting
+/// for another thread. The reactor only takes a shard when it fires entries.
+class TimerShards {
+public:
+    static constexpr std::size_t shard_count = 16;
+
+    void push(TimerEntry* e) noexcept {
+        const std::size_t index = shard_for(e);
+        std::lock_guard lock{shards_[index].mutex};
+        shards_[index].queue.push(e);
+    }
+
+    void remove(TimerEntry* e) noexcept {
+        if (e == nullptr) {
+            return;
+        }
+        // The shard is derived from the node address, so removal never depends
+        // on a cross-thread publication field.
+        const std::size_t index = shard_for(e);
+        std::lock_guard lock{shards_[index].mutex};
+        shards_[index].queue.remove(e);
+    }
+
+    [[nodiscard]] std::uint64_t next_deadline_ns() const noexcept {
+        std::uint64_t next = UINT64_MAX;
+        for (auto& shard : shards_) {
+            std::lock_guard lock{shard.mutex};
+            if (const std::uint64_t deadline = shard.queue.next_deadline_ns();
+                deadline < next) {
+                next = deadline;
+            }
+        }
+        return next;
+    }
+
+    /// Fire every timer whose deadline is `<= now_ns`. Wakers run without any
+    /// shard lock held, so a wake may arm or cancel another timer immediately.
+    void fire_expired(std::uint64_t now_ns) noexcept {
+        for (auto& shard : shards_) {
+            for (;;) {
+                TimerEntry* entry = nullptr;
+                {
+                    std::lock_guard lock{shard.mutex};
+                    entry = shard.queue.pop_expired(now_ns);
+                }
+                if (entry == nullptr) {
+                    break;
+                }
+                entry->waker.wake();
+            }
+        }
+    }
+
+private:
+    struct Shard {
+        mutable std::mutex mutex;
+        TimerQueue queue;
+    };
+
+    [[nodiscard]] static std::size_t shard_for(const TimerEntry* e) noexcept {
+        const auto value = reinterpret_cast<std::uintptr_t>(e);
+        return (value >> 6) % shard_count;
+    }
+
+    Shard shards_[shard_count];
 };
 
 } // namespace muxio

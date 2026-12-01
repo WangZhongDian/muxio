@@ -78,7 +78,8 @@ mx::task<mx::status<mx::error_code>> observed_receiver(Receiver& receiver, Recei
     auto wait = receiver.recv();
     ObservedWait observed{wait, &state.registered};
     auto result = co_await observed;
-    MUXIO_CO_TRY(result);
+    auto&& _muxio_try_81 = result;
+    if (!_muxio_try_81) co_return mx::fail(std::move(_muxio_try_81).error());
     state.value = *result;
     state.deliveries.fetch_add(1, std::memory_order_release);
     co_return {};
@@ -123,7 +124,8 @@ private:
 
 mx::task<mx::expected<bool, mx::error_code>> send_before_receive() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_126 = made;
+    if (!_muxio_try_126) co_return mx::fail(std::move(_muxio_try_126).error());
     auto pair = std::move(*made);
     static_assert(std::move_constructible<decltype(pair.sender)>);
     static_assert(std::move_constructible<decltype(pair.receiver)>);
@@ -132,11 +134,13 @@ mx::task<mx::expected<bool, mx::error_code>> send_before_receive() {
     static_assert(!std::copy_constructible<decltype(pair)>);
     auto empty = pair.receiver.try_recv();
     REQUIRE(!empty && is_error(empty.error(), std::errc::resource_unavailable_try_again));
-    MUXIO_CO_TRY(co_await pair.sender.send(41));
+    auto&& _muxio_try_135 = co_await pair.sender.send(41);
+    if (!_muxio_try_135) co_return mx::fail(std::move(_muxio_try_135).error());
     auto duplicate = pair.sender.try_send(42);
     REQUIRE(!duplicate && is_closed(duplicate.error()));
     auto received = co_await pair.receiver.recv();
-    MUXIO_CO_TRY(received);
+    auto&& _muxio_try_139 = received;
+    if (!_muxio_try_139) co_return mx::fail(std::move(_muxio_try_139).error());
     REQUIRE(*received == 41);
     auto closed = pair.receiver.try_recv();
     REQUIRE(!closed && is_closed(closed.error()));
@@ -145,16 +149,21 @@ mx::task<mx::expected<bool, mx::error_code>> send_before_receive() {
 
 mx::task<mx::expected<bool, mx::error_code>> receive_before_send() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_148 = made;
+    if (!_muxio_try_148) co_return mx::fail(std::move(_muxio_try_148).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
     auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
-    MUXIO_CO_TRY(receiving_result);
+    auto&& _muxio_try_152 = receiving_result;
+    if (!_muxio_try_152) co_return mx::fail(std::move(_muxio_try_152).error());
     auto receiving = std::move(*receiving_result);
     REQUIRE(receiving.valid());
-    MUXIO_CO_TRY(co_await observation.registered.wait());
-    MUXIO_CO_TRY(co_await pair.sender.send(73));
-    MUXIO_CO_TRY(co_await receiving);
+    auto&& _muxio_try_155 = co_await observation.registered.wait();
+    if (!_muxio_try_155) co_return mx::fail(std::move(_muxio_try_155).error());
+    auto&& _muxio_try_156 = co_await pair.sender.send(73);
+    if (!_muxio_try_156) co_return mx::fail(std::move(_muxio_try_156).error());
+    auto&& _muxio_try_157 = co_await receiving;
+    if (!_muxio_try_157) co_return mx::fail(std::move(_muxio_try_157).error());
     REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 1);
     REQUIRE(observation.value == 73);
     co_return true;
@@ -162,14 +171,18 @@ mx::task<mx::expected<bool, mx::error_code>> receive_before_send() {
 
 mx::task<mx::expected<bool, mx::error_code>> sender_close_drains_then_closed() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_165 = made;
+    if (!_muxio_try_165) co_return mx::fail(std::move(_muxio_try_165).error());
     auto pair = std::move(*made);
-    MUXIO_CO_TRY(pair.sender.try_send(19));
-    MUXIO_CO_TRY(pair.sender.close());
+    auto&& _muxio_try_167 = pair.sender.try_send(19);
+    if (!_muxio_try_167) co_return mx::fail(std::move(_muxio_try_167).error());
+    auto&& _muxio_try_168 = pair.sender.close();
+    if (!_muxio_try_168) co_return mx::fail(std::move(_muxio_try_168).error());
     auto rejected = pair.sender.try_send(20);
     REQUIRE(!rejected && is_closed(rejected.error()));
     auto received = co_await pair.receiver.recv();
-    MUXIO_CO_TRY(received);
+    auto&& _muxio_try_172 = received;
+    if (!_muxio_try_172) co_return mx::fail(std::move(_muxio_try_172).error());
     REQUIRE(*received == 19);
     auto closed = co_await pair.receiver.recv();
     REQUIRE(!closed && is_closed(closed.error()));
@@ -178,11 +191,14 @@ mx::task<mx::expected<bool, mx::error_code>> sender_close_drains_then_closed() {
 
 mx::task<mx::expected<bool, mx::error_code>> receiver_close_rejects_send() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_181 = made;
+    if (!_muxio_try_181) co_return mx::fail(std::move(_muxio_try_181).error());
     auto pair = std::move(*made);
     // A value already handed to the channel is discarded by receiver close.
-    MUXIO_CO_TRY(pair.sender.try_send(23));
-    MUXIO_CO_TRY(pair.receiver.close());
+    auto&& _muxio_try_184 = pair.sender.try_send(23);
+    if (!_muxio_try_184) co_return mx::fail(std::move(_muxio_try_184).error());
+    auto&& _muxio_try_185 = pair.receiver.close();
+    if (!_muxio_try_185) co_return mx::fail(std::move(_muxio_try_185).error());
     auto dropped = pair.receiver.try_recv();
     REQUIRE(!dropped && is_closed(dropped.error()));
     auto rejected = pair.sender.try_send(24);
@@ -194,22 +210,27 @@ mx::task<mx::expected<bool, mx::error_code>> receiver_close_rejects_send() {
 
 mx::task<mx::expected<bool, mx::error_code>> canceled_receive_preserves_message_for_next_recv() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_197 = made;
+    if (!_muxio_try_197) co_return mx::fail(std::move(_muxio_try_197).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
     auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
-    MUXIO_CO_TRY(receiving_result);
+    auto&& _muxio_try_201 = receiving_result;
+    if (!_muxio_try_201) co_return mx::fail(std::move(_muxio_try_201).error());
     auto receiving = std::move(*receiving_result);
     REQUIRE(receiving.valid());
-    MUXIO_CO_TRY(co_await observation.registered.wait());
+    auto&& _muxio_try_204 = co_await observation.registered.wait();
+    if (!_muxio_try_204) co_return mx::fail(std::move(_muxio_try_204).error());
     receiving.cancel();
     auto cancelled = co_await receiving;
     REQUIRE(cancelled && !*cancelled &&
             is_error(cancelled->error(), std::errc::operation_canceled));
     REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 0);
-    MUXIO_CO_TRY(pair.sender.try_send(29));
+    auto&& _muxio_try_210 = pair.sender.try_send(29);
+    if (!_muxio_try_210) co_return mx::fail(std::move(_muxio_try_210).error());
     auto received = co_await pair.receiver.recv();
-    MUXIO_CO_TRY(received);
+    auto&& _muxio_try_212 = received;
+    if (!_muxio_try_212) co_return mx::fail(std::move(_muxio_try_212).error());
     REQUIRE(*received == 29);
     auto closed = pair.receiver.try_recv();
     REQUIRE(!closed && is_closed(closed.error()));
@@ -219,7 +240,8 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_receive_preserves_message_
 mx::task<mx::status<mx::error_code>> send_live_payload(
     mx::channel::oneshot::Sender<LivePayload>& sender, LivePayload payload) {
     auto operation = sender.send(std::move(payload));
-    MUXIO_CO_TRY(co_await operation);
+    auto&& _muxio_try_222 = co_await operation;
+    if (!_muxio_try_222) co_return mx::fail(std::move(_muxio_try_222).error());
     co_return {};
 }
 
@@ -228,14 +250,16 @@ mx::task<mx::status<mx::error_code>> send_live_payload_observed(
     mx::sync::Event& registered) {
     auto operation = sender.send(std::move(payload));
     ObservedWait observed{operation, &registered};
-    MUXIO_CO_TRY(co_await observed);
+    auto&& _muxio_try_231 = co_await observed;
+    if (!_muxio_try_231) co_return mx::fail(std::move(_muxio_try_231).error());
     co_return {};
 }
 
 mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_start_drops_payload_and_closes() {
     std::atomic<int> live{0};
     auto made = mx::channel::make_oneshot<LivePayload>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_238 = made;
+    if (!_muxio_try_238) co_return mx::fail(std::move(_muxio_try_238).error());
     auto pair = std::move(*made);
 
     if (active_scheduler == "local") {
@@ -243,7 +267,8 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_start_drops_pa
         // child frame. LocalRuntime then makes cancel-before-first-poll exact.
         auto child_result = mx::spawn(
             send_live_payload(pair.sender, LivePayload{live, 31}));
-        MUXIO_CO_TRY(child_result);
+        auto&& _muxio_try_246 = child_result;
+        if (!_muxio_try_246) co_return mx::fail(std::move(_muxio_try_246).error());
         auto child = std::move(*child_result);
         REQUIRE(child.valid() && live.load(std::memory_order_relaxed) == 1);
         child.cancel();
@@ -257,15 +282,18 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_start_drops_pa
         mx::sync::Event registered;
         auto child_result = mx::spawn(send_live_payload_observed(
             pair.sender, LivePayload{live, 31}, registered));
-        MUXIO_CO_TRY(child_result);
+        auto&& _muxio_try_260 = child_result;
+        if (!_muxio_try_260) co_return mx::fail(std::move(_muxio_try_260).error());
         auto child = std::move(*child_result);
         REQUIRE(child.valid());
-        MUXIO_CO_TRY(co_await registered.wait());
+        auto&& _muxio_try_263 = co_await registered.wait();
+        if (!_muxio_try_263) co_return mx::fail(std::move(_muxio_try_263).error());
         child.cancel();
         auto result = co_await child;
         if (result && *result) {
             auto received = co_await pair.receiver.recv();
-            MUXIO_CO_TRY(received);
+            auto&& _muxio_try_268 = received;
+            if (!_muxio_try_268) co_return mx::fail(std::move(_muxio_try_268).error());
             REQUIRE(received->value() == 31);
             REQUIRE(live.load(std::memory_order_relaxed) == 1);
         } else {
@@ -288,14 +316,17 @@ mx::task<mx::expected<bool, mx::error_code>> receive_grant_cancellation_race_ret
     int grant_wins = 0;
     for (int iteration = 0; iteration < race_iterations; ++iteration) {
         auto made = mx::channel::make_oneshot<int>();
-        MUXIO_CO_TRY(made);
+        auto&& _muxio_try_291 = made;
+        if (!_muxio_try_291) co_return mx::fail(std::move(_muxio_try_291).error());
         auto pair = std::move(*made);
         ReceiveObservation observation;
         auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
-    MUXIO_CO_TRY(receiving_result);
+    auto&& _muxio_try_295 = receiving_result;
+    if (!_muxio_try_295) co_return mx::fail(std::move(_muxio_try_295).error());
     auto receiving = std::move(*receiving_result);
         REQUIRE(receiving.valid());
-        MUXIO_CO_TRY(co_await observation.registered.wait());
+        auto&& _muxio_try_298 = co_await observation.registered.wait();
+        if (!_muxio_try_298) co_return mx::fail(std::move(_muxio_try_298).error());
         if (iteration % 2 == 0) {
             receiving.cancel();
             auto cancelled = co_await receiving;
@@ -303,16 +334,20 @@ mx::task<mx::expected<bool, mx::error_code>> receive_grant_cancellation_race_ret
                     is_error(cancelled->error(), std::errc::operation_canceled));
             REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 0);
             ++cancellation_wins;
-            MUXIO_CO_TRY(pair.sender.try_send(iteration));
+            auto&& _muxio_try_306 = pair.sender.try_send(iteration);
+            if (!_muxio_try_306) co_return mx::fail(std::move(_muxio_try_306).error());
             auto preserved = co_await pair.receiver.recv();
-            MUXIO_CO_TRY(preserved);
+            auto&& _muxio_try_308 = preserved;
+            if (!_muxio_try_308) co_return mx::fail(std::move(_muxio_try_308).error());
             REQUIRE(*preserved == iteration);
         } else {
             // Publication grants the already-registered receive. A subsequent
             // cancellation request must not turn that grant into a lost value.
-            MUXIO_CO_TRY(pair.sender.try_send(iteration));
+            auto&& _muxio_try_313 = pair.sender.try_send(iteration);
+            if (!_muxio_try_313) co_return mx::fail(std::move(_muxio_try_313).error());
             receiving.cancel();
-            MUXIO_CO_TRY(co_await receiving);
+            auto&& _muxio_try_315 = co_await receiving;
+            if (!_muxio_try_315) co_return mx::fail(std::move(_muxio_try_315).error());
             REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 1);
             REQUIRE(observation.value == iteration);
             ++grant_wins;
@@ -327,17 +362,20 @@ mx::task<mx::expected<bool, mx::error_code>> receive_grant_cancellation_race_ret
 
 mx::task<mx::expected<bool, mx::error_code>> try_full_or_duplicate_and_empty_semantics() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_330 = made;
+    if (!_muxio_try_330) co_return mx::fail(std::move(_muxio_try_330).error());
     auto pair = std::move(*made);
     auto empty = pair.receiver.try_recv();
     REQUIRE(!empty && is_error(empty.error(), std::errc::resource_unavailable_try_again));
-    MUXIO_CO_TRY(pair.sender.try_send(37));
+    auto&& _muxio_try_334 = pair.sender.try_send(37);
+    if (!_muxio_try_334) co_return mx::fail(std::move(_muxio_try_334).error());
     auto full = pair.sender.try_send(38);
     REQUIRE(!full && is_closed(full.error()));
     auto async_full = co_await pair.sender.send(39);
     REQUIRE(!async_full && is_closed(async_full.error()));
     auto received = pair.receiver.try_recv();
-    MUXIO_CO_TRY(received);
+    auto&& _muxio_try_340 = received;
+    if (!_muxio_try_340) co_return mx::fail(std::move(_muxio_try_340).error());
     REQUIRE(*received == 37);
     auto after_consume = pair.sender.try_send(40);
     REQUIRE(!after_consume && is_closed(after_consume.error()));
@@ -362,7 +400,8 @@ mx::task<mx::expected<bool, mx::error_code>> try_full_or_duplicate_and_empty_sem
     auto moved_from_receiver_close = pair.receiver.close();
     REQUIRE(!moved_from_receiver_close &&
             is_error(moved_from_receiver_close.error(), std::errc::operation_not_permitted));
-    MUXIO_CO_TRY(moved_receiver.close());
+    auto&& _muxio_try_365 = moved_receiver.close();
+    if (!_muxio_try_365) co_return mx::fail(std::move(_muxio_try_365).error());
     auto closed_send = moved_sender.try_send(42);
     REQUIRE(!closed_send && is_closed(closed_send.error()));
     co_return true;
@@ -371,13 +410,16 @@ mx::task<mx::expected<bool, mx::error_code>> try_full_or_duplicate_and_empty_sem
 mx::task<mx::expected<bool, mx::error_code>> move_only_payload_live_count_exactly_once() {
     std::atomic<int> live{0};
     auto made = mx::channel::make_oneshot<LivePayload>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_374 = made;
+    if (!_muxio_try_374) co_return mx::fail(std::move(_muxio_try_374).error());
     auto pair = std::move(*made);
-    MUXIO_CO_TRY(co_await pair.sender.send(LivePayload{live, 43}));
+    auto&& _muxio_try_376 = co_await pair.sender.send(LivePayload{live, 43});
+    if (!_muxio_try_376) co_return mx::fail(std::move(_muxio_try_376).error());
     REQUIRE(live.load(std::memory_order_relaxed) == 1);
     {
         auto received = co_await pair.receiver.recv();
-        MUXIO_CO_TRY(received);
+        auto&& _muxio_try_380 = received;
+        if (!_muxio_try_380) co_return mx::fail(std::move(_muxio_try_380).error());
         REQUIRE(received->value() == 43);
         REQUIRE(live.load(std::memory_order_relaxed) == 1);
     }
@@ -392,19 +434,23 @@ mx::task<mx::expected<bool, mx::error_code>> move_only_payload_live_count_exactl
 mx::task<mx::expected<bool, mx::error_code>> close_send_recv_stress() {
     for (int iteration = 0; iteration < race_iterations; ++iteration) {
         auto made = mx::channel::make_oneshot<int>();
-        MUXIO_CO_TRY(made);
+        auto&& _muxio_try_395 = made;
+        if (!_muxio_try_395) co_return mx::fail(std::move(_muxio_try_395).error());
         auto pair = std::move(*made);
         ReceiveObservation observation;
         auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
-    MUXIO_CO_TRY(receiving_result);
+    auto&& _muxio_try_399 = receiving_result;
+    if (!_muxio_try_399) co_return mx::fail(std::move(_muxio_try_399).error());
     auto receiving = std::move(*receiving_result);
         REQUIRE(receiving.valid());
-        MUXIO_CO_TRY(co_await observation.registered.wait());
+        auto&& _muxio_try_402 = co_await observation.registered.wait();
+        if (!_muxio_try_402) co_return mx::fail(std::move(_muxio_try_402).error());
         if (iteration % 3 != 0) {
             const auto closed = iteration % 3 == 1
                 ? pair.sender.close()
                 : pair.receiver.close();
-            MUXIO_CO_TRY(closed);
+            auto&& _muxio_try_407 = closed;
+            if (!_muxio_try_407) co_return mx::fail(std::move(_muxio_try_407).error());
             auto result = co_await receiving;
             REQUIRE(result && !*result && is_closed(result->error()));
             REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 0);
@@ -413,36 +459,45 @@ mx::task<mx::expected<bool, mx::error_code>> close_send_recv_stress() {
         } else {
             auto sent = pair.sender.try_send(iteration);
             auto closed = pair.sender.close();
-            MUXIO_CO_TRY(sent);
-            MUXIO_CO_TRY(closed);
-            MUXIO_CO_TRY(co_await receiving);
+            auto&& _muxio_try_416 = sent;
+            if (!_muxio_try_416) co_return mx::fail(std::move(_muxio_try_416).error());
+            auto&& _muxio_try_417 = closed;
+            if (!_muxio_try_417) co_return mx::fail(std::move(_muxio_try_417).error());
+            auto&& _muxio_try_418 = co_await receiving;
+            if (!_muxio_try_418) co_return mx::fail(std::move(_muxio_try_418).error());
             REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 1);
             REQUIRE(observation.value == iteration);
         }
         auto terminal = pair.receiver.try_recv();
         REQUIRE(!terminal && is_closed(terminal.error()));
-        MUXIO_CO_TRY(co_await mx::yield_now());
+        auto&& _muxio_try_424 = co_await mx::yield_now();
+        if (!_muxio_try_424) co_return mx::fail(std::move(_muxio_try_424).error());
     }
     co_return true;
 }
 
 mx::task<mx::expected<bool, mx::error_code>> foreign_thread_try_send_to_active_Local_receiver() {
     auto made = mx::channel::make_oneshot<int>();
-    MUXIO_CO_TRY(made);
+    auto&& _muxio_try_431 = made;
+    if (!_muxio_try_431) co_return mx::fail(std::move(_muxio_try_431).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
     auto receiving_result = mx::spawn(observed_receiver(pair.receiver, observation));
-    MUXIO_CO_TRY(receiving_result);
+    auto&& _muxio_try_435 = receiving_result;
+    if (!_muxio_try_435) co_return mx::fail(std::move(_muxio_try_435).error());
     auto receiving = std::move(*receiving_result);
     REQUIRE(receiving.valid());
-    MUXIO_CO_TRY(co_await observation.registered.wait());
+    auto&& _muxio_try_438 = co_await observation.registered.wait();
+    if (!_muxio_try_438) co_return mx::fail(std::move(_muxio_try_438).error());
     mx::status<mx::error_code> foreign_result;
     std::jthread producer{[&]() noexcept {
         foreign_result = pair.sender.try_send(47);
     }};
     producer.join();
-    MUXIO_CO_TRY(foreign_result);
-    MUXIO_CO_TRY(co_await receiving);
+    auto&& _muxio_try_444 = foreign_result;
+    if (!_muxio_try_444) co_return mx::fail(std::move(_muxio_try_444).error());
+    auto&& _muxio_try_445 = co_await receiving;
+    if (!_muxio_try_445) co_return mx::fail(std::move(_muxio_try_445).error());
     REQUIRE(observation.deliveries.load(std::memory_order_acquire) == 1);
     REQUIRE(observation.value == 47);
     std::fprintf(stderr, "EVIDENCE channel foreign_try_send scheduler=%.*s active_receiver=1\n",

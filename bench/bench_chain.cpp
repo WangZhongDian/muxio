@@ -51,7 +51,8 @@ template <typename Factory>
 mx::task<mx::status<mx::error_code>> measure_loop(Factory make, int iterations, int& sink) {
     for (int index = 0; index < iterations; ++index) {
         auto result = co_await make();
-        MUXIO_CO_TRY(result);
+        auto&& _muxio_try_54 = result;
+        if (!_muxio_try_54) co_return mx::fail(std::move(_muxio_try_54).error());
         sink += *result;
     }
     co_return {};

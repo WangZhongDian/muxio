@@ -176,7 +176,10 @@ private:
 
 inline auto Mutex::lock() -> task<expected<MutexGuard, error_code>> {
     Awaitable wait{*this};
-    MUXIO_CO_TRY(co_await wait);
+    auto acquired = co_await wait;
+    if (!acquired) {
+        co_return fail(std::move(acquired).error());
+    }
     co_return expected<MutexGuard, error_code>{MutexGuard{*this}};
 }
 

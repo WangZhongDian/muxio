@@ -343,13 +343,19 @@ private:
 
 inline auto RwLock::read_lock() -> task<expected<ReadGuard, error_code>> {
     Awaitable<false> wait{*this};
-    MUXIO_CO_TRY(co_await wait);
+    auto acquired = co_await wait;
+    if (!acquired) {
+        co_return fail(std::move(acquired).error());
+    }
     co_return expected<ReadGuard, error_code>{ReadGuard{*this}};
 }
 
 inline auto RwLock::write_lock() -> task<expected<WriteGuard, error_code>> {
     Awaitable<true> wait{*this};
-    MUXIO_CO_TRY(co_await wait);
+    auto acquired = co_await wait;
+    if (!acquired) {
+        co_return fail(std::move(acquired).error());
+    }
     co_return expected<WriteGuard, error_code>{WriteGuard{*this}};
 }
 

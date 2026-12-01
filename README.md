@@ -37,11 +37,14 @@ supported while the runtime is active.
 
 The default is cooperative M:N work stealing. `worker_threads = 0` selects
 `std::thread::hardware_concurrency()`, falling back to one worker when the value
-cannot be detected. This count includes the caller as worker zero; other workers
-are spawned for the duration of `run`, and a separate reactor thread handles
-timers and I/O. Owners normally pop local work LIFO for locality, but every 16
-turns include separate injection-queue and oldest-local-work slots so busy
-producers or repeatedly yielding tasks cannot starve peers. Thieves steal FIFO.
+cannot be detected. This count includes the caller as worker zero; peers are
+created with the Runtime and stay parked between `block_on` sessions, so
+repeated runs do not recreate OS threads. A separate reactor thread handles
+timers and I/O. Owners normally pop local LIFO for locality, keep a single LIFO
+slot for ping-pong wakeups, and every 16 turns include separate injection-queue
+and oldest-local-work slots so busy producers or repeatedly yielding tasks
+cannot starve peers. Thieves steal FIFO. Waking a published task notifies one
+idle worker instead of broadcasting.
 
 C++ stackless coroutines suspend cooperatively. The runtime does not preempt a
 CPU loop that never reaches a suspension point. Use a checked yield to cooperate:
@@ -120,10 +123,11 @@ A Runtime is reusable for sequential `block_on` calls, but is not concurrently
 callable: do not run concurrent `block_on` calls or destroy a Runtime while
 `block_on` is active. `block_on` finishes at per-call quiescence, after all
 accepted tasks—including detached work—and their scheduled cleanup have drained.
-It leaves no persistent workers. This is not a general structured-concurrency
-scope: root completion does not automatically cancel children, and detached
-children must not retain references to root-scope state that has already been
-destroyed.
+Worker and reactor threads stay parked between runs and are reused by the next
+call; they are joined when the Runtime is destroyed. This is not a general
+structured-concurrency scope: root completion does not automatically cancel
+children, and detached children must not retain references to root-scope state
+that has already been destroyed.
 
 ## Tasks, joining, and runtime boundaries
 
@@ -142,6 +146,11 @@ destroyed.
 - `abort()` is the explicit abrupt alternative: it requests frame teardown
   without resuming the body for cooperative cleanup. Frame destructors still
   run, but this is unsafe for user state that requires orderly cleanup.
+
+Root tasks allocate one pooled block containing both the coroutine frame and
+its `TaskControl`; nested frames reserve the same layout but reuse the parent's
+control. `detail::FramePool` caches blocks per thread and size class, so a
+steady spawn/finish rate does not call the system allocator.
 
 The free `spawn` and `detach` functions use the active runtime context and
 report admission failures explicitly. Outside an active runtime, or when
@@ -270,6 +279,17 @@ cleanup and returns `operation_canceled`. A CPU loop, blocking call, or custom
 awaiter that never observes cancellation is uncooperative: it can delay join,
 timeout, and `block_on` indefinitely.
 
+Timers live in sharded indexed heaps: arming and cancelling from any worker is
+a direct O(log n) operation with no reactor round trip or spin wait. A periodic
+`muxio::Interval` uses the same timer path and supports `burst`, `delay` and
+`skip` missed-tick policies:
+
+```cpp
+muxio::Interval ticker{std::chrono::milliseconds{100}};
+auto ticked = co_await ticker.tick();
+if (!ticked) co_return muxio::fail(std::move(ticked).error());
+```
+
 ## Synchronization
 
 `muxio::sync` provides:
@@ -284,13 +304,14 @@ timeout, and `block_on` indefinitely.
 - `OnceFlag`: one-shot initialization coordination through
   `claim`/`wait`/`complete`/`abort`; a successful claimant must finish or abort
   its attempt. Cancelling a waiter does not cancel the initializer.
-- `Lazy<T>`: one asynchronous initializer at a time, permanent caching of
+- `Lazy<T, E>`: one asynchronous initializer at a time, permanent caching of
   success, and retry after failure or cancellation. `Lazy<void>` is forbidden.
-  Its factory must return either `task<T>` for an infallible initializer or
-  `task<muxio::expected<T, muxio::error_code>>` for an initializer with the
-  runtime's `muxio::error_code` result. `Lazy` does not accept arbitrary error
-  types or other awaitable/result shapes. Results are
-  `std::reference_wrapper<T>`.
+  Its factory returns either `task<T>` for an infallible initializer or
+  `task<muxio::expected<T, E>>` for a fallible one. `E` defaults to
+  `muxio::error_code`; a custom error type must be constructible from
+  `muxio::error_code` so runtime cancellation and state failures use the same
+  single error layer. Results are `std::reference_wrapper<T>` and report the
+  same `E`.
 
 Primitive state, notification, and waiter cancellation are internally
 synchronized for multi-worker use. Awaitable cancellation rolls back queued or
@@ -306,9 +327,11 @@ of `T`.
 ## TCP networking
 
 `muxio::io::net` provides nonblocking TCP bind/accept/connect and asynchronous
-read/write helpers. Linux uses epoll. The EventLoop exclusively owns its driver
-and timer heap; registration and cancellation travel through intrusive MPSC
-commands. The scheduler hot path does not take an I/O mutex.
+read/write helpers. Linux uses epoll. A descriptor is registered once for its
+whole lifetime with edge-triggered read and write interest; steady-state reads
+and writes issue no `epoll_ctl`. Read and write waiters are independent, so one
+stream supports concurrent full-duplex operation, and `TcpStream::split()`
+produces move-only read and write halves that share the same registration.
 
 ```cpp
 muxio::task<muxio::status<muxio::error_code>> client() {
@@ -320,22 +343,27 @@ muxio::task<muxio::status<muxio::error_code>> client() {
 }
 ```
 
+Buffered framing is a decorator, not stream state: `io::BufReader<TcpStream>`
+owns the read buffer and provides `read_until`, `read_line` and
+`read_exactly`, while `io::BufWriter` batches small writes. Raw `TcpStream`
+reads never share hidden buffered bytes.
+
 The current networking backend supports numeric IPv4 `host:port` endpoints.
-DNS, IPv6, io_uring and other platforms are separate milestones. The epoll
-backend currently permits only one outstanding asynchronous operation per file
-descriptor; concurrent operations on one stream or listener, including a read
-and a write, are not supported.
+DNS, IPv6, io_uring and other platforms are separate milestones. At most one
+outstanding operation per direction is supported; a second concurrent read (or
+write) reports `operation_in_progress` instead of overwriting the waiter.
 
 ## Layout
 
 ```text
 include/muxio/
   core/     error, clock, waker, Runnable, concepts
+  detail/   thread-local coroutine frame and TaskControl pool
   runtime/  RuntimeContext, execution context, EventLoop
   sched/    LocalScheduler, WorkStealingScheduler, queues, timers
   coro/     task, task execution protocol, and error-handling chains
-  api/      Runtime, block_on, spawn, timers, timeout
-  io/       networking and platform I/O backends
+  api/      Runtime, block_on, spawn, timers, timeout, Interval
+  io/       networking, buffered streams and platform I/O backends
   pal/      native socket ownership and system calls
   sync/     cancellation-aware synchronization primitives
 test/       scheduler, coroutine, error-chain, synchronization, lifecycle and TCP tests

@@ -26,43 +26,25 @@ public:
     ~EventLoop() { stop(); }
 
     void add_timer(TimerEntry* entry) noexcept {
-        if (t_reactor_thread) {
-            timers_.push(entry);
-            return;
+        timers_.push(entry);
+        // The reactor may be parked until a later deadline; wake it so the new
+        // deadline is observed. Removal never notifies or waits.
+        if (!t_reactor_thread && thread_.joinable()) {
+            notify();
         }
-        entry->remove_command_ = false;
-        entry->command_done_.store(false, std::memory_order_relaxed);
-        timer_commands_.push(entry);
-        notify();
     }
 
-    void remove_timer(TimerEntry* entry) noexcept {
-        if (t_reactor_thread || !thread_.joinable()) {
-            ReactorScope scope;
-            retire_commands(*entry);
-            timers_.remove(entry);
-            return;
-        }
-        // A frame can be cancelled before its asynchronous add was processed.
-        // Retire that add before reusing the same intrusive command link.
-        wait(*entry);
-        entry->remove_command_ = true;
-        entry->command_done_.store(false, std::memory_order_relaxed);
-        timer_commands_.push(entry);
-        notify();
-        wait(*entry);
-    }
+    void remove_timer(TimerEntry* entry) noexcept { timers_.remove(entry); }
 
 #if defined(__linux__)
-    [[nodiscard]] status<error_code> submit_io(IoRegistration* registration, pal::NativeSocket fd,
-                                   IoEvent event) noexcept {
-        if (t_reactor_thread) {
-            return driver_.submit(registration, fd, event);
+    [[nodiscard]] status<error_code> register_io(IoRegistration* registration, pal::NativeSocket fd) noexcept {
+        if (t_reactor_thread || !thread_.joinable()) {
+            return driver_.add(registration, fd);
         }
         registration->fd = fd;
-        registration->command_event_ = event;
         registration->remove_command_ = false;
         registration->command_done_.store(false, std::memory_order_relaxed);
+        registration->set_error({});
         io_commands_.push(registration);
         notify();
         return {};
@@ -75,6 +57,9 @@ public:
             driver_.remove(registration);
             return;
         }
+        // Descriptor teardown is the only blocking registration operation. It
+        // waits for a queued add so the reactor cannot reference the node after
+        // the socket state is released.
         wait(*registration);
         registration->remove_command_ = true;
         registration->command_done_.store(false, std::memory_order_relaxed);
@@ -115,6 +100,13 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
+#if defined(__linux__)
+        // Abandon commands that were queued after the reactor's last poll.
+        while (IoRegistration* registration = io_commands_.pop()) {
+            registration->command_done_.store(true, std::memory_order_release);
+        }
+        driver_.detach_all();
+#endif
     }
 
     [[nodiscard]] error_code io_error() const noexcept { return io_error_; }
@@ -170,18 +162,6 @@ private:
     }
 
     void process_commands() noexcept {
-        for (;;) {
-            TimerEntry* entry = timer_commands_.pop();
-            if (entry == nullptr) {
-                break;
-            }
-            if (entry->remove_command_) {
-                timers_.remove(entry);
-            } else {
-                timers_.push(entry);
-            }
-            entry->command_done_.store(true, std::memory_order_release);
-        }
 #if defined(__linux__)
         for (;;) {
             IoRegistration* registration = io_commands_.pop();
@@ -194,15 +174,9 @@ private:
                 // synchronously retires every registration in its event batch.
                 // Removal can therefore acknowledge reclamation immediately,
                 // without allocating storage or waiting for another poll.
-            } else if (auto result = driver_.submit(registration, registration->fd,
-                                                    registration->command_event_);
-                       !result) {
-                registration->submit_error = result.error();
-                if (registration->command_event_ == IoEvent::readable) {
-                    registration->read_waker.wake();
-                } else {
-                    registration->write_waker.wake();
-                }
+            } else if (auto result = driver_.add(registration, registration->fd); !result) {
+                registration->set_error(result.error());
+                registration->notify(EPOLLIN | EPOLLOUT);
             }
             registration->command_done_.store(true, std::memory_order_release);
         }
@@ -213,8 +187,8 @@ private:
         process_commands();
         const std::uint64_t now = Clock::now_ns();
         int timeout_ms = -1;
-        if (!timers_.empty()) {
-            const std::uint64_t next = timers_.next_deadline_ns();
+        const std::uint64_t next = timers_.next_deadline_ns();
+        if (next != UINT64_MAX) {
             if (next <= now) {
                 timeout_ms = 0;
             } else {
@@ -246,11 +220,10 @@ private:
         return result;
     }
 
-    TimerQueue timers_{};
+    TimerShards timers_{};
 #if defined(__linux__)
     EpollDriver driver_{};
 #endif
-    detail::MpscQueue<TimerEntry> timer_commands_{};
     detail::MpscQueue<IoRegistration> io_commands_{};
     std::thread thread_{};
     std::atomic<bool> stopping_{false};

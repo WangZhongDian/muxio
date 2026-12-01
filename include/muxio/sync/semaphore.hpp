@@ -192,7 +192,10 @@ private:
 
 inline auto Semaphore::acquire() -> task<expected<Permit, error_code>> {
     Awaitable wait{*this};
-    MUXIO_CO_TRY(co_await wait);
+    auto acquired = co_await wait;
+    if (!acquired) {
+        co_return fail(std::move(acquired).error());
+    }
     co_return expected<Permit, error_code>{Permit{*this, 1}};
 }
 

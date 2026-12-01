@@ -134,7 +134,7 @@ concept MatchingResultError = ExpectedResult<T> && UnexpectedValue<U> &&
 /// expected or unexpected error value may not be converted to a different
 /// expected result/error type.  In particular, an unexpected value is only a
 /// valid task return when the task itself returns the matching expected type;
-/// otherwise a converting value constructor could bypass MUXIO_CO_TRY.
+/// otherwise a converting value constructor could bypass explicit error propagation.
 template <typename T, typename U>
 concept TaskReturnValue =
     std::constructible_from<T, U> &&
@@ -389,8 +389,11 @@ concept TaskPromiseType = std::is_class_v<T>;
 template <typename T>
 concept LazyValue = std::is_object_v<T> && !std::is_void_v<T>;
 
-/// Factory result shapes accepted by Lazy. Fallible factories use the runtime
-/// error_code type explicitly; arbitrary error types are not supported.
+/// Error domains usable by Lazy. The runtime must be able to report its own
+/// cancellation and state failures in the same domain as the factory.
+template <typename E>
+concept LazyError = detail::ExpectedError<E> && std::constructible_from<E, error_code>;
+
 template <typename F>
 concept FlowCallable = std::move_constructible<F> && std::destructible<F>;
 
@@ -426,13 +429,13 @@ concept FlowPending = std::is_object_v<T> && std::destructible<T> && requires(T&
     pending.await_resume();
 };
 
-template <typename F, typename T>
-concept LazyFactory = LazyValue<T> &&
+template <typename F, typename T, typename E>
+concept LazyFactory = LazyValue<T> && LazyError<E> &&
                       (requires(F& factory) {
                           { std::invoke(factory) } -> std::same_as<task<T>>;
                       } || requires(F& factory) {
                           { std::invoke(factory) } ->
-                              std::same_as<task<expected<T, error_code>>>;
+                              std::same_as<task<expected<T, E>>>;
                       });
 
 /// Values transferred by channels must be safe to construct and destroy in

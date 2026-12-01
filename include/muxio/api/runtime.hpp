@@ -127,16 +127,20 @@ public:
 
 private:
     void bind_context() noexcept {
+        // A policy without its own worker wake path (Local) must fall back to
+        // the reactor notification lane.
+        RuntimeContext::NotifyFn notify = nullptr;
+        if constexpr (requires(S& s) { s.wake(); }) {
+            notify = [](void* scheduler) noexcept {
+                static_cast<S*>(scheduler)->wake();
+            };
+        }
         context_.bind(&scheduler_,
                       [](void* scheduler, Runnable* r) noexcept {
                           static_cast<S*>(scheduler)->schedule(r);
                       },
                       &events_,
-                      [](void* scheduler) noexcept {
-                          if constexpr (requires(S& s) { s.wake(); }) {
-                              static_cast<S*>(scheduler)->wake();
-                          }
-                      },
+                      notify,
                       [](void* scheduler, Runnable* r) noexcept {
                           if constexpr (requires(S& s) { s.prepare_schedule(r); }) {
                               static_cast<S*>(scheduler)->prepare_schedule(r);
@@ -619,5 +623,69 @@ auto timeout(std::chrono::nanoseconds d, task<T> inner)
     }
     co_return std::move(result);
 }
+
+/// Policy applied by Interval when the caller falls behind.
+enum class MissedTickBehavior {
+    /// Fire once per missed period, catching up without drift.
+    burst,
+    /// Skip missed periods and resume one full period from now.
+    delay,
+    /// Skip missed periods and align subsequent ticks to the original phase.
+    skip,
+};
+
+/// Drift-resistant periodic timer. Each tick is a cancellable coroutine; on
+/// cancellation the pending deadline is left unchanged for a later retry.
+class Interval {
+public:
+    explicit Interval(std::chrono::nanoseconds period,
+                      MissedTickBehavior behavior = MissedTickBehavior::burst) noexcept
+        : period_ns_(period.count() > 0
+                         ? static_cast<std::uint64_t>(period.count())
+                         : std::uint64_t{1}),
+          behavior_(behavior),
+          next_ns_(Clock::now_ns() + period_ns_) {}
+
+    Interval(const Interval&) = delete;
+    Interval& operator=(const Interval&) = delete;
+
+    [[nodiscard]] auto tick() -> task<status<error_code>> {
+        auto slept = co_await SleepAwaitable{next_ns_};
+        if (!slept) {
+            co_return fail(std::move(slept).error());
+        }
+        const std::uint64_t now = Clock::now_ns();
+        switch (behavior_) {
+        case MissedTickBehavior::burst:
+            next_ns_ += period_ns_;
+            break;
+        case MissedTickBehavior::delay:
+            next_ns_ = now + period_ns_;
+            break;
+        case MissedTickBehavior::skip:
+            next_ns_ += period_ns_;
+            while (next_ns_ <= now) {
+                next_ns_ += period_ns_;
+            }
+            break;
+        }
+        co_return {};
+    }
+
+    /// Restart the phase from now.
+    void reset() noexcept { next_ns_ = Clock::now_ns() + period_ns_; }
+
+    [[nodiscard]] std::chrono::nanoseconds period() const noexcept {
+        return std::chrono::nanoseconds{static_cast<std::chrono::nanoseconds::rep>(period_ns_)};
+    }
+    [[nodiscard]] MissedTickBehavior missed_tick_behavior() const noexcept {
+        return behavior_;
+    }
+
+private:
+    std::uint64_t period_ns_;
+    MissedTickBehavior behavior_;
+    std::uint64_t next_ns_;
+};
 
 } // namespace muxio

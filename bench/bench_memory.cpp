@@ -188,6 +188,29 @@ mx::task<mx::expected<int, mx::error_code>> fused_flow_task_head_coro(int x) {
         .run();
 }
 
+mx::task<mx::status<mx::error_code>> pool_reuse_wave(
+    std::vector<mx::JoinHandle<mx::status<mx::error_code>>>& handles,
+    std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        auto spawned = mx::spawn(minimal_status_coro());
+        if (!spawned) {
+            co_return mx::fail(std::move(spawned).error());
+        }
+        handles.push_back(std::move(*spawned));
+    }
+    for (auto& handle : handles) {
+        auto joined = co_await std::move(handle);
+        if (!joined) {
+            co_return mx::fail(std::move(joined).error());
+        }
+        if (!*joined) {
+            co_return mx::fail(std::move(*joined).error());
+        }
+    }
+    handles.clear();
+    co_return mx::status<mx::error_code>{};
+}
+
 mx::task<mx::status<mx::error_code>> event_waiter_coro(mx::sync::Event& gate,
                                                        std::atomic<std::size_t>& completed) {
     auto waited = co_await gate.wait();
@@ -273,6 +296,7 @@ bool measure_unspawned_frames(const char* label, std::size_t count, Factory make
     std::vector<mx::task<T>> tasks;
     tasks.reserve(count);
 
+    mx::detail::FramePool::release_thread_cache();
     const HeapSnapshot before = snapshot_heap();
     for (std::size_t i = 0; i < count; ++i) {
         tasks.push_back(make_task(i));
@@ -285,6 +309,7 @@ bool measure_unspawned_frames(const char* label, std::size_t count, Factory make
     const std::size_t raw_bytes = peak.live_raw_bytes - before.live_raw_bytes;
 
     tasks.clear();
+    mx::detail::FramePool::release_thread_cache();
     const HeapSnapshot after = snapshot_heap();
     if (after.live_allocs != before.live_allocs ||
         after.live_usable_bytes != before.live_usable_bytes) {
@@ -348,6 +373,7 @@ mx::task<mx::status<mx::error_code>> run_spawned_event_wave(
     ConcurrentRunMetrics& out) {
     out.count = count;
     out.rss_before_kb = read_proc_memory().vm_rss_kb;
+    mx::detail::FramePool::release_thread_cache();
     const HeapSnapshot before = snapshot_heap();
     const auto t0 = Clock::now();
 
@@ -395,6 +421,7 @@ mx::task<mx::status<mx::error_code>> run_spawned_event_wave(
     out.wake_join_ms =
         std::chrono::duration<double, std::milli>(t3 - t2).count();
     handles.clear();
+    mx::detail::FramePool::release_thread_cache();
 
     const HeapSnapshot after_clear = snapshot_heap();
     out.leaked = (after_clear.live_allocs != before.live_allocs) ||
@@ -423,7 +450,7 @@ bool report_10k_concurrent_active() {
 
         std::printf("  [3A] 10,000 Spawned Coroutines Concurrently Suspended on sync::Event (LocalRuntime)\n");
         std::printf("       Active suspended coroutines : %zu\n", m.count);
-        std::printf("       Allocations to spawn+suspend: %zu (%.2f allocs/coro: 1 frame + 1 TaskControl)\n",
+        std::printf("       Allocations to spawn+suspend: %zu (%.2f allocs/coro: 1 pooled frame+control block)\n",
                     m.spawn_allocs,
                     static_cast<double>(m.spawn_allocs) / static_cast<double>(N));
         std::printf("       Allocations during wake+run : %zu (intrusive wake queue + intrusive scheduler)\n",
@@ -569,7 +596,7 @@ bool report_10k_concurrent_active() {
         const std::size_t allocs = while_armed.live_allocs - before.live_allocs;
 
         std::printf("  [3C] 10,000 Sleeping Coroutines Armed in TimerQueue (sleep_for)\n");
-        std::printf("       Live heap allocations       : %zu (20,000 task/control + 1 TimerQueue vector buffer)\n",
+        std::printf("       Live heap allocations       : %zu (10,000 pooled frame+control blocks + TimerQueue storage)\n",
                     allocs);
         std::printf("       Exact requested memory      : %8.2f KB (%6.2f MB)  -> %6.1f B / coroutine (incl. heap ptr)\n",
                     static_cast<double>(req_bytes) / 1024.0,
@@ -767,6 +794,33 @@ int main() {
     }
     if (!report_scaling_table()) {
         return 1;
+    }
+    {
+        std::printf("\n================================================================================\n");
+        std::printf(" 5. FramePool Steady-State Reuse (1,024 Tasks, Two Waves)\n");
+        std::printf("================================================================================\n");
+        mx::LocalRuntime runtime;
+        std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
+        handles.reserve(1024);
+        auto warm = runtime.block_on(pool_reuse_wave(handles, 1024));
+        if (!warm || !*warm) {
+            std::printf("  [FAIL] warm-up wave failed\n");
+            return 1;
+        }
+        const HeapSnapshot before = snapshot_heap();
+        auto reused = runtime.block_on(pool_reuse_wave(handles, 1024));
+        const HeapSnapshot after = snapshot_heap();
+        if (!reused || !*reused) {
+            std::printf("  [FAIL] reuse wave failed\n");
+            return 1;
+        }
+        std::printf("  Second-wave allocations      : %zu\n",
+                    after.alloc_calls - before.alloc_calls);
+        std::printf("  Second-wave frees            : %zu\n",
+                    after.free_calls - before.free_calls);
+        std::printf("  Live heap delta              : %zu allocs / %zu B\n",
+                    after.live_allocs - before.live_allocs,
+                    after.live_usable_bytes - before.live_usable_bytes);
     }
 
     const ProcMemory proc = read_proc_memory();

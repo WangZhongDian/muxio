@@ -70,7 +70,8 @@ static mx::task<mx::expected<bool, mx::error_code>> external_root(mx::RuntimeHan
     std::thread producer{[&]() noexcept {
         submission.result = handle.spawn(increment(count));
     }};
-    MUXIO_CO_TRY(co_await mx::sleep_for(20ms));
+    auto&& _muxio_try_73 = co_await mx::sleep_for(20ms);
+    if (!_muxio_try_73) co_return mx::fail(std::move(_muxio_try_73).error());
     producer.join();
     // block_on must drain the already-admitted child after this root returns.
     co_return static_cast<bool>(submission.result);
@@ -84,7 +85,8 @@ static mx::task<mx::expected<bool, mx::error_code>> local_external_root(mx::Runt
     }};
     auto woke = co_await event.wait();
     producer.join();
-    MUXIO_CO_TRY(woke);
+    auto&& _muxio_try_87 = woke;
+    if (!_muxio_try_87) co_return mx::fail(std::move(_muxio_try_87).error());
     co_return true;
 }
 
@@ -97,7 +99,8 @@ static mx::task<mx::expected<bool, mx::error_code>> drain_root(mx::RuntimeHandle
             CHECK(static_cast<bool>(stopped));
         }
     }};
-    MUXIO_CO_TRY(co_await mx::sleep_for(20ms));
+    auto&& _muxio_try_100 = co_await mx::sleep_for(20ms);
+    if (!_muxio_try_100) co_return mx::fail(std::move(_muxio_try_100).error());
     producer.join();
     co_return static_cast<bool>(submission.result);
 }

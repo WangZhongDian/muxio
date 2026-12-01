@@ -11,43 +11,54 @@ using Clock = std::chrono::steady_clock;
 
 static mx::task<mx::status<mx::error_code>> echo_server(const net::TcpListener& listener, std::size_t rounds) {
     auto accepted = co_await listener.accept();
-    MUXIO_CO_TRY(accepted);
+    auto&& _muxio_try_14 = accepted;
+    if (!_muxio_try_14) co_return mx::fail(std::move(_muxio_try_14).error());
     char byte;
     for (std::size_t i = 0; i < rounds; ++i) {
         auto n = co_await accepted->read_exactly(&byte, 1);
-        MUXIO_CO_TRY(n);
+        auto&& _muxio_try_18 = n;
+        if (!_muxio_try_18) co_return mx::fail(std::move(_muxio_try_18).error());
         auto sent = co_await accepted->write_all(&byte, 1);
-        MUXIO_CO_TRY(sent);
+        auto&& _muxio_try_20 = sent;
+        if (!_muxio_try_20) co_return mx::fail(std::move(_muxio_try_20).error());
     }
     co_return mx::status<mx::error_code>{};
 }
 
 static mx::task<mx::status<mx::error_code>> round_trip(std::size_t rounds, std::uint64_t* total_ns) {
     auto bound = net::TcpListener::bind(0);
-    MUXIO_CO_TRY(bound);
+    auto&& _muxio_try_27 = bound;
+    if (!_muxio_try_27) co_return mx::fail(std::move(_muxio_try_27).error());
     auto listener = std::move(*bound);
     auto server = mx::spawn(echo_server(listener, rounds));
-    MUXIO_CO_TRY(server);
+    auto&& _muxio_try_30 = server;
+    if (!_muxio_try_30) co_return mx::fail(std::move(_muxio_try_30).error());
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
-    MUXIO_CO_TRY(connected);
+    auto&& _muxio_try_33 = connected;
+    if (!_muxio_try_33) co_return mx::fail(std::move(_muxio_try_33).error());
     char sent = 'x';
     char received = 0;
     for (std::size_t i = 0; i < rounds; ++i) {
         const auto begin = Clock::now();
         auto n = co_await connected->write_all(&sent, 1);
-        MUXIO_CO_TRY(n);
+        auto&& _muxio_try_39 = n;
+        if (!_muxio_try_39) co_return mx::fail(std::move(_muxio_try_39).error());
         auto r = co_await connected->read_exactly(&received, 1);
-        MUXIO_CO_TRY(r);
+        auto&& _muxio_try_41 = r;
+        if (!_muxio_try_41) co_return mx::fail(std::move(_muxio_try_41).error());
         *total_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
     }
     while (!server->done()) {
-        MUXIO_CO_TRY(co_await mx::sleep_for(std::chrono::microseconds{1}));
+        auto&& _muxio_try_46 = co_await mx::sleep_for(std::chrono::microseconds{1});
+        if (!_muxio_try_46) co_return mx::fail(std::move(_muxio_try_46).error());
     }
     auto server_result = co_await std::move(*server);
-    MUXIO_CO_TRY(server_result);
-    MUXIO_CO_TRY(*server_result);
+    auto&& _muxio_try_49 = server_result;
+    if (!_muxio_try_49) co_return mx::fail(std::move(_muxio_try_49).error());
+    auto&& _muxio_try_50 = *server_result;
+    if (!_muxio_try_50) co_return mx::fail(std::move(_muxio_try_50).error());
     if (received != sent) {
         co_return mx::fail(std::errc::protocol_error);
     }

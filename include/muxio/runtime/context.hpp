@@ -225,10 +225,13 @@ public:
 
 private:
     void notify_external() noexcept {
+        // Scheduler and reactor are distinct wake domains. A policy with its
+        // own workers wakes only those; Local has no scheduler thread and must
+        // break its inline epoll_wait instead. Reactor-only events (timers and
+        // descriptor registration) notify the reactor directly.
         if (notify_fn_ != nullptr) {
             notify_fn_(scheduler_);
-        }
-        if (events_ != nullptr) {
+        } else if (events_ != nullptr) {
             events_->notify_external();
         }
     }

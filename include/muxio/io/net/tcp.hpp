@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <expected>
-#include <string>
+#include <memory>
 #include <string_view>
 #include <utility>
 
@@ -14,6 +14,96 @@
 #include <muxio/pal/socket.hpp>
 
 namespace muxio::io::net {
+
+/// Independent write side of a split TCP stream. The shared socket state keeps
+/// the persistent reactor registration alive until both halves are destroyed.
+class TcpWriteHalf {
+public:
+    TcpWriteHalf() noexcept = default;
+    explicit TcpWriteHalf(std::shared_ptr<detail::SocketStateBase> state) noexcept
+        : state_(std::move(state)) {}
+
+    TcpWriteHalf(TcpWriteHalf&&) noexcept = default;
+    TcpWriteHalf& operator=(TcpWriteHalf&&) noexcept = default;
+    TcpWriteHalf(const TcpWriteHalf&) = delete;
+    TcpWriteHalf& operator=(const TcpWriteHalf&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
+    [[nodiscard]] auto write(const void* buffer, std::size_t size) const noexcept {
+        return detail::submit_write(state_, buffer, size);
+    }
+
+    [[nodiscard]] auto write(std::string_view data) const noexcept {
+        return write(data.data(), data.size());
+    }
+
+    [[nodiscard]] auto write_all(const void* buffer, std::size_t size) const
+        -> task<std::expected<std::size_t, error_code>> {
+        using result_type = std::expected<std::size_t, error_code>;
+        const auto* p = static_cast<const char*>(buffer);
+        std::size_t sent = 0;
+        while (sent < size) {
+            auto n = co_await write(p + sent, size - sent);
+            if (!n) {
+                co_return result_type{fail(n.error())};
+            }
+            if (*n == 0) {
+                co_return result_type{fail(std::errc::broken_pipe)};
+            }
+            sent += *n;
+        }
+        co_return result_type{sent};
+    }
+
+    [[nodiscard]] auto write_all(std::string_view data) const
+        -> task<std::expected<std::size_t, error_code>> {
+        return write_all(data.data(), data.size());
+    }
+
+private:
+    std::shared_ptr<detail::SocketStateBase> state_{};
+};
+
+/// Independent read side of a split TCP stream.
+class TcpReadHalf {
+public:
+    TcpReadHalf() noexcept = default;
+    explicit TcpReadHalf(std::shared_ptr<detail::SocketStateBase> state) noexcept
+        : state_(std::move(state)) {}
+
+    TcpReadHalf(TcpReadHalf&&) noexcept = default;
+    TcpReadHalf& operator=(TcpReadHalf&&) noexcept = default;
+    TcpReadHalf(const TcpReadHalf&) = delete;
+    TcpReadHalf& operator=(const TcpReadHalf&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
+    [[nodiscard]] auto read(void* buffer, std::size_t size) const noexcept {
+        return detail::submit_read(state_, buffer, size);
+    }
+
+    [[nodiscard]] auto read_exactly(void* buffer, std::size_t size) const
+        -> task<std::expected<std::size_t, error_code>> {
+        using result_type = std::expected<std::size_t, error_code>;
+        std::size_t total = 0;
+        auto* p = static_cast<char*>(buffer);
+        while (total < size) {
+            auto n = co_await read(p + total, size - total);
+            if (!n) {
+                co_return result_type{fail(n.error())};
+            }
+            if (*n == 0) {
+                co_return result_type{fail(std::errc::no_message_available)};
+            }
+            total += *n;
+        }
+        co_return result_type{total};
+    }
+
+private:
+    std::shared_ptr<detail::SocketStateBase> state_{};
+};
 
 /// Nonblocking TCP byte stream. read() returns zero for an orderly shutdown.
 class TcpStream {
@@ -80,43 +170,17 @@ public:
         return write_all(data.data(), data.size());
     }
 
-    /// Read through the delimiter. Bytes after it remain buffered in this
-    /// operation and are prepended to the next read_until call on this stream.
-    [[nodiscard]] auto read_until(char delimiter, std::size_t limit = 64 * 1024)
-        -> task<std::expected<std::string, error_code>> {
-        using result_type = std::expected<std::string, error_code>;
-        char buffer[4096];
-        while (true) {
-            if (const std::size_t position = buffered_.find(delimiter);
-                position != std::string::npos) {
-                if (position + 1 > limit) {
-                    co_return result_type{fail(std::errc::message_size)};
-                }
-                std::string result = buffered_.substr(0, position + 1);
-                buffered_.erase(0, position + 1);
-                co_return result_type{std::move(result)};
-            }
-            if (buffered_.size() >= limit) {
-                co_return result_type{fail(std::errc::message_size)};
-            }
-            // Delimiter and subsequent bytes may share a packet; retaining
-            // that suffix is required for correct message framing. `limit`
-            // bounds the returned message, not the socket's read size.
-            const std::size_t want = sizeof(buffer);
-            auto n = co_await read(buffer, want);
-            if (!n) {
-                co_return result_type{fail(n.error())};
-            }
-            if (*n == 0) {
-                co_return result_type{fail(std::errc::no_message_available)};
-            }
-            buffered_.append(buffer, *n);
-        }
+    /// Split the stream into independent read and write halves sharing one
+    /// persistent registration. The original stream becomes empty.
+    [[nodiscard]] auto split() && noexcept
+        -> std::pair<TcpReadHalf, TcpWriteHalf> {
+        auto state = socket_.share();
+        auto read_state = state;
+        return {TcpReadHalf{std::move(read_state)}, TcpWriteHalf{std::move(state)}};
     }
 
 private:
     Socket socket_{};
-    std::string buffered_{};
 };
 
 class TcpListener {
