@@ -171,11 +171,7 @@ public:
                 operation.completion = Completion::success;
                 operation.active = false;
                 operation.state = WaitState::acquired;
-                receiver.completion = Completion::success;
-                receiver.state = WaitState::granted;
-                receiver.active = false;
-                receiver_op_ = nullptr;
-                receiver_wake.capture(receiver);
+                complete_receiver_locked(receiver, Completion::success, receiver_wake);
             } else {
                 construct_slot_from_send_locked(operation);
                 operation.payload_engaged = false;
@@ -233,6 +229,7 @@ public:
 
     void try_acquire_receive(ReceiveOperation& operation) noexcept {
         WakeTicket send_wake;
+        WakeTicket receive_wake;
         {
             std::lock_guard lock{mutex_};
             if (operation.completion != Completion::none) {
@@ -250,7 +247,7 @@ public:
             operation.active = true;
             if (count_ != 0) {
                 grant_receive_from_slot_locked(operation, nullptr);
-                service_one_sender_locked(send_wake);
+                service_one_sender_locked(send_wake, receive_wake);
             } else if (sender_count_ == 0) {
                 operation.completion = Completion::closed;
                 operation.active = false;
@@ -263,6 +260,7 @@ public:
             }
         }
         send_wake.wake();
+        receive_wake.wake();
     }
 
     [[nodiscard]] bool begin_receive(ReceiveOperation& operation) noexcept {
@@ -286,6 +284,7 @@ public:
 
     [[nodiscard]] bool enqueue_receive(ReceiveOperation& operation) noexcept {
         WakeTicket send_wake;
+        WakeTicket receive_wake;
         bool suspend = false;
         {
             std::lock_guard lock{mutex_};
@@ -302,7 +301,7 @@ public:
                 operation.state = WaitState::completed;
             } else if (count_ != 0) {
                 grant_receive_from_slot_locked(operation, nullptr);
-                service_one_sender_locked(send_wake);
+                service_one_sender_locked(send_wake, receive_wake);
                 operation.state = WaitState::acquired;
             } else if (sender_count_ == 0) {
                 operation.completion = Completion::closed;
@@ -315,6 +314,7 @@ public:
             }
         }
         send_wake.wake();
+        receive_wake.wake();
         return suspend;
     }
 
@@ -340,36 +340,6 @@ public:
         operation.state = WaitState::completed;
     }
 
-    [[nodiscard]] std::expected<void, std::error_code> try_send(SendOperation& operation) noexcept {
-        WakeTicket receiver_wake;
-        bool destroy_payload = false;
-        {
-            std::lock_guard lock{mutex_};
-            if (!receiver_present_ || sender_count_ == 0) {
-                return std::unexpected<error_code>{make_error_code(channel_errc::closed)};
-            }
-            if (!send_waiters_.empty() || count_ == capacity_) {
-                return std::unexpected<error_code>{std::make_error_code(std::errc::resource_unavailable_try_again)};
-            }
-            if (receiver_op_ != nullptr && receiver_op_->completion == Completion::none) {
-                ReceiveOperation& receiver = *receiver_op_;
-                construct_receive_from_send_locked(receiver, operation);
-                receiver.completion = Completion::success;
-                receiver.state = WaitState::granted;
-                receiver_wake.capture(receiver);
-            } else {
-                construct_slot_from_send_locked(operation);
-            }
-            destroy_payload = operation.payload_engaged;
-            operation.payload_engaged = false;
-        }
-        if (destroy_payload) {
-            operation.payload.value.~T();
-        }
-        receiver_wake.wake();
-        return {};
-    }
-
     template <typename U>
         requires ChannelValueFrom<T, U>
     [[nodiscard]] std::expected<void, std::error_code> try_send_value(U&& value) noexcept {
@@ -386,9 +356,7 @@ public:
                 ReceiveOperation& receiver = *receiver_op_;
                 new (static_cast<void*>(&receiver.payload.value)) T{std::forward<U>(value)};
                 receiver.payload_engaged = true;
-                receiver.completion = Completion::success;
-                receiver.state = WaitState::granted;
-                receiver_wake.capture(receiver);
+                complete_receiver_locked(receiver, Completion::success, receiver_wake);
             } else {
                 Slot& slot = slots_[tail_];
                 new (static_cast<void*>(slot_ptr(tail_))) T{std::forward<U>(value)};
@@ -403,6 +371,7 @@ public:
 
     [[nodiscard]] std::expected<T, std::error_code> try_receive() noexcept {
         WakeTicket send_wake;
+        WakeTicket receive_wake;
         std::optional<std::expected<T, std::error_code>> result;
         {
             std::lock_guard lock{mutex_};
@@ -426,75 +395,75 @@ public:
             head_ = next_index(head_);
             --count_;
             direct_receive_active_ = false;
-            service_one_sender_locked(send_wake);
+            service_one_sender_locked(send_wake, receive_wake);
         }
         send_wake.wake();
+        receive_wake.wake();
         return std::move(*result);
     }
 
-    [[nodiscard]] std::expected<void, std::error_code> close_sender() noexcept {
+    void close_sender() noexcept {
+        bool transitioned = false;
         for (;;) {
             WakeTicket send_wake;
             WakeTicket receive_wake;
             bool again = false;
             {
                 std::lock_guard lock{mutex_};
-                if (sender_count_ == 0) {
-                    return {};
-                }
-                --sender_count_;
-                if (sender_count_ != 0) {
-                    return {};
+                if (!transitioned) {
+                    if (sender_count_ != 0) {
+                        --sender_count_;
+                    }
+                    if (sender_count_ != 0) {
+                        return;
+                    }
+                    transitioned = true;
+                    if (count_ == 0 && receiver_op_ != nullptr &&
+                        receiver_op_->completion == Completion::none) {
+                        ReceiveOperation& receiver = *receiver_op_;
+                        complete_receiver_locked(receiver, Completion::closed, receive_wake);
+                    }
                 }
                 if (!send_waiters_.empty()) {
                     close_one_sender_locked(send_wake);
                     again = true;
-                } else if (count_ == 0 && receiver_op_ != nullptr &&
-                           receiver_op_->completion == Completion::none) {
-                    ReceiveOperation& receiver = *receiver_op_;
-                    receiver.completion = Completion::closed;
-                    receiver.active = false;
-                    receiver.state = WaitState::granted;
-                    receiver_op_ = nullptr;
-                    receive_wake.capture(receiver);
                 }
             }
             send_wake.wake();
             receive_wake.wake();
             if (!again) {
-                return {};
+                return;
             }
         }
     }
 
-    [[nodiscard]] std::expected<void, std::error_code> close_receiver() noexcept {
+    void close_receiver() noexcept {
+        bool transitioned = false;
         for (;;) {
             WakeTicket send_wake;
             WakeTicket receive_wake;
             bool again = false;
             {
                 std::lock_guard lock{mutex_};
-                if (!receiver_present_) {
-                    return {};
-                }
-                receiver_present_ = false;
-                for (std::size_t index = 0; index < capacity_; ++index) {
-                    if (slots_[index].engaged) {
-                        slot_ptr(index)->~T();
-                        slots_[index].engaged = false;
-                    }
-                }
-                head_ = 0;
-                tail_ = 0;
-                count_ = 0;
+                if (!transitioned) {
+                    if (receiver_present_) {
+                        receiver_present_ = false;
+                        for (std::size_t index = 0; index < capacity_; ++index) {
+                            if (slots_[index].engaged) {
+                                slot_ptr(index)->~T();
+                                slots_[index].engaged = false;
+                            }
+                        }
+                        head_ = 0;
+                        tail_ = 0;
+                        count_ = 0;
 
-                if (receiver_op_ != nullptr && receiver_op_->completion == Completion::none) {
-                    ReceiveOperation& receiver = *receiver_op_;
-                    receiver.completion = Completion::closed;
-                    receiver.active = false;
-                    receiver.state = WaitState::granted;
-                    receiver_op_ = nullptr;
-                    receive_wake.capture(receiver);
+                        if (receiver_op_ != nullptr && receiver_op_->completion == Completion::none) {
+                            ReceiveOperation& receiver = *receiver_op_;
+                            complete_receiver_locked(receiver, Completion::closed, receive_wake);
+                        }
+                    }
+                    transitioned = true;
                 }
                 if (!send_waiters_.empty()) {
                     close_one_sender_locked(send_wake);
@@ -504,7 +473,7 @@ public:
             send_wake.wake();
             receive_wake.wake();
             if (!again) {
-                return {};
+                return;
             }
         }
     }
@@ -542,6 +511,21 @@ private:
         receiver.payload_engaged = true;
     }
 
+    void complete_receiver_locked(ReceiveOperation& operation,
+                                  Completion completion,
+                                  WakeTicket& wake) noexcept {
+        assert(receiver_op_ == &operation);
+        operation.completion = completion;
+        operation.active = false;
+        receiver_op_ = nullptr;
+        if (operation.state == WaitState::waiting) {
+            operation.state = WaitState::granted;
+            wake.capture(operation);
+        } else {
+            operation.state = WaitState::acquired;
+        }
+    }
+
     void grant_receive_from_slot_locked(ReceiveOperation& operation,
                                         WakeTicket* wake) noexcept {
         assert(receiver_op_ == &operation);
@@ -552,6 +536,7 @@ private:
         slots_[head_].engaged = false;
         head_ = next_index(head_);
         --count_;
+        receiver_op_ = nullptr;
         operation.completion = Completion::success;
         operation.active = true;
         operation.state = wake == nullptr ? WaitState::acquired : WaitState::granted;
@@ -560,7 +545,8 @@ private:
         }
     }
 
-    void service_one_sender_locked(WakeTicket& send_wake) noexcept {
+    void service_one_sender_locked(WakeTicket& send_wake,
+                                    WakeTicket& receive_wake) noexcept {
         while (!send_waiters_.empty()) {
             auto& node = send_waiters_.front();
             auto& sender = static_cast<SendOperation&>(node);
@@ -575,10 +561,7 @@ private:
                 sender.completion = Completion::success;
                 sender.active = false;
                 sender.state = WaitState::granted;
-                receiver.completion = Completion::success;
-                receiver.state = WaitState::granted;
-                receiver.active = false;
-                receiver_op_ = nullptr;
+                complete_receiver_locked(receiver, Completion::success, receive_wake);
                 sender.payload_engaged = false;
                 send_wake.capture(sender);
                 return;
@@ -854,7 +837,8 @@ public:
             return {};
         }
         open_ = false;
-        return state_->close_sender();
+        state_->close_sender();
+        return {};
     }
 
 private:
@@ -867,7 +851,7 @@ private:
     void reset() noexcept {
         if (state_ != nullptr) {
             if (open_) {
-                (void)state_->close_sender();
+                state_->close_sender();
             }
             std::exchange(state_, nullptr)->release();
             open_ = false;
@@ -1005,7 +989,8 @@ public:
         if (state_ == nullptr) {
             return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
-        return state_->close_receiver();
+        state_->close_receiver();
+        return {};
     }
 
 private:
@@ -1017,7 +1002,7 @@ private:
 
     void reset() noexcept {
         if (state_ != nullptr) {
-            (void)state_->close_receiver();
+            state_->close_receiver();
             std::exchange(state_, nullptr)->release();
         }
     }

@@ -209,8 +209,9 @@ Rules:
   or `recover` (recovery: keeps the value type, may change the error type).
 - `V = void` (`muxio::status<E>`) uses nullary continuations, for example
   `ok_tick().and_then(step)` where `step()` returns `task<status<E>>`.
-- Continuations are moved into the node frame, so move-only values and
-  move-only callables are supported. Nodes stay lazy until awaited/spawned.
+- Continuations are moved into the pipeline value. Stage appending is lazy and
+  does not create coroutine frames; `run()` creates one executor frame. Async
+  callbacks may create their own task frames when they are invoked.
 - Use flows for one-shot linear pipelines. Loops and state machines remain
   ordinary coroutine bodies with explicit checks. A flow can start from either
   a task or an already-computed `expected`, so synchronous heads such as

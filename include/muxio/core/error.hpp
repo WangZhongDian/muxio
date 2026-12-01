@@ -40,11 +40,6 @@ using expected = std::expected<T, E>;
 template <detail::ExpectedError E>
 using status = std::expected<void, E>;
 
-/// Public spelling for a value-or-error result. `expected` remains available
-/// as the compatibility spelling used by the runtime APIs.
-template <detail::ExpectedValue T, detail::ExpectedError E = error_code>
-using result = std::expected<T, E>;
-
 /// Construct an unexpected value while preserving the source error type.
 template <detail::ExpectedError E>
     requires (!std::same_as<E, std::errc> && !std::same_as<E, error_code>)

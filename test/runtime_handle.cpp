@@ -25,7 +25,7 @@ static_assert(std::copyable<mx::RuntimeHandle>);
 
 static mx::task<int> answer() { co_return 42; }
 
-static mx::task<mx::status<mx::error_code>> increment(std::atomic<int>& count) {
+static mx::task<void> increment(std::atomic<int>& count) {
     count.fetch_add(1, std::memory_order_release);
     co_return {};
 }
@@ -49,13 +49,13 @@ struct FrameProbe {
     }
 };
 
-static mx::task<mx::status<mx::error_code>> probed_task(FrameProbe probe) {
+static mx::task<void> probed_task(FrameProbe probe) {
     (void)probe;
     co_return {};
 }
 
 struct Submission {
-    mx::expected<mx::JoinHandle<mx::status<mx::error_code>>, mx::error_code> result;
+    mx::expected<mx::JoinHandle<void>, mx::error_code> result;
     ~Submission() {
         // Keep a successful task owned through block_on, then cooperatively
         // cancel and drain it before releasing any referenced state.
@@ -102,7 +102,7 @@ static mx::task<mx::expected<bool, mx::error_code>> drain_root(mx::RuntimeHandle
     co_return static_cast<bool>(submission.result);
 }
 
-static mx::task<mx::status<mx::error_code>> nested_cleanup(mx::RuntimeHandle handle, std::atomic<int>& count) {
+static mx::task<void> nested_cleanup(mx::RuntimeHandle handle, std::atomic<int>& count) {
     // A handle copied into an admitted task is still that task's internal
     // cleanup lane. It must not be confused with a foreign-thread submission.
     auto nested = handle.spawn(increment(count));
@@ -146,13 +146,13 @@ struct RaceState {
     std::atomic<int> rejected{0};
 };
 
-static mx::task<mx::status<mx::error_code>> last_quiescence_task(RaceState& state) {
+static mx::task<void> last_quiescence_task(RaceState& state) {
     state.start.store(true, std::memory_order_release);
     state.executed.fetch_add(1, std::memory_order_relaxed);
     co_return {};
 }
 
-static mx::task<mx::status<mx::error_code>> quiescence_root(mx::RuntimeHandle handle, RaceState& state) {
+static mx::task<void> quiescence_root(mx::RuntimeHandle handle, RaceState& state) {
     auto child = handle.spawn_detached(last_quiescence_task(state));
     CHECK(static_cast<bool>(child));
     co_return {};

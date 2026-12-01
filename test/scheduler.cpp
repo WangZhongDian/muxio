@@ -22,7 +22,7 @@ static int failures = 0;
 
 mx::task<int> answer() { co_return 42; }
 
-mx::task<mx::status<mx::error_code>> complete_peer() { co_return {}; }
+mx::task<void> complete_peer() { co_return {}; }
 
 mx::task<bool> yielding_root_progress() {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -45,14 +45,14 @@ mx::task<bool> yielding_root_progress() {
     co_return true;
 }
 
-mx::task<mx::status<mx::error_code>> count_peer(std::atomic<int>& count) {
+mx::task<void> count_peer(std::atomic<int>& count) {
     count.fetch_add(1, std::memory_order_relaxed);
     co_return {};
 }
 
 mx::task<bool> overflowing_local_queue() {
     std::atomic<int> count{0};
-    std::array<mx::JoinHandle<mx::status<mx::error_code>>, 64> peers;
+    std::array<mx::JoinHandle<void>, 64> peers;
     for (auto& peer : peers) {
         auto spawned = mx::spawn(count_peer(count));
         if (!spawned) {
@@ -63,7 +63,7 @@ mx::task<bool> overflowing_local_queue() {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     unsigned int yields = 0;
     while (std::any_of(peers.begin(), peers.end(),
-                       [](const mx::JoinHandle<mx::status<mx::error_code>>& peer) { return !peer.done(); })) {
+                       [](const mx::JoinHandle<void>& peer) { return !peer.done(); })) {
         if (++yields > 4096 || std::chrono::steady_clock::now() >= deadline) {
             co_return false;
         }
@@ -72,7 +72,7 @@ mx::task<bool> overflowing_local_queue() {
     co_return count.load(std::memory_order_relaxed) == 64;
 }
 
-mx::task<mx::status<mx::error_code>> count_after(std::atomic<int>& count, int delay_ms) {
+mx::task<void> count_after(std::atomic<int>& count, int delay_ms) {
     co_await mx::sleep_for(std::chrono::milliseconds{delay_ms});
     count.fetch_add(1, std::memory_order_relaxed);
     co_return {};
@@ -95,7 +95,7 @@ mx::task<int> many_timers() {
     co_return count.load(std::memory_order_relaxed);
 }
 
-mx::task<mx::status<mx::error_code>> record_worker(std::atomic<unsigned int>& mask) {
+mx::task<void> record_worker(std::atomic<unsigned int>& mask) {
     const unsigned int bit = 1U << mx::t_worker_index;
     mask.fetch_or(bit, std::memory_order_relaxed);
     co_await mx::yield_now();
@@ -105,7 +105,7 @@ mx::task<mx::status<mx::error_code>> record_worker(std::atomic<unsigned int>& ma
 
 mx::task<unsigned int> uses_multiple_workers() {
     std::atomic<unsigned int> mask{0};
-    std::array<mx::JoinHandle<mx::status<mx::error_code>>, 32> tasks;
+    std::array<mx::JoinHandle<void>, 32> tasks;
     for (auto& task : tasks) {
         auto spawned = mx::spawn(record_worker(mask));
         if (!spawned) {
@@ -149,7 +149,7 @@ struct ThreadWakeup {
     }
 };
 
-mx::task<mx::status<mx::error_code>> wake_from_thread(std::atomic<bool>& awakened) {
+mx::task<void> wake_from_thread(std::atomic<bool>& awakened) {
     co_await ThreadWakeup{awakened};
     co_return {};
 }
@@ -172,7 +172,7 @@ mx::task<bool> repeated_external_wakeups() {
     co_return true;
 }
 
-mx::task<mx::status<mx::error_code>> delayed_external_wakeup(std::atomic<bool>& awakened) {
+mx::task<void> delayed_external_wakeup(std::atomic<bool>& awakened) {
     co_await ThreadWakeup{awakened, 100us};
     co_return {};
 }

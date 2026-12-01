@@ -376,27 +376,26 @@ public:
         op.node.state = WaitState::completed;
     }
 
-    [[nodiscard]] std::expected<void, std::error_code> close_sender() noexcept {
+    void close_sender() noexcept {
         WakeTicket wake;
         {
             std::lock_guard lock{mutex_};
             if (!sender_present_) {
-                return {};
+                return;
             }
             sender_present_ = false;
             close_after_send_locked(wake);
         }
         wake.wake();
-        return {};
     }
 
-    [[nodiscard]] std::expected<void, std::error_code> close_receiver() noexcept {
+    void close_receiver() noexcept {
         WakeTicket wake;
         bool discard = false;
         {
             std::lock_guard lock{mutex_};
             if (!receiver_present_) {
-                return {};
+                return;
             }
             receiver_present_ = false;
 
@@ -432,7 +431,6 @@ public:
             slot_kind_ = Slot::empty;
         }
         wake.wake();
-        return {};
     }
 
     [[nodiscard]] std::expected<T, std::error_code> try_receive() noexcept {
@@ -734,7 +732,8 @@ public:
         if (state_ == nullptr) {
             return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
-        return state_->close_sender();
+        state_->close_sender();
+        return {};
     }
 
 private:
@@ -745,7 +744,7 @@ private:
 
     void reset() noexcept {
         if (state_ != nullptr) {
-            (void)state_->close_sender();
+            state_->close_sender();
             std::exchange(state_, nullptr)->release();
         }
     }
@@ -889,7 +888,8 @@ public:
         if (state_ == nullptr) {
             return std::unexpected<error_code>{std::make_error_code(std::errc::operation_not_permitted)};
         }
-        return state_->close_receiver();
+        state_->close_receiver();
+        return {};
     }
 
 private:
@@ -900,7 +900,7 @@ private:
 
     void reset() noexcept {
         if (state_ != nullptr) {
-            (void)state_->close_receiver();
+            state_->close_receiver();
             std::exchange(state_, nullptr)->release();
         }
     }

@@ -6,13 +6,13 @@
 
 namespace mx = muxio;
 
-mx::task<mx::status<mx::error_code>> increment(std::atomic<int>& value) {
+mx::task<void> increment(std::atomic<int>& value) {
     value.fetch_add(1, std::memory_order_relaxed);
-    co_return mx::status<mx::error_code>{};
+    co_return {};
 }
 
 struct Submission {
-    mx::expected<mx::JoinHandle<mx::status<mx::error_code>>, mx::error_code> child;
+    mx::expected<mx::JoinHandle<void>, mx::error_code> child;
 };
 
 mx::task<mx::status<mx::error_code>> submit_from_foreign_thread(mx::RuntimeHandle handle,
@@ -29,9 +29,6 @@ mx::task<mx::status<mx::error_code>> submit_from_foreign_thread(mx::RuntimeHandl
     auto completed = co_await std::move(*submission.child);
     if (!completed) {
         co_return mx::fail(std::move(completed).error());
-    }
-    if (!*completed) {
-        co_return mx::fail(std::move(*completed).error());
     }
     std::puts("foreign thread submitted and joined a task");
     co_return mx::status<mx::error_code>{};

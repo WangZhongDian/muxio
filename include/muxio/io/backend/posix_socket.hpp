@@ -17,11 +17,6 @@ namespace muxio::io::detail {
     return pal::last_error();
 }
 
-[[nodiscard]] inline auto make_nonblocking(pal::NativeSocket) noexcept -> status<error_code> {
-    // POSIX TCP sockets are created with SOCK_NONBLOCK and SOCK_CLOEXEC.
-    return {};
-}
-
 [[nodiscard]] inline auto accept_socket(pal::NativeSocket fd) noexcept
     -> expected<pal::NativeSocket, error_code> {
     for (;;) {

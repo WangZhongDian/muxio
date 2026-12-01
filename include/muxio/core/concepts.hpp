@@ -2,8 +2,11 @@
 
 #include <concepts>
 #include <coroutine>
+#include <cstddef>
 #include <expected>
 #include <functional>
+#include <tuple>
+#include <variant>
 #include <type_traits>
 #include <utility>
 
@@ -388,6 +391,41 @@ concept LazyValue = std::is_object_v<T> && !std::is_void_v<T>;
 
 /// Factory result shapes accepted by Lazy. Fallible factories use the runtime
 /// error_code type explicitly; arbitrary error types are not supported.
+template <typename F>
+concept FlowCallable = std::move_constructible<F> && std::destructible<F>;
+
+template <typename T>
+concept FlowStageDescriptor = std::move_constructible<T> && std::destructible<T> && requires {
+    typename std::remove_cvref_t<T>::flow_stage_tag;
+} && requires(std::remove_cvref_t<T>& stage) {
+    stage.fn;
+};
+
+template <typename T>
+concept FlowTuple = requires {
+    std::tuple_size<std::remove_cvref_t<T>>::value;
+};
+
+template <typename T>
+concept FlowVariant = requires {
+    std::variant_size<std::remove_cvref_t<T>>::value;
+};
+
+template <typename T>
+struct IsFlowIndexSequence : std::false_type {};
+
+template <std::size_t... Indices>
+struct IsFlowIndexSequence<std::index_sequence<Indices...>> : std::true_type {};
+
+template <typename T>
+concept FlowIndexSequence = IsFlowIndexSequence<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+concept FlowPending = std::is_object_v<T> && std::destructible<T> && requires(T& pending) {
+    { pending.await_ready() } -> std::convertible_to<bool>;
+    pending.await_resume();
+};
+
 template <typename F, typename T>
 concept LazyFactory = LazyValue<T> &&
                       (requires(F& factory) {

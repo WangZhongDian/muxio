@@ -114,7 +114,7 @@ mx::task<mx::status<EchoError>> handle_connection(std::size_t id, net::TcpStream
         if (!echoed_result) {
             co_return mx::fail(std::move(echoed_result).error());
         }
-        auto echoed = std::move(*echoed_result);
+        auto echoed = *echoed_result;
         if (echoed == 0) {
             std::printf("server: connection %zu closed after %zu bytes\n", id, forwarded);
             co_return mx::status<EchoError>{};
@@ -163,7 +163,7 @@ mx::task<std::expected<std::string, mx::error_code>> echo_client(net::Endpoint e
             if (!received_result) {
                 co_return mx::fail(std::move(received_result).error());
             }
-            auto received = std::move(*received_result);
+            auto received = *received_result;
             co_return std::string(echoed.data(), received);
         })
         .and_then([message](std::string echoed) -> std::expected<std::string, mx::error_code> {
@@ -257,14 +257,14 @@ mx::task<mx::status<mx::error_code>> demo(net::Endpoint endpoint) {
 
     // Both are joined, so a failed session or accept loop is reported here
     // instead of disappearing into the runtime's drain.
-    auto client_status_result = co_await std::move(client);
+    auto client_status_result = co_await client;
     if (!client_status_result) {
         co_return mx::fail(std::move(client_status_result).error());
     }
     if (!*client_status_result) {
         co_return mx::fail(std::move(*client_status_result).error());
     }
-    auto server_status_result = co_await std::move(server);
+    auto server_status_result = co_await server;
     if (!server_status_result) {
         co_return mx::fail(std::move(server_status_result).error());
     }
