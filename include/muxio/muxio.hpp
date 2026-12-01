@@ -13,6 +13,8 @@
 #include <muxio/runtime/event_loop.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/coro/flow.hpp>
+#include <muxio/coro/combinator.hpp>
+#include <muxio/coro/join_set.hpp>
 #include <muxio/api/runtime.hpp>
 #include <muxio/sync/mutex.hpp>
 #include <muxio/sync/rw_lock.hpp>
@@ -20,9 +22,13 @@
 #include <muxio/sync/event.hpp>
 #include <muxio/sync/once.hpp>
 #include <muxio/sync/lazy.hpp>
+#include <muxio/sync/cancellation.hpp>
 #include <muxio/channel/error.hpp>
 #include <muxio/channel/oneshot.hpp>
 #include <muxio/channel/mpsc.hpp>
+#include <muxio/channel/unbounded_mpsc.hpp>
+#include <muxio/channel/watch.hpp>
+#include <muxio/channel/broadcast.hpp>
 #if defined(__linux__)
 #  include <muxio/io/stream.hpp>
 #  include <muxio/io/net/tcp.hpp>

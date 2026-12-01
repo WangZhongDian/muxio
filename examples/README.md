@@ -66,6 +66,8 @@ the server handler runs one chain per echo round inside its framing loop.
 | `example_echo_chain.cpp` | An echo server and client whose per-connection work uses flows, including `recover` |
 | `example_custom_awaitable.cpp` | A public-API awaiter awakened by another thread |
 | `example_custom_scheduler.cpp` | Supplying a scheduler policy to `Runtime` |
+| `example_structured_concurrency.cpp` | `when_all`, `try_join`, `select`, `JoinSet`, and cancellation tokens |
+| `example_channels.cpp` | Unbounded mpsc, watch, and broadcast channels |
 
 ## Examples versus tests
 

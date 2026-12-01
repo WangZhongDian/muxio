@@ -47,7 +47,9 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Every template boundary must be constrained by a concept. No bare `typename` generics.
 - Existing concepts: `Awaiter` / `Awaitable` / `PromiseWithWaker` / `Scheduler`,
   plus the chain-step concepts `AsyncThenStep` / `SyncThenStep` / `TransformStep` / `TransformErrorStep` /
-  `AsyncRecoverStep` / `SyncRecoverStep` / `InspectValueStep` / `InspectErrorStep`.
+  `AsyncRecoverStep` / `SyncRecoverStep` / `InspectValueStep` / `InspectErrorStep`,
+  and the structured-concurrency/channel concepts `RuntimeError` / `SelectBranch` /
+  `CopyableChannelValue`.
 - Put new concepts in `core/concepts.hpp`, use `requires` clauses, never `enable_if` / SFINAE.
 
 ### Performance red lines

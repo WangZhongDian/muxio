@@ -394,6 +394,31 @@ concept LazyValue = std::is_object_v<T> && !std::is_void_v<T>;
 template <typename E>
 concept LazyError = detail::ExpectedError<E> && std::constructible_from<E, error_code>;
 
+/// Error domains that can also carry runtime failures (cancellation, admission
+/// rejection, lost frames) without abandoning the user's error type.
+template <typename E>
+concept RuntimeError = detail::ExpectedError<E> &&
+                       std::move_constructible<E> &&
+                       std::constructible_from<E, error_code>;
+
+/// The value produced by awaiting an awaitable. Used by the heterogeneous
+/// select combinator to describe each branch result.
+template <typename A>
+using await_result_t = decltype(detail::get_awaiter(std::declval<A>()).await_resume());
+
+/// A deferred awaitable expression used by `select`. The factory is invoked
+/// inside its own branch task, so the awaitable it returns never has to be
+/// movable: guaranteed copy elision constructs it directly in the branch frame.
+template <typename F>
+concept SelectBranch =
+    std::move_constructible<F> && std::invocable<F&> &&
+    std::is_object_v<std::invoke_result_t<F&>> &&
+    (!std::is_reference_v<std::invoke_result_t<F&>>) &&
+    Awaitable<std::remove_cvref_t<std::invoke_result_t<F&>>&&> &&
+    (std::is_void_v<await_result_t<std::remove_cvref_t<std::invoke_result_t<F&>>&&>> ||
+     TaskValue<std::remove_cvref_t<
+         await_result_t<std::remove_cvref_t<std::invoke_result_t<F&>>&&>>>);
+
 template <typename F>
 concept FlowCallable = std::move_constructible<F> && std::destructible<F>;
 
@@ -443,6 +468,11 @@ concept LazyFactory = LazyValue<T> && LazyError<E> &&
 template <typename T>
 concept ChannelValue = std::is_object_v<T> && std::is_nothrow_move_constructible_v<T> &&
                        std::is_nothrow_destructible_v<T>;
+
+/// State-broadcast values: each consumer receives an independent copy, so the
+/// value must also be copy constructible.
+template <typename T>
+concept CopyableChannelValue = ChannelValue<T> && std::copy_constructible<T>;
 
 template <typename P>
 concept PromiseWithRuntime = requires(P& p) {

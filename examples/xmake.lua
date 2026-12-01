@@ -12,6 +12,8 @@ local examples = {
     "async_chain",
     "custom_awaitable",
     "custom_scheduler",
+    "structured_concurrency",
+    "channels",
 }
 
 for _, name in ipairs(examples) do

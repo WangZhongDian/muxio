@@ -179,6 +179,64 @@ that can fail must carry that error explicitly, for example
   failures with `co_return muxio::fail(ec);`. In coroutine bodies, use explicit
   checks so loops, branches, joins and cleanup remain visible in the source.
 
+### Structured concurrency
+
+Fan-out helpers spawn each branch as an independent task, so every branch has
+its own cancellation domain and each combinator is a cancellation barrier: it
+does not return until every admitted branch has exited.
+
+| Helper | Result |
+| --- | --- |
+| `when_all(tasks...)` | `task<expected<tuple<Ts...>, error_code>>` |
+| `try_join(tasks...)` | `task<expected<tuple<Ts...>, E>>` |
+| `when_any(tasks...)` | `task<expected<variant<Ts...>, error_code>>` |
+| `select(factories...)` | `task<expected<variant<...>, error_code>>` |
+
+- `when_all` runs every task and reports values in argument order. A `void`
+  branch is represented by `std::monostate`, as in `when_any` and `select`;
+  the same mapping applies to a `status` task value (`expected<void, E>`) in
+  `try_join`.
+- `try_join` requires every task to be `task<expected<Ti, E>>` with the same
+  `E`. The first failure in completion order requests cooperative cancellation
+  of every sibling, waits for the full barrier, and returns that error. `E`
+  must be constructible from `muxio::error_code` so parent cancellation and
+  admission failures use the same error layer.
+- `when_any` and `select` return the winner as a `std::variant`; the
+  alternative index identifies the branch. Every loser is cancelled and joined
+  before the result is returned.
+- `select` accepts deferred expressions. Each factory is invoked inside its own
+  branch frame, so immovable awaiters (timer, channel, and I/O awaitables) are
+  constructed in place and never copied or moved:
+
+```cpp
+auto raced = co_await muxio::select(
+    [&] { return socket.read(buffer); },
+    [&] { return muxio::sleep_for(std::chrono::seconds{1}); });
+if (!raced) co_return muxio::fail(std::move(raced).error());
+if (raced->index() == 1) { /* timeout branch */ }
+```
+
+The factory expression and referenced locals must outlive the `co_await`
+expression; a direct `co_await muxio::select(...)` does this naturally. A
+factory returning `task<T>` is spawned directly instead of paying a wrapper
+frame. A branch awaitable that never observes cancellation still delays the
+barrier indefinitely, exactly like `JoinHandle` and `timeout`.
+
+`muxio::JoinSet<T>` is the dynamic counterpart. `spawn(task<T>)` adds a child,
+`join_next()` yields children in completion order, and `cancel_all()` requests
+cancellation while keeping the set open. `join_next()` returns
+`expected<expected<T, error_code>, error_code>`: the inner error is the child's
+runtime outcome, the outer `state_not_recoverable` means no child remains, and
+`operation_canceled` means the consumer was cancelled. `shutdown()` closes the
+set, cancels every remaining child, and waits for all of them to exit.
+
+The set has a single consumer, and it must outlive every outstanding
+`join_next()` awaiter and `shutdown()` call. A `JoinSet` cannot synchronously
+wait in its destructor without risking a deadlock on a single-threaded
+scheduler. Destruction therefore cancels every
+child, detaches completion callbacks, and lets each child reclaim its own frame
+after exit; call `shutdown()` when the awaited cancellation barrier is required.
+
 ### Error-handling flows
 
 A task whose value is `std::expected<T, E>` (including `muxio::status<E>`)
@@ -290,6 +348,33 @@ auto ticked = co_await ticker.tick();
 if (!ticked) co_return muxio::fail(std::move(ticked).error());
 ```
 
+### Cancellation tokens
+
+`muxio::sync::CancellationSource` owns a shared cancellation flag;
+`CancellationToken` is a copyable observation handle. Tokens form an explicit
+parent/child hierarchy: cancelling a source cancels every descendant, while a
+child can be cancelled without affecting its parent.
+
+```cpp
+muxio::sync::CancellationSource shutdown;
+auto token = shutdown.token();
+auto child = shutdown.child();       // cancelled when the parent is
+
+muxio::task<muxio::status<muxio::error_code>> observe(
+    muxio::sync::CancellationToken token) {
+    auto waited = co_await token.cancelled();
+    if (!waited) co_return muxio::fail(std::move(waited).error());
+    co_return {};
+}
+```
+
+`co_await token.cancelled()` completes successfully when the token is
+cancelled. The wait registers on both the token and the awaiting coroutine's
+`CancellationState`: task cancellation wakes it with
+`operation_canceled`, while token cancellation wakes it successfully. This is
+the bridge used by `select`, `when_any`, and `JoinSet` branches. An empty
+(moved-from or default-constructed) token reports `operation_not_permitted`.
+
 ## Synchronization
 
 `muxio::sync` provides:
@@ -323,6 +408,37 @@ guard, permit, and concurrent operation referring to them. Guards and permits
 release on destruction. References returned by `Lazy` must not outlive the
 `Lazy`; access to the referenced value does not synchronize subsequent mutation
 of `T`.
+
+## Channels
+
+`muxio::channel` provides:
+
+- `oneshot`: one value, single producer and single consumer.
+- `make_bounded<T>(capacity)` (`mpsc`): bounded FIFO with backpressure, one
+  cloneable sender type, and graceful drain-then-close semantics.
+- `make_unbounded<T>()` (`unbounded_mpsc`): FIFO backed by a linked list of
+  fixed-size chunks. Chunks are allocated only when the tail fills and returned
+  as soon as the consumer leaves them; a drained channel keeps at most one.
+  Senders are cloneable and never block.
+- `make_watch<T>(initial)` (`watch`): latest-value state for configuration
+  reload and shutdown broadcasts. Every receiver tracks its own observed
+  version; `changed()` waits for a later update, `borrow()` reads without
+  marking it observed, and `borrow_and_update()` does both. `subscribe()` and
+  `clone()` create independent observers. `send` fails once no receiver
+  remains; dropping the last sender wakes waiters with `channel_errc::closed`.
+- `make_broadcast<T>(capacity)` (`broadcast`): bounded multi-producer,
+  multi-consumer ring. Each receiver keeps its own sequence position and copies
+  its own value. A receiver that falls behind the retained window observes
+  `channel_errc::lagged` once, then continues from the oldest retained message;
+  senders never block. `subscribe()` starts at the current tail, while
+  `clone()` continues from the source receiver's position.
+
+Every channel wait is cancellation-aware. Cancellation before a grant removes
+the waiter without touching queued messages or advancing a watch/broadcast
+cursor; a value granted in the same instant is delivered (sticky grant), as with
+the bounded mpsc. All channel values require `ChannelValue` semantics (nothrow
+move construction and destruction); `watch` and `broadcast` additionally require
+copy construction because each consumer receives an independent value.
 
 ## TCP networking
 
@@ -361,12 +477,13 @@ include/muxio/
   detail/   thread-local coroutine frame and TaskControl pool
   runtime/  RuntimeContext, execution context, EventLoop
   sched/    LocalScheduler, WorkStealingScheduler, queues, timers
-  coro/     task, task execution protocol, and error-handling chains
+  coro/     task, flows, combinators (when_all/try_join/when_any/select), JoinSet
   api/      Runtime, block_on, spawn, timers, timeout, Interval
+  channel/  oneshot, bounded/unbounded mpsc, watch, broadcast
   io/       networking, buffered streams and platform I/O backends
   pal/      native socket ownership and system calls
-  sync/     cancellation-aware synchronization primitives
-test/       scheduler, coroutine, error-chain, synchronization, lifecycle and TCP tests
+  sync/     cancellation-aware synchronization primitives and cancellation tokens
+test/       scheduler, coroutine, structured concurrency, channels, lifecycle and TCP tests
 bench/      bounded coroutine scheduling, error-chain and I/O benchmarks
 ```
 
@@ -385,8 +502,10 @@ xmake run muxio_bench_chain
 ```
 
 The test configuration includes scheduler, coroutine/cancellation/timeout,
-task error-chain, synchronization (Local, one-worker, and four-worker),
-lifecycle, and TCP cases, with ASan/UBSan variants. Optional ThreadSanitizer
+task error-chain, structured concurrency (`when_all`, `try_join`, `when_any`,
+`select`, `JoinSet`, cancellation tokens), the channel matrix (bounded and
+unbounded mpsc, watch, broadcast), synchronization (Local, one-worker, and
+four-worker), lifecycle, and TCP cases, with ASan/UBSan variants. Optional ThreadSanitizer
 synchronization tests are enabled at configure time:
 
 ```sh

@@ -6,6 +6,7 @@ namespace muxio {
 
 enum class channel_errc {
     closed = 1,
+    lagged = 2,
 };
 
 namespace detail {
@@ -20,6 +21,8 @@ public:
         switch (static_cast<channel_errc>(condition)) {
         case channel_errc::closed:
             return "channel closed";
+        case channel_errc::lagged:
+            return "receiver lagged behind broadcast channel";
         }
         return "unknown channel error";
     }
