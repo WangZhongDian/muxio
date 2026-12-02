@@ -648,9 +648,14 @@ auto n = co_await file->read(buffer);
 `sync`, `metadata` and `close`. `read`, `write`, `append`, `metadata`,
 `create_dir`, `create_dir_all`, `remove_file`, `remove_dir_all`, `rename_file`
 and `copy_file` are also available as free functions. On a Linux `io_uring`
-build, file I/O uses `IORING_OP_OPENAT`/`READ`/`WRITE`/`FSYNC`; every other
-backend automatically falls back to `spawn_blocking` with shared buffers so a
-cancelled waiter can never expose a destroyed buffer to the worker.
+build, file I/O uses `IORING_OP_OPENAT`/`READ`/`WRITE`/`FSYNC`; on Windows it
+uses IOCP with overlapped `ReadFile`/`WriteFile`. Every other backend falls
+back to `spawn_blocking` with shared buffers so a cancelled waiter can never
+expose a destroyed buffer to the worker. Platform primitives live in
+`pal/posix/fs.hpp` and `pal/win32/fs.hpp`.
+
+See `examples/example_async_fs.cpp` for a runnable concurrent write/read demo
+with a heartbeat task that keeps ticking while the I/O is in flight.
 
 `muxio::signal` exposes process signals as awaitable streams:
 

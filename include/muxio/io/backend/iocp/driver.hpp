@@ -23,6 +23,9 @@ struct IocpRequest {
     int result = -1;
     Waker waker{};
     SOCKET socket = INVALID_SOCKET;
+    /// Non-null for regular-file completions, which use the Win32 result and
+    /// cancellation APIs instead of their Winsock counterparts.
+    HANDLE file = nullptr;
 };
 
 /// Windows completion driver. Sockets are associated with one port for their
@@ -57,11 +60,16 @@ public:
     /// socket state still guards the setup path so steady-state I/O never
     /// enters this function.
     [[nodiscard]] auto associate(SOCKET socket) noexcept -> status<error_code> {
+        return associate(reinterpret_cast<HANDLE>(socket));
+    }
+
+    /// Associate a file or pipe handle with the port. The file state guards
+    /// the one-time setup, so the steady-state path never repeats this call.
+    [[nodiscard]] auto associate(HANDLE handle) noexcept -> status<error_code> {
         if (port_ == nullptr) {
             return fail(std::errc::bad_file_descriptor);
         }
-        if (::CreateIoCompletionPort(reinterpret_cast<HANDLE>(socket), port_, 0, 0) ==
-            nullptr) {
+        if (::CreateIoCompletionPort(handle, port_, 0, 0) == nullptr) {
             return fail(std::error_code{static_cast<int>(::GetLastError()),
                                         std::system_category()});
         }
@@ -102,12 +110,18 @@ public:
     }
 
     /// Cancel a pending overlapped operation. A completion always follows
-    /// (normally WSAGetLastError() == WSA_OPERATION_ABORTED), so the frame can
-    /// still wait for `done` before releasing its buffer.
+    /// (normally WSA_OPERATION_ABORTED or ERROR_OPERATION_ABORTED), so the
+    /// frame can still wait for `done` before releasing its buffer.
     void cancel(IocpRequest* request) noexcept {
-        if (request != nullptr && request->socket != INVALID_SOCKET) {
-            (void)::CancelIoEx(reinterpret_cast<HANDLE>(request->socket),
-                               &request->overlapped);
+        if (request == nullptr) {
+            return;
+        }
+        const HANDLE handle =
+            request->file != nullptr
+                ? request->file
+                : reinterpret_cast<HANDLE>(request->socket);
+        if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
+            (void)::CancelIoEx(handle, &request->overlapped);
         }
     }
 
@@ -137,13 +151,22 @@ private:
 
     void complete(IocpRequest* request) noexcept {
         DWORD bytes = 0;
-        DWORD flags = 0;
         int result;
-        if (::WSAGetOverlappedResult(request->socket, &request->overlapped, &bytes,
-                                     FALSE, &flags) != FALSE) {
-            result = static_cast<int>(bytes);
+        if (request->file != nullptr) {
+            if (::GetOverlappedResult(request->file, &request->overlapped, &bytes,
+                                      FALSE) != FALSE) {
+                result = static_cast<int>(bytes);
+            } else {
+                result = -static_cast<int>(::GetLastError());
+            }
         } else {
-            result = -::WSAGetLastError();
+            DWORD flags = 0;
+            if (::WSAGetOverlappedResult(request->socket, &request->overlapped,
+                                         &bytes, FALSE, &flags) != FALSE) {
+                result = static_cast<int>(bytes);
+            } else {
+                result = -::WSAGetLastError();
+            }
         }
         Waker waker = std::exchange(request->waker, Waker{});
         request->result = result;

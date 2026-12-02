@@ -19,6 +19,16 @@ Build all examples with:
 xmake build example_*
 ```
 
+`example_async_fs.cpp` writes four files concurrently, verifies them with a
+second concurrent read phase, and runs a heartbeat timer that keeps ticking
+while the I/O is in flight. The same program uses native `io_uring` file
+completions on Linux, IOCP on Windows, and `spawn_blocking` on the remaining
+backends:
+
+```sh
+xmake run example_async_fs
+```
+
 `example_tcp_echo`, `example_echo_chain` and `example_udp_echo` use only the
 portable public network API and build on Linux, macOS and Windows.
 `example_network_stack` uses Unix-domain sockets and is POSIX-only. The TCP
@@ -83,6 +93,7 @@ the server handler runs one chain per echo round inside its framing loop.
 | `example_channels.cpp` | Unbounded mpsc, watch, and broadcast channels |
 | `example_network_stack.cpp` | Blocking offload, UDP, Unix sockets, DNS, and `Framed` codecs |
 | `example_udp_echo.cpp` | A self-contained UDP client/server exchange with peer addresses |
+| `example_async_fs.cpp` | Concurrent async file writes/reads with a heartbeat task showing the reactor stays responsive |
 
 ## Examples versus tests
 

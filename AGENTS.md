@@ -116,9 +116,12 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Vectored I/O is capped at `max_iovecs` (64) without allocating an iovec array.
 
 ### System services
-- `muxio::fs` uses native file completions only on Linux `io_uring`; every
-  other backend must use `spawn_blocking` and must copy caller buffers into
-  shared storage so cancellation cannot expose a destroyed frame buffer.
+- `muxio::fs` uses native file completions on Linux `io_uring` and Windows
+  IOCP (`ReadFile`/`WriteFile` on `FILE_FLAG_OVERLAPPED` handles); every other
+  backend uses `spawn_blocking` and must copy caller buffers into shared
+  storage so cancellation cannot expose a destroyed frame buffer. Platform
+  file primitives live in `pal/posix/fs.hpp` and `pal/win32/fs.hpp`; `fs.hpp`
+  only selects the completion path and the blocking fallback.
 - `muxio::signal` dispatches from an async-signal-safe self-pipe on POSIX and
   `SetConsoleCtrlHandler` on Windows. Do not install blocking work or locks in
   a signal handler.

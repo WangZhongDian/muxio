@@ -10,6 +10,7 @@
 
 namespace mx = muxio;
 namespace fs = muxio::fs;
+namespace pal = muxio::pal;
 
 static int g_fail = 0;
 
@@ -57,6 +58,10 @@ static mx::task<mx::expected<bool, mx::error_code>> file_probe() {
 
     auto file = co_await fs::open(path, fs::OpenOptions{.read = true});
     REQUIRE(file.has_value());
+    auto file_meta = file->metadata();
+    REQUIRE(file_meta.has_value());
+    REQUIRE(file_meta->is_file);
+    REQUIRE(file_meta->size == 11);
     std::array<std::byte, 5> first{};
     auto read_first = co_await file->read(first);
     REQUIRE(read_first.has_value());
@@ -119,6 +124,42 @@ static mx::task<mx::expected<bool, mx::error_code>> large_file_probe() {
     co_return true;
 }
 
+#if defined(_WIN32)
+// Exercise the blocking PAL fallback directly on a non-associated overlapped
+// handle. The async fs façade uses IOCP, so this is the safety net used when
+// native completion is unavailable.
+static mx::task<mx::expected<bool, mx::error_code>> blocking_pal_probe() {
+    const std::string path = make_path("blocking_pal");
+    auto opened = pal::open_file(
+        path, pal::FileOptions{.read = false, .write = true, .create = true,
+                               .truncate = true});
+    REQUIRE(opened.has_value());
+    constexpr std::string_view payload{"blocking"};
+    auto written =
+        pal::write_file_at(*opened, 0, payload.data(), payload.size());
+    REQUIRE(written.has_value());
+    REQUIRE(*written == payload.size());
+    auto synced = pal::sync_file(*opened);
+    REQUIRE(synced.has_value());
+    pal::close_file(*opened);
+
+    auto reader = pal::open_file(path, pal::FileOptions{.read = true});
+    REQUIRE(reader.has_value());
+    std::array<char, 32> buffer{};
+    auto read = pal::read_file_at(*reader, 0, buffer.data(), buffer.size());
+    REQUIRE(read.has_value());
+    REQUIRE(*read == payload.size());
+    REQUIRE((std::string_view{buffer.data(), *read} == payload));
+    auto eof = pal::read_file_at(*reader, 4096, buffer.data(), buffer.size());
+    REQUIRE(eof.has_value());
+    REQUIRE(*eof == 0);
+    pal::close_file(*reader);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    co_return true;
+}
+#endif
+
 int main() {
     for (int iteration = 0; iteration < 4; ++iteration) {
         {
@@ -132,6 +173,13 @@ int main() {
             CHECK(result && *result && **result);
         }
     }
+#if defined(_WIN32)
+    {
+        mx::LocalRuntime runtime;
+        auto result = runtime.block_on(blocking_pal_probe());
+        CHECK(result && *result && **result);
+    }
+#endif
     if (g_fail == 0) {
         std::printf("ALL FS TESTS PASSED\n");
         return 0;

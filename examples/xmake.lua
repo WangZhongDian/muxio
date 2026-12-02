@@ -14,6 +14,7 @@ local examples = {
     "custom_scheduler",
     "structured_concurrency",
     "channels",
+    "async_fs",
 }
 
 for _, name in ipairs(examples) do
