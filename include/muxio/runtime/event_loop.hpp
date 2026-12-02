@@ -9,9 +9,7 @@
 #include <muxio/runtime/execution_context.hpp>
 #include <muxio/sched/queue.hpp>
 #include <muxio/sched/timer.hpp>
-#if defined(__linux__)
-#  include <muxio/io/backend/epoll/driver.hpp>
-#endif
+#include <muxio/io/backend/driver.hpp>
 
 namespace muxio {
 
@@ -36,8 +34,10 @@ public:
 
     void remove_timer(TimerEntry* entry) noexcept { timers_.remove(entry); }
 
-#if defined(__linux__)
-    [[nodiscard]] status<error_code> register_io(IoRegistration* registration, pal::NativeSocket fd) noexcept {
+#if defined(MUXIO_IO_REGISTRATIONS)
+    [[nodiscard]] status<error_code> register_io(IoRegistration* registration,
+                                                  pal::NativeSocket fd) noexcept {
+#if defined(MUXIO_IO_COMMANDS)
         if (t_reactor_thread || !thread_.joinable()) {
             return driver_.add(registration, fd);
         }
@@ -48,9 +48,15 @@ public:
         io_commands_.push(registration);
         notify();
         return {};
+#else
+        // kqueue accepts filter changes from any thread while the reactor is
+        // blocked in kevent(), so no command handshake is required.
+        return driver_.add(registration, fd);
+#endif
     }
 
     void remove_io(IoRegistration* registration) noexcept {
+#if defined(MUXIO_IO_COMMANDS)
         if (t_reactor_thread || !thread_.joinable()) {
             ReactorScope scope;
             retire_commands(*registration);
@@ -66,6 +72,9 @@ public:
         io_commands_.push(registration);
         notify();
         wait(*registration);
+#else
+        driver_.remove(registration);
+#endif
     }
 #endif
 
@@ -73,7 +82,7 @@ public:
         if (thread_.joinable()) {
             return {};
         }
-#if defined(__linux__)
+#if defined(MUXIO_HAS_IO_DRIVER)
         // Publish the wake descriptor before producers can submit commands. An
         // early notify must not disappear while the reactor opens its driver.
         if (auto result = driver_.open(); !result) {
@@ -100,11 +109,13 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
-#if defined(__linux__)
+#if defined(MUXIO_IO_COMMANDS)
         // Abandon commands that were queued after the reactor's last poll.
         while (IoRegistration* registration = io_commands_.pop()) {
             registration->command_done_.store(true, std::memory_order_release);
         }
+#endif
+#if defined(MUXIO_HAS_IO_DRIVER)
         driver_.detach_all();
 #endif
     }
@@ -114,14 +125,13 @@ public:
     [[nodiscard]] status<error_code> poll_inline() noexcept {
         ReactorScope scope;
         process_commands();
-#if defined(__linux__)
+#if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(0);
         process_commands();
-#endif
         timers_.fire_expired(Clock::now_ns());
-#if defined(__linux__)
         return record_result(result);
 #else
+        timers_.fire_expired(Clock::now_ns());
         return {};
 #endif
     }
@@ -135,7 +145,16 @@ public:
     /// already in RuntimeContext's MPSC lane; this write only wakes the reactor.
     void notify_external() noexcept { notify(); }
 
+#if defined(MUXIO_HAS_IO_DRIVER)
+    [[nodiscard]] backend_driver& driver() noexcept { return driver_; }
+
+    /// True when a dedicated reactor thread runs poll(); the Local policy polls
+    /// inline on the worker, so a cancellation can drive completions itself.
+    [[nodiscard]] bool background() const noexcept { return thread_.joinable(); }
+#endif
+
 private:
+#if defined(MUXIO_IO_COMMANDS)
     template <detail::MpscNode Entry>
     void retire_commands(Entry& entry) noexcept {
         // Local cancellation can run before the next inline poll. Unlink its
@@ -155,14 +174,16 @@ private:
         }
     }
 
+#endif
+
     void notify() noexcept {
-#if defined(__linux__)
+#if defined(MUXIO_HAS_IO_DRIVER)
         driver_.notify();
 #endif
     }
 
     void process_commands() noexcept {
-#if defined(__linux__)
+#if defined(MUXIO_IO_COMMANDS)
         for (;;) {
             IoRegistration* registration = io_commands_.pop();
             if (registration == nullptr) {
@@ -176,7 +197,7 @@ private:
                 // without allocating storage or waiting for another poll.
             } else if (auto result = driver_.add(registration, registration->fd); !result) {
                 registration->set_error(result.error());
-                registration->notify(EPOLLIN | EPOLLOUT);
+                registration->notify_error();
             }
             registration->command_done_.store(true, std::memory_order_release);
         }
@@ -198,7 +219,7 @@ private:
                 timeout_ms = static_cast<int>(ms > max_ms ? max_ms : ms);
             }
         }
-#if defined(__linux__)
+#if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(timeout_ms);
         process_commands();
         timers_.fire_expired(Clock::now_ns());
@@ -221,10 +242,12 @@ private:
     }
 
     TimerShards timers_{};
-#if defined(__linux__)
-    EpollDriver driver_{};
+#if defined(MUXIO_HAS_IO_DRIVER)
+    backend_driver driver_{};
 #endif
+#if defined(MUXIO_IO_COMMANDS)
     detail::MpscQueue<IoRegistration> io_commands_{};
+#endif
     std::thread thread_{};
     std::atomic<bool> stopping_{false};
     error_code io_error_{};

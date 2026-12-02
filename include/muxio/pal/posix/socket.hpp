@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -71,6 +72,11 @@ struct SocketAddress {
     if (unix_endpoint == nullptr) {
         return fail(std::errc::address_family_not_supported);
     }
+#if !defined(__linux__)
+    if (unix_endpoint->is_abstract()) {
+        return fail(std::errc::address_family_not_supported);
+    }
+#endif
     const socklen_t header =
         static_cast<socklen_t>(offsetof(sockaddr_un, sun_path));
     if (unix_endpoint->path().size() + (unix_endpoint->is_abstract() ? 1U : 1U) >
@@ -89,6 +95,10 @@ struct SocketAddress {
                     unix_endpoint->path().size());
         result.length = static_cast<socklen_t>(header + unix_endpoint->path().size() + 1);
     }
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+    address.sun_len = static_cast<std::uint8_t>(result.length);
+#endif
     std::memcpy(&result.storage, &address, sizeof(address));
     return result;
 }
@@ -146,8 +156,29 @@ struct SocketAddress {
 
 [[nodiscard]] inline auto open_socket(int family, int type, int protocol = 0) noexcept
     -> expected<NativeSocket, error_code> {
+#if defined(__linux__)
     const int fd = ::socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol);
-    return fd >= 0 ? expected<NativeSocket, error_code>{fd} : fail(last_error());
+    if (fd < 0) {
+        return fail(last_error());
+    }
+#else
+    const int fd = ::socket(family, type, protocol);
+    if (fd < 0) {
+        return fail(last_error());
+    }
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        const error_code error = last_error();
+        ::close(fd);
+        return fail(error);
+    }
+#endif
+#if defined(SO_NOSIGPIPE)
+    const int yes = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
+    return fd;
 }
 
 [[nodiscard]] inline auto tcp_socket(int family) noexcept
@@ -210,10 +241,14 @@ inline void close_socket(NativeSocket fd) noexcept {
 }
 
 [[nodiscard]] inline auto set_reuse_port(NativeSocket fd) noexcept -> status<error_code> {
+#if defined(SO_REUSEPORT)
     int yes = 1;
     return ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)) == 0
                ? status<error_code>{}
                : fail(last_error());
+#else
+    return set_reuse_address(fd);
+#endif
 }
 
 [[nodiscard]] inline auto set_ipv6_only(NativeSocket fd, bool enabled) noexcept
@@ -249,6 +284,11 @@ inline void close_socket(NativeSocket fd) noexcept {
 #if defined(TCP_KEEPIDLE)
     const int idle_seconds = static_cast<int>(idle.count());
     if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle_seconds, sizeof(idle_seconds)) < 0) {
+        return fail(last_error());
+    }
+#elif defined(TCP_KEEPALIVE)
+    const int idle_seconds = static_cast<int>(idle.count());
+    if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle_seconds, sizeof(idle_seconds)) < 0) {
         return fail(last_error());
     }
 #endif
@@ -371,7 +411,12 @@ inline void close_socket(NativeSocket fd) noexcept {
                                          const SocketAddress& peer) noexcept
     -> expected<std::size_t, error_code> {
     for (;;) {
-        const ssize_t n = ::sendto(fd, buffer, size, MSG_NOSIGNAL, peer.addr(), peer.length);
+#if defined(MSG_NOSIGNAL)
+        constexpr int flags = MSG_NOSIGNAL;
+#else
+        constexpr int flags = 0;
+#endif
+        const ssize_t n = ::sendto(fd, buffer, size, flags, peer.addr(), peer.length);
         if (n >= 0) {
             return static_cast<std::size_t>(n);
         }

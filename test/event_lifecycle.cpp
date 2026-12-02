@@ -55,7 +55,7 @@ static void test_inline_timer_retirement() {
     }
 }
 
-#if defined(__linux__)
+#if defined(MUXIO_IO_EPOLL)
 static void test_inline_io_retirement() {
     int sockets[2] = {-1, -1};
     const int connected = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets);
@@ -91,7 +91,7 @@ static void test_inline_io_retirement() {
 }
 #endif
 
-#if defined(__linux__)
+#if defined(MUXIO_IO_EPOLL)
 struct SocketCancellationState {
     std::atomic<bool> armed{false};
     std::atomic<int> attempts{0};
@@ -432,12 +432,12 @@ static void test_runtime_reuse(mx::Runtime<Scheduler>& runtime) {
 
 int main() {
     test_inline_timer_retirement();
-#if defined(__linux__)
+#if defined(MUXIO_IO_EPOLL)
     test_inline_io_retirement();
 #endif
     {
         mx::LocalRuntime runtime;
-#if defined(__linux__)
+#if defined(MUXIO_IO_EPOLL)
         auto sockets = runtime.block_on(socket_cancellation_checkpoints());
         CHECK(sockets && *sockets);
 #endif

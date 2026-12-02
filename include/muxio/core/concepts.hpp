@@ -360,28 +360,6 @@ template <typename Result, typename F>
 concept InspectErrorStep =
     detail::InspectErrorStepImpl<std::remove_cvref_t<Result>, std::remove_cvref_t<F>>::value;
 
-using ChainConceptProbe = std::expected<int, error_code>;
-using AsyncChainStepProbe = task<ChainConceptProbe> (*)(int);
-using SyncChainStepProbe = ChainConceptProbe (*)(int);
-using PlainTaskStepProbe = task<int> (*)(int);
-
-static_assert(AsyncThenStep<ChainConceptProbe, AsyncChainStepProbe>);
-static_assert(!AsyncThenStep<ChainConceptProbe, SyncChainStepProbe>);
-static_assert(!AsyncThenStep<ChainConceptProbe, PlainTaskStepProbe>);
-static_assert(SyncThenStep<ChainConceptProbe, SyncChainStepProbe>);
-static_assert(!SyncThenStep<ChainConceptProbe, AsyncChainStepProbe>);
-static_assert(TransformStep<ChainConceptProbe, long (*)(int)>);
-static_assert(!TransformStep<int, long (*)(int)>);
-static_assert(TransformErrorStep<ChainConceptProbe, error_code (*)(error_code)>);
-static_assert(!TransformErrorStep<ChainConceptProbe, std::errc (*)(error_code)>);
-static_assert(AsyncRecoverStep<ChainConceptProbe,
-                               task<ChainConceptProbe> (*)(error_code)>);
-static_assert(!AsyncRecoverStep<ChainConceptProbe,
-                                task<std::expected<long, error_code>> (*)(error_code)>);
-static_assert(SyncRecoverStep<ChainConceptProbe, ChainConceptProbe (*)(error_code)>);
-static_assert(InspectValueStep<ChainConceptProbe, void (*)(const int&)>);
-static_assert(InspectErrorStep<ChainConceptProbe, void (*)(const error_code&)>);
-
 /// CRTP promise types are class types. This remains valid while the derived
 /// promise is incomplete during base-class instantiation.
 template <typename T>

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <fcntl.h>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -19,6 +20,7 @@ namespace muxio::io::detail {
 
 [[nodiscard]] inline auto accept_socket(pal::NativeSocket fd) noexcept
     -> expected<pal::NativeSocket, error_code> {
+#if defined(__linux__)
     for (;;) {
         const int client = ::accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (client >= 0) {
@@ -28,6 +30,23 @@ namespace muxio::io::detail {
             return fail(pal::last_error());
         }
     }
+#else
+    int client;
+    do {
+        client = ::accept(fd, nullptr, nullptr);
+    } while (client < 0 && errno == EINTR);
+    if (client < 0) {
+        return fail(pal::last_error());
+    }
+    const int flags = ::fcntl(client, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(client, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        ::fcntl(client, F_SETFD, FD_CLOEXEC) < 0) {
+        const error_code error = pal::last_error();
+        ::close(client);
+        return fail(error);
+    }
+    return client;
+#endif
 }
 
 [[nodiscard]] inline auto read_socket(pal::NativeSocket fd, void* buffer,

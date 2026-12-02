@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#if defined(_WIN32)
+#  include <malloc.h>
+#endif
 #include <expected>
 #include <memory>
 #include <new>
@@ -51,12 +54,24 @@ void* allocate_aligned(std::size_t size, std::size_t alignment) noexcept {
     const std::size_t actual_size = size == 0 ? alignment : size;
     const std::size_t rounded =
         (actual_size + alignment - 1) / alignment * alignment;
+#if defined(_WIN32)
+    void* result = ::_aligned_malloc(rounded, alignment);
+#else
     void* result = std::aligned_alloc(alignment, rounded);
+#endif
     if (result == nullptr) {
         std::abort();
     }
     count();
     return result;
+}
+
+void free_aligned(void* p) noexcept {
+#if defined(_WIN32)
+    ::_aligned_free(p);
+#else
+    std::free(p);
+#endif
 }
 
 } // namespace allocation_probe
@@ -74,10 +89,10 @@ void* operator new(std::size_t size, std::align_val_t alignment) noexcept {
 void* operator new[](std::size_t size, std::align_val_t alignment) noexcept {
     return allocation_probe::allocate_aligned(size, static_cast<std::size_t>(alignment));
 }
-void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { allocation_probe::free_aligned(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { allocation_probe::free_aligned(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { allocation_probe::free_aligned(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { allocation_probe::free_aligned(p); }
 
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
     return allocation_probe::allocate(size);

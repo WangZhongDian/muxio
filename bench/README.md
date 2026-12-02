@@ -34,7 +34,7 @@ xmake run muxio_bench_io          # Single-connection 1-byte TCP loopback round-
 | `muxio_bench_timer` | `bench_timer.cpp` | 10,000 simultaneous timers (same-deadline and scrambled deadlines), 10,000-timer O(log n) indexed min-heap cancellation storm, and `timeout()` fast-path arm/disarm vs expiration storm |
 | `muxio_bench_sync` | `bench_sync.cpp` | `sync::Mutex` uncontended & 10,000-waiter contention, `sync::Semaphore` 10,000-task concurrency limiter, `sync::RwLock` 95/5 read-heavy & 50/50 write-heavy contention, `sync::Event` 10,000-waiter thundering-herd broadcast, and `sync::Lazy<T>` 10,000-caller single-flight initialization |
 | `muxio_bench_channel` | `bench_channel.cpp` | 10,000 `channel::oneshot` pairs, `channel::mpsc` bounded SPSC streaming across capacities (1, 64, 1024), and 1,000 / 10,000 concurrent producer fan-in under backpressure |
-| `muxio_bench_tcp_stress` | `bench_tcp_stress.cpp` | Multi-connection concurrent TCP echo stress (64 connections x 128 rounds), 64 MB loopback bulk streaming bandwidth, and 256 short-lived connection churn cycles (Linux epoll) |
+| `muxio_bench_tcp_stress` | `bench_tcp_stress.cpp` | Multi-connection concurrent TCP echo stress (64 connections x 128 rounds), 64 MB loopback bulk streaming bandwidth, and 256 short-lived connection churn cycles (Linux epoll or io_uring) |
 | `muxio_bench` | `bench_poll.cpp` | Baseline indirect call, raw coroutine `resume` + `suspend`, single-coroutine `yield_now` loop, and empty frame create/destroy latency |
 | `muxio_bench_chain` | `bench_chain.cpp` | Three-stage `flow(...)` pipeline overhead compared against an equivalent hand-written coroutine body |
 | `muxio_bench_io` | `bench_io.cpp` | 1-byte TCP ping-pong round-trip latency on loopback |

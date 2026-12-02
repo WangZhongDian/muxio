@@ -406,7 +406,7 @@ private:
         co_return result_type{fail(started.error())};
     }
     if (!*started) {
-        auto completed = co_await muxio::io::detail::submit_connect(socket);
+        auto completed = co_await muxio::io::detail::submit_connect(socket, endpoint);
         if (!completed) {
             co_return result_type{fail(completed.error())};
         }

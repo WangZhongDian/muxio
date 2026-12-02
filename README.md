@@ -475,12 +475,14 @@ workers.
 
 ## Networking
 
-`muxio::io::net` provides nonblocking TCP, UDP and Unix-domain sockets over the
-epoll backend. A descriptor is registered once for its whole lifetime with
-edge-triggered read and write interest; steady-state reads and writes issue no
-`epoll_ctl`. Read and write waiters are independent, so one stream supports
-concurrent full-duplex operation, and `TcpStream::split()` produces move-only
-read and write halves that share the same registration.
+`muxio::io::net` provides nonblocking TCP, UDP and Unix-domain sockets over a
+platform-selected I/O backend. With epoll/kqueue, a descriptor is registered
+once for its whole lifetime with read and write interest, so steady-state reads
+and writes issue no registration syscall; io_uring/IOCP submit one completion
+request per operation. Read and write waiters are independent, so one stream
+supports concurrent full-duplex operation, and `TcpStream::split()` produces
+move-only read and write halves that share the same socket state. Unix-domain
+sockets are available on POSIX only.
 
 ### Addresses and protocols
 
@@ -560,10 +562,47 @@ frame size. Custom codecs only need the `muxio::io::Codec` contract: `decode`
 consumes exactly one complete frame or asks for more bytes, and `encode`
 appends one wire frame.
 
-The backend is Linux/epoll. `io_uring`, kqueue and IOCP are later milestones. At
-most one outstanding operation per direction is supported; a second concurrent
-read (or write) reports `operation_in_progress` instead of overwriting the
-waiter.
+### I/O backends
+
+The socket API is backend-neutral and selected at build time:
+
+| Platform | Backend | Selection |
+| --- | --- | --- |
+| Linux (default) | `epoll` persistent readiness | automatic |
+| Linux (opt-in) | `io_uring` completion queue | `xmake f --io_driver=uring -y` |
+| macOS / BSD | `kqueue` persistent filters | automatic |
+| Windows | `IOCP` + Winsock2 | automatic |
+
+The epoll and kqueue backends register read and write interest once per
+descriptor and retry the nonblocking syscall after a readiness wake. The
+`io_uring` and IOCP backends instead submit one completion request per
+operation and wait for its CQE/overlapped completion. `TcpStream`,
+`TcpListener`, `UdpSocket`, `UnixStream`, `UnixListener` and `UnixDatagram` keep
+the same signatures on every backend. On epoll/kqueue a second concurrent
+operation in the same direction reports `operation_in_progress`; completion
+backends can keep independent requests in flight, but a stream is still owned by
+one coroutine (or by the two halves returned by `split()`).
+
+`test/io_uring.cpp` exercises SQE batching, `IORING_OP_LINK_TIMEOUT`,
+`IORING_OP_ASYNC_CANCEL` and completion ordering. The complete suite can be run
+against either Linux backend:
+
+```sh
+xmake f -m release -y --io_driver=epoll
+xmake test -j1
+xmake f -m release -y --io_driver=uring
+xmake test -j1
+```
+
+Windows builds use MSVC `/EHs-c-` and link `ws2_32`/`mswsock` automatically.
+The remote build service can be used without a local Windows toolchain:
+
+```sh
+xmake service --connect --host=windows
+xmake f -c -m release -y
+xmake test -j1
+xmake service --disconnect
+```
 
 ## Layout
 
@@ -576,26 +615,103 @@ include/muxio/
   coro/     task, flows, combinators (when_all/try_join/when_any/select), JoinSet
   api/      Runtime, block_on, spawn, spawn_blocking, timers, timeout, Interval
   channel/  oneshot, bounded/unbounded mpsc, watch, broadcast
-  io/       TCP/UDP/Unix networking, vectors, codecs, buffered streams, backends
-  pal/      native socket ownership, address translation and socket options
+  io/       TCP/UDP/Unix networking, vectors, codecs, buffered streams,
+            fd, fs, signal, process, epoll/uring/kqueue/IOCP backends
+  fs.hpp / signal.hpp / process.hpp
+            async file I/O, signal streams and pidfd process management
+  pal/      POSIX and Win32 socket ownership, address translation/options
   sync/     cancellation-aware synchronization primitives and cancellation tokens
 test/       scheduler, coroutine, structured concurrency, channels, blocking pool,
-            networking, DNS, codecs, lifecycle and TCP tests
+            networking, DNS, codecs, filesystem, signals, processes, io_uring,
+            kqueue driver harness, lifecycle and TCP tests
 bench/      bounded coroutine scheduling, error-chain and I/O benchmarks
 ```
 
+## Filesystem, signals and processes
+
+`muxio::fs` provides asynchronous regular-file and directory operations without
+exceptions:
+
+```cpp
+auto written = co_await muxio::fs::write("config.txt", std::string_view{"port=8080\n"});
+if (!written) co_return muxio::fail(written.error());
+auto contents = co_await muxio::fs::read("config.txt");
+if (!contents) co_return muxio::fail(contents.error());
+
+auto file = co_await muxio::fs::open("data.bin", {.read = true});
+if (!file) co_return muxio::fail(file.error());
+std::array<std::byte, 4096> buffer{};
+auto n = co_await file->read(buffer);
+```
+
+`File` exposes sequential `read`/`write`, explicit-offset `read_at`/`write_at`,
+`sync`, `metadata` and `close`. `read`, `write`, `append`, `metadata`,
+`create_dir`, `create_dir_all`, `remove_file`, `remove_dir_all`, `rename_file`
+and `copy_file` are also available as free functions. On a Linux `io_uring`
+build, file I/O uses `IORING_OP_OPENAT`/`READ`/`WRITE`/`FSYNC`; every other
+backend automatically falls back to `spawn_blocking` with shared buffers so a
+cancelled waiter can never expose a destroyed buffer to the worker.
+
+`muxio::signal` exposes process signals as awaitable streams:
+
+```cpp
+auto stream = muxio::signal::SignalStream::subscribe(SIGUSR1);
+if (!stream) co_return muxio::fail(stream.error());
+auto signum = co_await stream->next();
+if (signum) std::printf("signal %d\n", *signum);
+
+auto interrupted = co_await muxio::signal::ctrl_c();
+```
+
+Signals are coalesced while no consumer is waiting, `next()` is cancellable,
+and `ctrl_c()` waits for `SIGINT`/`CTRL_C_EVENT`. On POSIX the dispatcher uses
+a self-pipe written from `sigaction` handlers (async-signal-safe), so it does
+not require blocking signals before threads are created; Windows uses
+`SetConsoleCtrlHandler`.
+
+`muxio::process` (Linux) provides `pidfd`-based child management:
+
+```cpp
+auto output = co_await muxio::process::output(
+    muxio::process::Command{"/bin/sh"}.args({"-c", "printf out; printf err >&2; exit 7"}));
+if (output) {
+    // output->status == 7, output->out == "out", output->err == "err"
+}
+
+auto child = muxio::process::Command{"/bin/sleep"}.arg("5").spawn();
+if (child) {
+    (void)child->kill(SIGTERM);
+    auto status = co_await child->wait(); // 128 + SIGTERM
+}
+```
+
+`Command` supports arguments, environment overrides, working directory and
+`Stdio::{inherit,piped,null}`. `Child` exposes `stdin_pipe`, `stdout_pipe`,
+`stderr_pipe`, `wait`, `try_wait` and `kill`; `output()` reads both streams
+concurrently while the child runs. `io::Fd` is the generic asynchronous
+descriptor used for pipes and pidfds (and is also available for other pollable
+descriptors).
+
 ## Build and verification
 
-C++23, GCC 13 or newer, and `-fno-exceptions` are required. Clang requires
-libc++; clang with libstdc++ is not supported. Use xmake:
+C++23 and `-fno-exceptions` are required. Primary support is GCC 13+ on Linux;
+MSVC 2022 builds the Windows/IOCP backend with `/EHs-c-`, and Clang requires
+libc++ (Clang with libstdc++ lacks `std::expected`). Use xmake:
 
 ```sh
 xmake f -m release -y
 xmake build -v
-xmake test -v
+xmake test -j1
 xmake run muxio_bench
 xmake run muxio_bench_io
 xmake run muxio_bench_chain
+```
+
+On Linux, select the completion backend explicitly:
+
+```sh
+xmake f -m release -y --io_driver=uring
+xmake test -j1
 ```
 
 The test configuration includes scheduler, coroutine/cancellation/timeout,
@@ -605,7 +721,10 @@ unbounded mpsc, watch, broadcast), synchronization (Local, one-worker, and
 four-worker), lifecycle, TCP cases, the blocking pool (parallelism cap,
 keep-alive recycling, abandoned jobs), multi-family networking (IPv6,
 dual-stack, UDP, Unix stream/datagram, socket options, vectored I/O), async DNS,
-and codecs, with ASan/UBSan variants. Optional ThreadSanitizer
+codecs, `io_uring` batching/cancel/link-timeout, async filesystem, signal
+streams and pidfd processes, with ASan/UBSan variants. Windows runs the same
+suite minus the Linux-only signal/process/io_uring cases, and the kqueue driver
+has a standalone harness for a provider such as libkqueue. Optional ThreadSanitizer
 synchronization tests are enabled at configure time:
 
 ```sh

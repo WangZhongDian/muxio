@@ -19,8 +19,11 @@ Build all examples with:
 xmake build example_*
 ```
 
-The TCP example is a long-running echo server on the Linux epoll backend. It
-keeps accepting connections until interrupted:
+`example_tcp_echo`, `example_echo_chain` and `example_udp_echo` use only the
+portable public network API and build on Linux, macOS and Windows.
+`example_network_stack` uses Unix-domain sockets and is POSIX-only. The TCP
+example is a long-running echo server on the selected I/O backend. It keeps
+accepting connections until interrupted:
 
 ```sh
 xmake run example_tcp_echo                 # listens on 127.0.0.1:8080

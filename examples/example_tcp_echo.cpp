@@ -60,6 +60,9 @@ mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
     std::printf("echo server listening on ");
     print_endpoint(listener.local_endpoint());
     std::printf(" (Ctrl-C to stop)\n");
+    // MSVC does not line-buffer a redirected stdout reliably; flush before
+    // blocking in accept() so a remote run sees the startup line immediately.
+    std::fflush(stdout);
 
     std::size_t next_id = 0;
     while (true) {
@@ -71,6 +74,7 @@ mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
 
         const std::size_t id = ++next_id;
         std::printf("connection %zu accepted\n", id);
+        std::fflush(stdout);
         auto detached = mx::detach(echo_connection(id, std::move(accepted)));
         if (!detached) {
             co_return mx::fail(std::move(detached).error());
@@ -80,10 +84,13 @@ mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
 
 int main(int argc, char** argv) {
     // Keep server logs visible when stdout is a pipe or a file.
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IOLBF, 4096);
     // An abruptly closed peer must not terminate the server. The writes go
     // through ::write, so ignoring SIGPIPE surfaces the case as an EPIPE error.
+#if defined(SIGPIPE)
+    // Windows has no SIGPIPE; Winsock reports a closed peer as an error.
     std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     net::Endpoint endpoint = net::Endpoint::loopback(8080);
     if (argc > 2) {

@@ -2,7 +2,7 @@
 
 #include <chrono>
 
-#include <sys/socket.h>
+#include <muxio/pal/socket.hpp>
 
 namespace muxio::io::net {
 
@@ -17,13 +17,25 @@ namespace detail {
 [[nodiscard]] inline auto shutdown_how(ShutdownMode mode) noexcept -> int {
     switch (mode) {
     case ShutdownMode::read:
+#if defined(_WIN32)
+        return SD_RECEIVE;
+#else
         return SHUT_RD;
+#endif
     case ShutdownMode::write:
+#if defined(_WIN32)
+        return SD_SEND;
+#else
         return SHUT_WR;
+#endif
     case ShutdownMode::both:
+#if defined(_WIN32)
+        return SD_BOTH;
+#else
         return SHUT_RDWR;
+#endif
     }
-    return SHUT_RDWR;
+    return 0;
 }
 
 } // namespace detail

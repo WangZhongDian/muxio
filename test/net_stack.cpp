@@ -11,7 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include <unistd.h>
+#if !defined(_WIN32)
+#  include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 namespace mx = muxio;
@@ -37,9 +39,11 @@ static int g_fail = 0;
 
 using Probe = mx::task<mx::expected<bool, mx::error_code>> (*)();
 
+#if !defined(_WIN32)
 static std::string socket_path(const char* suffix) {
     return "/tmp/muxio_net_" + std::to_string(::getpid()) + "_" + suffix + ".sock";
 }
+#endif
 
 static mx::task<mx::status<mx::error_code>> tcp_echo_once(net::TcpListener listener,
                                                           std::string payload) {
@@ -206,6 +210,42 @@ static mx::task<mx::expected<bool, mx::error_code>> udp_v4_probe() {
     co_return true;
 }
 
+static mx::task<mx::expected<std::pair<std::size_t, net::Endpoint>, mx::error_code>>
+udp_recv_once(net::UdpSocket socket, char* buffer, std::size_t size) {
+    using result_type = std::expected<std::pair<std::size_t, net::Endpoint>, mx::error_code>;
+    auto received = co_await socket.recv_from(buffer, size);
+    if (!received) {
+        co_return mx::fail(received.error());
+    }
+    co_return result_type{std::move(*received)};
+}
+
+static mx::task<mx::expected<bool, mx::error_code>> udp_pending_recv_probe() {
+    auto server = net::UdpSocket::bind(net::Ipv4Endpoint::loopback(0));
+    auto client = net::UdpSocket::bind(net::Ipv4Endpoint::loopback(0));
+    REQUIRE(server.has_value());
+    REQUIRE(client.has_value());
+    const net::Endpoint server_endpoint = server->local_endpoint();
+    std::array<char, 32> buffer{};
+    auto pending = mx::spawn(
+        udp_recv_once(std::move(*server), buffer.data(), buffer.size()));
+    REQUIRE(pending.has_value());
+    // Let the child submit its recv first; this is the EAGAIN path that a
+    // completion backend must turn into a pending request rather than an
+    // immediate operation_in_progress result.
+    auto yielded = co_await mx::yield_now();
+    REQUIRE(yielded.has_value());
+    auto sent = co_await client->send_to("pending", server_endpoint);
+    REQUIRE(sent.has_value());
+    auto received = co_await std::move(*pending);
+    REQUIRE(received.has_value());
+    REQUIRE(received->has_value());
+    REQUIRE((*received)->first == 7);
+    REQUIRE((std::string_view{buffer.data(), 7} == "pending"));
+    REQUIRE((*received)->second.is_ipv4());
+    co_return true;
+}
+
 static mx::task<mx::expected<bool, mx::error_code>> udp_v6_probe() {
     auto server = net::UdpSocket::bind(net::Ipv6Endpoint::loopback(0));
     if (!server) {
@@ -225,6 +265,7 @@ static mx::task<mx::expected<bool, mx::error_code>> udp_v6_probe() {
     co_return true;
 }
 
+#if !defined(_WIN32)
 static mx::task<mx::status<mx::error_code>> unix_echo_once(net::UnixListener listener,
                                                            std::string payload) {
     auto accepted = co_await listener.accept();
@@ -304,6 +345,7 @@ static mx::task<mx::expected<bool, mx::error_code>> unix_dgram_probe() {
     ::unlink(second.c_str());
     co_return true;
 }
+#endif
 
 static mx::task<mx::expected<bool, mx::error_code>> socket_options_probe() {
     auto bound = net::TcpListener::bind(net::Ipv4Endpoint::loopback(0));
@@ -489,8 +531,11 @@ int main() {
         &dual_stack_probe,
         &udp_v4_probe,
         &udp_v6_probe,
+        &udp_pending_recv_probe,
+#if !defined(_WIN32)
         &unix_stream_probe,
         &unix_dgram_probe,
+#endif
         &socket_options_probe,
         &reuse_port_probe,
         &vectored_probe,

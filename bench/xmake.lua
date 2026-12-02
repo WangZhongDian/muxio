@@ -14,7 +14,7 @@ for _, item in ipairs(benches) do
         add_files(item[2])
         add_deps("libmuxio")
         set_optimize("fastest")
-        add_cxflags("-fno-exceptions")
+        add_cxflags(muxio_no_exceptions)
 end
 
 if is_plat("linux") then
@@ -23,12 +23,12 @@ if is_plat("linux") then
         add_files("bench_io.cpp")
         add_deps("libmuxio")
         set_optimize("fastest")
-        add_cxflags("-fno-exceptions")
+        add_cxflags(muxio_no_exceptions)
 
     target("muxio_bench_tcp_stress")
         set_kind("binary")
         add_files("bench_tcp_stress.cpp")
         add_deps("libmuxio")
         set_optimize("fastest")
-        add_cxflags("-fno-exceptions")
+        add_cxflags(muxio_no_exceptions)
 end

@@ -60,6 +60,9 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Until frames are arena-allocated, do not introduce allocation on the poll path.
   Coroutine frames and `TaskControl` use `detail::FramePool`; keep them one
   pooled allocation and keep `TaskControl` trivially destructible.
+- Keep the coroutine frame aligned to `__STDCPP_DEFAULT_NEW_ALIGNMENT__`
+  (16 on MSVC/GCC), not merely `alignof(std::max_align_t)`: MSVC defines the
+  latter as 8 but emits 16-byte-aligned frame accesses.
 
 ### Blocking work
 - Synchronous calls that may block (file I/O, `getaddrinfo`, compression, CPU
@@ -99,11 +102,29 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Numeric addresses are `Ipv4Endpoint`, `Ipv6Endpoint` and `UnixEndpoint`;
   `Endpoint` is their sum type. `TcpListener` picks the family from the
   endpoint, and IPv6 dual-stack mode is explicit in `TcpListenerOptions`.
-- Socket registration is persistent for the descriptor lifetime. Do not add
-  per-operation `epoll_ctl` or a second waiter in the same direction.
+- Linux defaults to the epoll readiness backend; `xmake f --io_driver=uring`
+  selects the native `io_uring` completion backend. macOS/BSD select kqueue and
+  Windows selects IOCP/Winsock2 automatically. Upper `TcpStream`/`UdpSocket`/
+  `UnixStream` signatures must not name a backend.
+- Keep readiness registration persistent for the descriptor lifetime on
+  epoll/kqueue. Do not add per-operation `epoll_ctl` or a second waiter in the
+  same direction there. Completion backends own one request per operation and
+  must publish the waker before marking the request done; cancellation waits
+  for the kernel completion before the coroutine frame is released.
 - Hostname `connect` resolves through the blocking pool and races every
   returned address; losers are cancelled and drained before returning.
 - Vectored I/O is capped at `max_iovecs` (64) without allocating an iovec array.
+
+### System services
+- `muxio::fs` uses native file completions only on Linux `io_uring`; every
+  other backend must use `spawn_blocking` and must copy caller buffers into
+  shared storage so cancellation cannot expose a destroyed frame buffer.
+- `muxio::signal` dispatches from an async-signal-safe self-pipe on POSIX and
+  `SetConsoleCtrlHandler` on Windows. Do not install blocking work or locks in
+  a signal handler.
+- `muxio::process` is Linux-only and uses `posix_spawn` plus `pidfd` readiness;
+  the blocking `waitpid` path is only a fallback when pidfd is unavailable.
+  Child stdio uses `io::Fd`; do not use regular-file offsets on pipes.
 
 ### Process and signal safety
 - Never send session-wide signals from background or orphaned shells: no
@@ -120,5 +141,10 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   so they are decoupled from the session process group.
 
 ### Compiler support
-- Primary target: GCC 13+.
-- clang requires libc++; clang + libstdc++ lacks `std::expected` and is not guaranteed to build.
+- Primary target: GCC 13+ (Linux epoll/io_uring).
+- MSVC 2022 builds the Windows IOCP/Winsock2 backend; use `/EHs-c-` to disable
+  exceptions. The remote build service is the supported way to verify it:
+  `xmake service --connect --host=windows`, then configure/build/test, then
+  `xmake service --disconnect`.
+- clang requires libc++; clang + libstdc++ lacks `std::expected` and is not
+  guaranteed to build.

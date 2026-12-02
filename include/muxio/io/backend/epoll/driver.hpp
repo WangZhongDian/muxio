@@ -139,6 +139,10 @@ struct IoRegistration {
         write_wake.wake();
     }
 
+    /// Wake both directions with a latched submit failure. The awaiting
+    /// syscall retries and observes the recorded error.
+    void notify_error() noexcept { notify(EPOLLIN | EPOLLOUT); }
+
     /// Detach every waiter on close without touching the reactor.
     void notify_closed() noexcept {
         Waker read_wake{};
@@ -307,5 +311,9 @@ private:
     IoRegistration* registrations_ = nullptr;
     epoll_event events_[max_events]{};
 };
+
+using backend_driver = EpollDriver;
+
+#define MUXIO_IO_COMMANDS 1
 
 } // namespace muxio

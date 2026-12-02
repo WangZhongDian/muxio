@@ -22,35 +22,34 @@ for _, name in ipairs(examples) do
         set_default(false)
         add_files("example_" .. name .. ".cpp")
         add_deps("libmuxio")
-        add_cxflags("-fno-exceptions")
+        add_cxflags(muxio_no_exceptions)
 end
 
-if is_plat("linux") then
-    target("example_tcp_echo")
-        set_kind("binary")
-        set_default(false)
-        add_files("example_tcp_echo.cpp")
-        add_deps("libmuxio")
-        add_cxflags("-fno-exceptions")
+local posix_networking = is_plat("linux") or is_plat("macosx") or
+                         is_plat("bsd") or is_plat("freebsd") or
+                         is_plat("openbsd") or is_plat("netbsd")
+local has_networking = posix_networking or is_plat("windows")
 
-    target("example_echo_chain")
-        set_kind("binary")
-        set_default(false)
-        add_files("example_echo_chain.cpp")
-        add_deps("libmuxio")
-        add_cxflags("-fno-exceptions")
+if has_networking then
+    -- These examples use only the portable public network API.
+    for _, name in ipairs({"example_tcp_echo", "example_echo_chain",
+                           "example_udp_echo"}) do
+        target(name)
+            set_kind("binary")
+            set_default(false)
+            add_files(name .. ".cpp")
+            add_deps("libmuxio")
+            add_cxflags(muxio_no_exceptions)
+    end
+end
 
+-- The network-stack demo uses Unix-domain sockets and unlink(2), so it is
+-- intentionally POSIX-only.
+if posix_networking then
     target("example_network_stack")
         set_kind("binary")
         set_default(false)
         add_files("example_network_stack.cpp")
         add_deps("libmuxio")
-        add_cxflags("-fno-exceptions")
-
-    target("example_udp_echo")
-        set_kind("binary")
-        set_default(false)
-        add_files("example_udp_echo.cpp")
-        add_deps("libmuxio")
-        add_cxflags("-fno-exceptions")
+        add_cxflags(muxio_no_exceptions)
 end

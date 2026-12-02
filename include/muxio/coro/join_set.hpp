@@ -280,6 +280,13 @@ private:
             if (node_.state == sync::detail::WaitState::acquired) {
                 return true;
             }
+            // A child may have completed between the speculative
+            // try_acquire() and this registration. Re-check the ready queue:
+            // completion only grants waiters that were already enqueued.
+            if (!owner_.ready.empty()) {
+                node_.state = sync::detail::WaitState::acquired;
+                return true;
+            }
             if (owner_.entries.empty()) {
                 abandoned_ = true;
                 node_.state = sync::detail::WaitState::acquired;

@@ -291,9 +291,12 @@ mx::task<mx::status<mx::error_code>> demo(net::Endpoint endpoint) {
 
 int main(int argc, char** argv) {
     // Keep the trace visible when stdout is a pipe or a file.
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IOLBF, 4096);
     // A peer that disappears must surface as EPIPE, not terminate the process.
+#if defined(SIGPIPE)
+    // Windows has no SIGPIPE; Winsock reports a closed peer as an error.
     std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     net::Endpoint endpoint = net::Endpoint::loopback(0);
     if (argc > 2) {

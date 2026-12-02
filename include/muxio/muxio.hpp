@@ -30,7 +30,11 @@
 #include <muxio/channel/unbounded_mpsc.hpp>
 #include <muxio/channel/watch.hpp>
 #include <muxio/channel/broadcast.hpp>
-#if defined(__linux__)
+#include <muxio/fs.hpp>
+#include <muxio/signal.hpp>
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || \
+    defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__) || \
+    defined(_WIN32)
 #  include <muxio/io/stream.hpp>
 #  include <muxio/io/codec.hpp>
 #  include <muxio/io/framed.hpp>
@@ -39,6 +43,12 @@
 #  include <muxio/io/net/socket_options.hpp>
 #  include <muxio/io/net/tcp.hpp>
 #  include <muxio/io/net/udp.hpp>
-#  include <muxio/io/net/unix.hpp>
+#  if !defined(_WIN32)
+#    include <muxio/io/fd.hpp>
+#    include <muxio/io/net/unix.hpp>
+#  endif
+#  if defined(__linux__)
+#    include <muxio/process.hpp>
+#  endif
 #  include <muxio/io/net/resolve.hpp>
 #endif

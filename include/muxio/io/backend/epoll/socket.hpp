@@ -99,6 +99,7 @@ enum class SocketOperation {
     write,
     accept,
     connect,
+    readiness,
 };
 
 template <typename P>
@@ -167,6 +168,24 @@ public:
             cancelled_ = true;
             return false;
         }
+        if (operation_ == SocketOperation::readiness) {
+            const IoArm armed = state->registration.arm(true, waker_);
+            if (armed == IoArm::suspended) {
+                submitted_ = true;
+                return true;
+            }
+            if (armed == IoArm::retry) {
+                // A readiness edge is already latched; the caller's next
+                // operation will consume it.
+                return false;
+            }
+            if (armed == IoArm::busy) {
+                result_ = fail(std::errc::operation_in_progress);
+                return false;
+            }
+            result_ = fail(std::errc::bad_file_descriptor);
+            return false;
+        }
         if (operation_ == SocketOperation::connect) {
             const IoArm armed = state->registration.arm(false, waker_);
             if (armed == IoArm::suspended) {
@@ -228,6 +247,10 @@ public:
         if (const error_code submit_error = state->registration.error(); submit_error) {
             return fail(submit_error);
         }
+        if (operation_ == SocketOperation::readiness) {
+            result_ = std::size_t{0};
+            return std::move(result_);
+        }
         if (operation_ == SocketOperation::connect) {
             if (auto connected = pal::finish_connect(native); !connected) {
                 result_ = fail(connected.error());
@@ -261,7 +284,9 @@ private:
     }
 
     [[nodiscard]] bool read_direction() const noexcept {
-        return operation_ == SocketOperation::read || operation_ == SocketOperation::accept;
+        return operation_ == SocketOperation::read ||
+               operation_ == SocketOperation::accept ||
+               operation_ == SocketOperation::readiness;
     }
 
     [[nodiscard]] bool would_block() const noexcept {
@@ -295,6 +320,23 @@ private:
     return SocketAwaitable{state, SocketOperation::read,
                            [buffer, size](pal::NativeSocket fd) noexcept {
                                return read_socket(fd, buffer, size);
+                           }};
+}
+
+[[nodiscard]] inline auto submit_readable(const net::Socket& socket) noexcept {
+    return SocketAwaitable{socket.state(), SocketOperation::readiness,
+                           [](pal::NativeSocket) noexcept
+                               -> expected<std::size_t, error_code> {
+                               return std::size_t{0};
+                           }};
+}
+
+[[nodiscard]] inline auto submit_readable(
+    const std::shared_ptr<SocketStateBase>& state) noexcept {
+    return SocketAwaitable{state, SocketOperation::readiness,
+                           [](pal::NativeSocket) noexcept
+                               -> expected<std::size_t, error_code> {
+                               return std::size_t{0};
                            }};
 }
 
@@ -436,7 +478,8 @@ template <net::IovecSlice Slice>
                            }};
 }
 
-[[nodiscard]] inline auto submit_connect(const net::Socket& socket) noexcept {
+[[nodiscard]] inline auto submit_connect(const net::Socket& socket,
+                                         const net::Endpoint&) noexcept {
     return SocketAwaitable{socket.state(), SocketOperation::connect,
                            [](pal::NativeSocket) noexcept -> expected<std::size_t, error_code> {
                                return std::size_t{0};

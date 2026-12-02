@@ -97,7 +97,7 @@ mx::task<mx::expected<bool, mx::error_code>> demo(net::Endpoint endpoint) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stdout, nullptr, _IOLBF, 4096);
 
     net::Endpoint endpoint = net::Endpoint::loopback(0);
     if (argc > 2) {

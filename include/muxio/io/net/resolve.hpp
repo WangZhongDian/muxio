@@ -11,7 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include <netdb.h>
+#if !defined(_WIN32)
+#  include <netdb.h>
+#endif
 
 #include <muxio/core/error.hpp>
 #include <muxio/coro/join_set.hpp>
@@ -128,7 +130,7 @@ namespace detail {
         return pal::last_error();
 #endif
     case EAI_NONAME:
-#ifdef EAI_NODATA
+#if defined(EAI_NODATA) && (!defined(EAI_NONAME) || EAI_NODATA != EAI_NONAME)
     case EAI_NODATA:
 #endif
     default:

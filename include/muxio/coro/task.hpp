@@ -306,9 +306,16 @@ struct TaskPromiseBase : TaskResultStorage<T> {
 
     // The control block precedes the coroutine frame in one pooled allocation.
     // Only root tasks construct it; nested task frames reserve but ignore it.
+    // The frame must keep the compiler's default-new alignment: MSVC defines
+    // alignof(std::max_align_t) as 8 but emits 16-byte-aligned frame accesses,
+    // so rounding to max_align_t alone produces a misaligned coroutine frame.
+#if defined(__STDCPP_DEFAULT_NEW_ALIGNMENT__)
+    static constexpr std::size_t frame_alignment = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+#else
+    static constexpr std::size_t frame_alignment = alignof(std::max_align_t);
+#endif
     static constexpr std::size_t control_prefix =
-        (sizeof(TaskControl) + alignof(std::max_align_t) - 1) &
-        ~(alignof(std::max_align_t) - 1);
+        (sizeof(TaskControl) + frame_alignment - 1) & ~(frame_alignment - 1);
 
     [[nodiscard]] static void* operator new(std::size_t frame_size) {
         void* block = FramePool::allocate(control_prefix + frame_size);
@@ -642,5 +649,28 @@ public:
 private:
     Handle h_{};
 };
+
+
+using ChainConceptProbe = std::expected<int, error_code>;
+using AsyncChainStepProbe = task<ChainConceptProbe> (*)(int);
+using SyncChainStepProbe = ChainConceptProbe (*)(int);
+using PlainTaskStepProbe = task<int> (*)(int);
+
+static_assert(AsyncThenStep<ChainConceptProbe, AsyncChainStepProbe>);
+static_assert(!AsyncThenStep<ChainConceptProbe, SyncChainStepProbe>);
+static_assert(!AsyncThenStep<ChainConceptProbe, PlainTaskStepProbe>);
+static_assert(SyncThenStep<ChainConceptProbe, SyncChainStepProbe>);
+static_assert(!SyncThenStep<ChainConceptProbe, AsyncChainStepProbe>);
+static_assert(TransformStep<ChainConceptProbe, long (*)(int)>);
+static_assert(!TransformStep<int, long (*)(int)>);
+static_assert(TransformErrorStep<ChainConceptProbe, error_code (*)(error_code)>);
+static_assert(!TransformErrorStep<ChainConceptProbe, std::errc (*)(error_code)>);
+static_assert(AsyncRecoverStep<ChainConceptProbe,
+                               task<ChainConceptProbe> (*)(error_code)>);
+static_assert(!AsyncRecoverStep<ChainConceptProbe,
+                                task<std::expected<long, error_code>> (*)(error_code)>);
+static_assert(SyncRecoverStep<ChainConceptProbe, ChainConceptProbe (*)(error_code)>);
+static_assert(InspectValueStep<ChainConceptProbe, void (*)(const int&)>);
+static_assert(InspectErrorStep<ChainConceptProbe, void (*)(const error_code&)>);
 
 } // namespace muxio

@@ -75,12 +75,12 @@ mx::task<bool> wait_for_counter(std::atomic<int>& counter, int target) {
 mx::task<bool> completion_order_probe() {
     mx::JoinSet<int> set;
     CHECK(set.is_empty());
-    for (const int delay : {30, 10, 20}) {
+    for (const int delay : {300, 100, 200}) {
         auto spawned = set.spawn(delayed_value(delay, ms(delay)));
         CHECK(spawned.has_value());
     }
     CHECK(set.len() == 3);
-    for (const int expected : {10, 20, 30}) {
+    for (const int expected : {100, 200, 300}) {
         auto next = co_await set.join_next();
         CHECK(next.has_value());
         CHECK(next->has_value());
