@@ -384,3 +384,34 @@ target("channel_matrix_sanitize_test")
     add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
     add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     add_tests("sanitize", {group = "sanitize", run_timeout = 180000})
+
+-- M5.1-M5.3: blocking pool, multi-family networking, DNS and codecs.
+local m5_tests = {
+    {"blocking_pool", "blocking_pool.cpp"},
+    {"net_stack", "net_stack.cpp"},
+    {"async_dns", "async_dns.cpp"},
+    {"codecs", "codecs.cpp"},
+}
+
+for _, item in ipairs(m5_tests) do
+    target(item[1] .. "_test")
+        set_kind("binary")
+        set_default(false)
+        add_files(item[2])
+        add_deps("libmuxio")
+        add_cxflags("-fno-exceptions")
+        add_tests("default", {group = "m5", run_timeout = 180000})
+end
+
+for _, item in ipairs(m5_tests) do
+    target(item[1] .. "_sanitize_test")
+        set_kind("binary")
+        set_default(false)
+        add_files(item[2])
+        add_deps("libmuxio")
+        add_cxflags("-fno-exceptions", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+        add_ldflags("-fsanitize=address,undefined")
+        add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+        add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        add_tests("sanitize", {group = "sanitize", run_timeout = 240000})
+end

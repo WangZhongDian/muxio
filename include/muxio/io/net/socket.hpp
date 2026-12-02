@@ -58,16 +58,16 @@ public:
 
     /// Transfer ownership to a shared state. Used by TcpStream::split(); the
     /// socket becomes empty and both halves keep the registration alive.
-    [[nodiscard]] std::shared_ptr<detail::SocketStateBase> share() noexcept {
+    [[nodiscard]] std::shared_ptr<muxio::io::detail::SocketStateBase> share() noexcept {
         return std::exchange(state_, nullptr);
     }
 
-    [[nodiscard]] const std::shared_ptr<detail::SocketStateBase>& state() const noexcept {
+    [[nodiscard]] const std::shared_ptr<muxio::io::detail::SocketStateBase>& state() const noexcept {
         return state_;
     }
 
 private:
-    std::shared_ptr<detail::SocketStateBase> state_{};
+    std::shared_ptr<muxio::io::detail::SocketStateBase> state_{};
 };
 
 } // namespace muxio::io::net

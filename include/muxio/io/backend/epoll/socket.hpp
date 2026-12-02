@@ -13,6 +13,7 @@
 #include <muxio/coro/task.hpp>
 #include <muxio/io/backend/epoll/driver.hpp>
 #include <muxio/io/backend/posix_socket.hpp>
+#include <muxio/io/net/iovec.hpp>
 #include <muxio/io/net/socket.hpp>
 #include <muxio/runtime/context.hpp>
 
@@ -85,7 +86,7 @@ namespace muxio::io::net {
 
 inline Socket::Socket(pal::NativeSocket native) noexcept {
     if (native != pal::invalid_socket) {
-        state_ = std::make_shared<detail::SocketState>(native);
+        state_ = std::make_shared<muxio::io::detail::SocketState>(native);
     }
 }
 
@@ -321,6 +322,117 @@ private:
                                    return fail(client.error());
                                }
                                return static_cast<std::size_t>(*client);
+                           }};
+}
+
+[[nodiscard]] inline auto submit_recv_from(const net::Socket& socket, void* buffer,
+                                           std::size_t size,
+                                           net::Endpoint* peer) noexcept {
+    return SocketAwaitable{socket.state(), SocketOperation::read,
+                           [buffer, size, peer](pal::NativeSocket fd) noexcept
+                               -> expected<std::size_t, error_code> {
+                               pal::SocketAddress address{};
+                               auto received =
+                                   pal::recv_from_socket(fd, buffer, size, &address);
+                               if (!received) {
+                                   return fail(received.error());
+                               }
+                               auto endpoint = pal::from_native(address);
+                               if (!endpoint) {
+                                   return fail(endpoint.error());
+                               }
+                               *peer = std::move(*endpoint);
+                               return *received;
+                           }};
+}
+
+[[nodiscard]] inline auto submit_send_to(const net::Socket& socket, const void* buffer,
+                                         std::size_t size,
+                                         const net::Endpoint& peer) noexcept {
+    auto native = pal::to_native(peer);
+    return SocketAwaitable{socket.state(), SocketOperation::write,
+                           [buffer, size, native = std::move(native)](
+                               pal::NativeSocket fd) noexcept
+                               -> expected<std::size_t, error_code> {
+                               if (!native) {
+                                   return fail(native.error());
+                               }
+                               return pal::send_to_socket(fd, buffer, size, *native);
+                           }};
+}
+
+template <net::IovecSlice Slice>
+[[nodiscard]] inline auto build_iovecs(std::span<Slice> buffers, iovec* out,
+                                       std::size_t* count) noexcept
+    -> status<error_code> {
+    if (buffers.size() > net::max_iovecs) {
+        return fail(std::errc::invalid_argument);
+    }
+    *count = buffers.size();
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        out[i].iov_base = const_cast<void*>(buffers[i].data);
+        out[i].iov_len = buffers[i].size;
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto submit_readv(const net::Socket& socket,
+                                       std::span<net::IoSliceMut> buffers) noexcept {
+    return SocketAwaitable{socket.state(), SocketOperation::read,
+                           [buffers](pal::NativeSocket fd) noexcept
+                               -> expected<std::size_t, error_code> {
+                               iovec native[net::max_iovecs];
+                               std::size_t count = 0;
+                               if (auto built = build_iovecs(buffers, native, &count);
+                                   !built) {
+                                   return fail(built.error());
+                               }
+                               return pal::readv_socket(fd, native, static_cast<int>(count));
+                           }};
+}
+
+[[nodiscard]] inline auto submit_readv(const std::shared_ptr<SocketStateBase>& state,
+                                       std::span<net::IoSliceMut> buffers) noexcept {
+    return SocketAwaitable{state, SocketOperation::read,
+                           [buffers](pal::NativeSocket fd) noexcept
+                               -> expected<std::size_t, error_code> {
+                               iovec native[net::max_iovecs];
+                               std::size_t count = 0;
+                               if (auto built = build_iovecs(buffers, native, &count);
+                                   !built) {
+                                   return fail(built.error());
+                               }
+                               return pal::readv_socket(fd, native, static_cast<int>(count));
+                           }};
+}
+
+[[nodiscard]] inline auto submit_writev(const net::Socket& socket,
+                                        std::span<const net::IoSlice> buffers) noexcept {
+    return SocketAwaitable{socket.state(), SocketOperation::write,
+                           [buffers](pal::NativeSocket fd) noexcept
+                               -> expected<std::size_t, error_code> {
+                               iovec native[net::max_iovecs];
+                               std::size_t count = 0;
+                               if (auto built = build_iovecs(buffers, native, &count);
+                                   !built) {
+                                   return fail(built.error());
+                               }
+                               return pal::writev_socket(fd, native, static_cast<int>(count));
+                           }};
+}
+
+[[nodiscard]] inline auto submit_writev(const std::shared_ptr<SocketStateBase>& state,
+                                        std::span<const net::IoSlice> buffers) noexcept {
+    return SocketAwaitable{state, SocketOperation::write,
+                           [buffers](pal::NativeSocket fd) noexcept
+                               -> expected<std::size_t, error_code> {
+                               iovec native[net::max_iovecs];
+                               std::size_t count = 0;
+                               if (auto built = build_iovecs(buffers, native, &count);
+                                   !built) {
+                                   return fail(built.error());
+                               }
+                               return pal::writev_socket(fd, native, static_cast<int>(count));
                            }};
 }
 

@@ -440,34 +440,130 @@ the bounded mpsc. All channel values require `ChannelValue` semantics (nothrow
 move construction and destruction); `watch` and `broadcast` additionally require
 copy construction because each consumer receives an independent value.
 
-## TCP networking
+## Blocking pool
 
-`muxio::io::net` provides nonblocking TCP bind/accept/connect and asynchronous
-read/write helpers. Linux uses epoll. A descriptor is registered once for its
-whole lifetime with edge-triggered read and write interest; steady-state reads
-and writes issue no `epoll_ctl`. Read and write waiters are independent, so one
-stream supports concurrent full-duplex operation, and `TcpStream::split()`
-produces move-only read and write halves that share the same registration.
+`muxio::spawn_blocking(fn)` moves a synchronous callable to the active
+Runtime's `BlockingPool` and returns
+`expected<BlockingJoinHandle<R>, error_code>`. Awaiting the handle yields
+`expected<R, error_code>`, or `status<error_code>` for a callable returning
+`void`. Submitting outside an active runtime reports `operation_not_permitted`.
 
 ```cpp
-muxio::task<muxio::status<muxio::error_code>> client() {
-    auto connected = co_await muxio::io::net::connect("127.0.0.1:8080");
-    if (!connected) co_return muxio::fail(std::move(connected).error());
-    auto sent = co_await connected->write_all("hello\n");
-    if (!sent) co_return muxio::fail(std::move(sent).error());
-    co_return {};
-}
+auto work = muxio::spawn_blocking([] { return compute_checksum(); });
+if (!work) co_return muxio::fail(work.error());
+auto checksum = co_await std::move(*work);
+if (!checksum) co_return muxio::fail(checksum.error());
 ```
+
+The pool creates workers on demand up to `max_threads`, keeps at least
+`min_threads` resident, and retires extra idle workers after `keep_alive`.
+Sizing is configured before the first job:
+
+```cpp
+runtime.blocking_pool().configure(
+    {.max_threads = 64, .min_threads = 1, .keep_alive = std::chrono::seconds{30}});
+```
+
+Blocking functions run on pool threads without a runtime context; they must be
+plain synchronous code and must not call `spawn`, `co_await`, or runtime-scoped
+services. Cancelling a waiter abandons only the wait: the synchronous body keeps
+running on its worker, and the unobserved result is destroyed when it finishes.
+Dropping the handle has the same effect. Runtime destruction stops admission, drains
+already queued jobs, and waits for every worker to exit, so a blocking function
+that never returns also holds shutdown. Blocking jobs never occupy scheduler
+workers.
+
+## Networking
+
+`muxio::io::net` provides nonblocking TCP, UDP and Unix-domain sockets over the
+epoll backend. A descriptor is registered once for its whole lifetime with
+edge-triggered read and write interest; steady-state reads and writes issue no
+`epoll_ctl`. Read and write waiters are independent, so one stream supports
+concurrent full-duplex operation, and `TcpStream::split()` produces move-only
+read and write halves that share the same registration.
+
+### Addresses and protocols
+
+- `Ipv4Endpoint` — allocation-free numeric IPv4 address plus port.
+- `Ipv6Endpoint` — RFC 4291 literal parsing/formatting (`::` compression,
+  embedded IPv4, numeric `%scope`), plus `scope_id()`.
+- `UnixEndpoint` — filesystem path or Linux abstract name written as `@name`.
+- `Endpoint` — the sum type accepted by the socket APIs.
+
+`TcpListener::bind` accepts both IP families. An IPv6 listener opts into
+dual-stack operation explicitly:
+
+```cpp
+auto listener = muxio::io::net::TcpListener::bind(
+    muxio::io::net::Ipv6Endpoint::any(8080),
+    {.backlog = 1024, .dual_stack = true});
+```
+
+`UdpSocket` supports `bind`, `send_to`, `recv_from`, `connect`, `send` and
+`recv`; `UnixStream`, `UnixListener` and `UnixDatagram` mirror their IP
+counterparts for `AF_UNIX`. `TcpStream`, `UdpSocket` and `UnixStream` expose
+`set_recv_buffer_size`, `set_send_buffer_size`; TCP additionally exposes
+`set_nodelay`, `set_keepalive` (boolean or `KeepAliveOptions`), `set_linger`,
+`local_endpoint`, `peer_endpoint` and `shutdown(ShutdownMode)`.
+
+`TcpStream` and `UnixStream` support scatter/gather I/O through `readv` and
+`writev` with `IoSlice`/`IoSliceMut`. One call accepts at most `max_iovecs`
+(64) buffers and rejects larger spans with `invalid_argument` instead of
+allocating a syscall buffer.
+
+```cpp
+std::array<muxio::io::net::IoSlice, 2> parts{{
+    {header.data(), header.size()},
+    {body.data(), body.size()},
+}};
+auto sent = co_await stream.writev(parts);
+```
+
+### Name resolution
+
+`connect("host:port")` resolves the name on the blocking pool and races every
+returned address; the first successful stream wins and the other attempts are
+cancelled and drained. Numeric strings (`127.0.0.1:80`, `[::1]:80`) take the
+same path, so dual-stack hosts need no family choice at the call site.
+
+```cpp
+auto connected = co_await muxio::io::net::connect("localhost:8080");
+if (!connected) co_return muxio::fail(std::move(connected).error());
+```
+
+`resolve(host, port)` exposes the intermediate result as
+`task<expected<std::vector<Endpoint>, error_code>>`. Name-resolution failures
+use `muxio::io::net::resolve_errc` (`host_not_found`, `temporary_failure`,
+`service_not_found`) instead of overloading generic POSIX errno values.
+
+### Framing and codecs
 
 Buffered framing is a decorator, not stream state: `io::BufReader<TcpStream>`
 owns the read buffer and provides `read_until`, `read_line` and
 `read_exactly`, while `io::BufWriter` batches small writes. Raw `TcpStream`
-reads never share hidden buffered bytes.
+reads never share hidden buffered bytes. For message framing,
+`io::Framed<Stream, Codec>` decodes complete frames from an internal buffer and
+writes whole encoded frames:
 
-The current networking backend supports numeric IPv4 `host:port` endpoints.
-DNS, IPv6, io_uring and other platforms are separate milestones. At most one
-outstanding operation per direction is supported; a second concurrent read (or
-write) reports `operation_in_progress` instead of overwriting the waiter.
+```cpp
+muxio::io::Framed<muxio::io::net::TcpStream, muxio::io::LinesCodec> framed{
+    std::move(stream)};
+auto line = co_await framed.next();
+if (line) {
+    auto echoed = co_await framed.send(*line);
+}
+```
+
+`LinesCodec` accepts LF/CRLF lines with a maximum length;
+`LengthDelimitedCodec` uses a big-endian 32-bit length prefix and a maximum
+frame size. Custom codecs only need the `muxio::io::Codec` contract: `decode`
+consumes exactly one complete frame or asks for more bytes, and `encode`
+appends one wire frame.
+
+The backend is Linux/epoll. `io_uring`, kqueue and IOCP are later milestones. At
+most one outstanding operation per direction is supported; a second concurrent
+read (or write) reports `operation_in_progress` instead of overwriting the
+waiter.
 
 ## Layout
 
@@ -475,15 +571,16 @@ write) reports `operation_in_progress` instead of overwriting the waiter.
 include/muxio/
   core/     error, clock, waker, Runnable, concepts
   detail/   thread-local coroutine frame and TaskControl pool
-  runtime/  RuntimeContext, execution context, EventLoop
+  runtime/  RuntimeContext, execution context, EventLoop, BlockingPool
   sched/    LocalScheduler, WorkStealingScheduler, queues, timers
   coro/     task, flows, combinators (when_all/try_join/when_any/select), JoinSet
-  api/      Runtime, block_on, spawn, timers, timeout, Interval
+  api/      Runtime, block_on, spawn, spawn_blocking, timers, timeout, Interval
   channel/  oneshot, bounded/unbounded mpsc, watch, broadcast
-  io/       networking, buffered streams and platform I/O backends
-  pal/      native socket ownership and system calls
+  io/       TCP/UDP/Unix networking, vectors, codecs, buffered streams, backends
+  pal/      native socket ownership, address translation and socket options
   sync/     cancellation-aware synchronization primitives and cancellation tokens
-test/       scheduler, coroutine, structured concurrency, channels, lifecycle and TCP tests
+test/       scheduler, coroutine, structured concurrency, channels, blocking pool,
+            networking, DNS, codecs, lifecycle and TCP tests
 bench/      bounded coroutine scheduling, error-chain and I/O benchmarks
 ```
 
@@ -505,7 +602,10 @@ The test configuration includes scheduler, coroutine/cancellation/timeout,
 task error-chain, structured concurrency (`when_all`, `try_join`, `when_any`,
 `select`, `JoinSet`, cancellation tokens), the channel matrix (bounded and
 unbounded mpsc, watch, broadcast), synchronization (Local, one-worker, and
-four-worker), lifecycle, and TCP cases, with ASan/UBSan variants. Optional ThreadSanitizer
+four-worker), lifecycle, TCP cases, the blocking pool (parallelism cap,
+keep-alive recycling, abandoned jobs), multi-family networking (IPv6,
+dual-stack, UDP, Unix stream/datagram, socket options, vectored I/O), async DNS,
+and codecs, with ASan/UBSan variants. Optional ThreadSanitizer
 synchronization tests are enabled at configure time:
 
 ```sh

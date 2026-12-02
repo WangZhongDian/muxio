@@ -15,6 +15,7 @@
 #include <muxio/core/error.hpp>
 #include <muxio/core/waker.hpp>
 #include <muxio/coro/task.hpp>
+#include <muxio/runtime/blocking_pool.hpp>
 #include <muxio/runtime/context.hpp>
 #include <muxio/sched/local.hpp>
 #include <muxio/sched/timer.hpp>
@@ -72,11 +73,18 @@ public:
         // block_on drains all admitted work before returning, so ordinary
         // destruction has no pending controls. A shutdown racing an active
         // block_on is rejected by the Runtime's non-concurrent API contract.
+        // Retire blocking workers before the event loop so a late completion
+        // cannot wake a task through a closed context.
+        blocking_.shutdown();
         events_.stop();
         context_.close();
     }
 
     [[nodiscard]] S& scheduler() noexcept { return scheduler_; }
+
+    /// Blocking-pool sizing is configurable before the first submission.
+    [[nodiscard]] BlockingPool& blocking_pool() noexcept { return blocking_; }
+    [[nodiscard]] const BlockingPool& blocking_pool() const noexcept { return blocking_; }
 
     [[nodiscard]] RuntimeHandle handle() const noexcept;
 
@@ -146,11 +154,13 @@ private:
                               static_cast<S*>(scheduler)->prepare_schedule(r);
                           }
                       });
+        context_.set_blocking_pool(&blocking_);
     }
 
     S scheduler_{};
     EventLoop events_{};
     RuntimeContext context_{};
+    BlockingPool blocking_{};
 };
 
 using DefaultRuntime = Runtime<WorkStealingScheduler>;

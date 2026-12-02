@@ -48,8 +48,8 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Existing concepts: `Awaiter` / `Awaitable` / `PromiseWithWaker` / `Scheduler`,
   plus the chain-step concepts `AsyncThenStep` / `SyncThenStep` / `TransformStep` / `TransformErrorStep` /
   `AsyncRecoverStep` / `SyncRecoverStep` / `InspectValueStep` / `InspectErrorStep`,
-  and the structured-concurrency/channel concepts `RuntimeError` / `SelectBranch` /
-  `CopyableChannelValue`.
+  the structured-concurrency/channel concepts `RuntimeError` / `SelectBranch` /
+  `CopyableChannelValue`, and the streaming `Codec` contract.
 - Put new concepts in `core/concepts.hpp`, use `requires` clauses, never `enable_if` / SFINAE.
 
 ### Performance red lines
@@ -60,6 +60,16 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Until frames are arena-allocated, do not introduce allocation on the poll path.
   Coroutine frames and `TaskControl` use `detail::FramePool`; keep them one
   pooled allocation and keep `TaskControl` trivially destructible.
+
+### Blocking work
+- Synchronous calls that may block (file I/O, `getaddrinfo`, compression, CPU
+  kernels) go through `spawn_blocking`; never block a scheduler worker.
+- `BlockingPool` is owned by the Runtime. Configure it before the first job;
+  cancellation abandons only the wait, while the function still runs and its
+  result is destroyed by the worker.
+- Dropping a blocking handle does not stop the function. Runtime destruction
+  drains queued jobs and waits for all workers, so avoid unbounded blocking
+  bodies in long-lived programs.
 
 ### Coroutine conventions
 - `task<T>` is lazy (`initial_suspend` = `suspend_always`).
@@ -84,6 +94,16 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Do not regress the existing benchmarks (`xmake run muxio_bench`,
   `xmake run muxio_bench_io`) by an order of magnitude; `xmake run
   muxio_bench_chain` records the per-node error-chain overhead.
+
+### Networking
+- Numeric addresses are `Ipv4Endpoint`, `Ipv6Endpoint` and `UnixEndpoint`;
+  `Endpoint` is their sum type. `TcpListener` picks the family from the
+  endpoint, and IPv6 dual-stack mode is explicit in `TcpListenerOptions`.
+- Socket registration is persistent for the descriptor lifetime. Do not add
+  per-operation `epoll_ctl` or a second waiter in the same direction.
+- Hostname `connect` resolves through the blocking pool and races every
+  returned address; losers are cancelled and drained before returning.
+- Vectored I/O is capped at `max_iovecs` (64) without allocating an iovec array.
 
 ### Process and signal safety
 - Never send session-wide signals from background or orphaned shells: no

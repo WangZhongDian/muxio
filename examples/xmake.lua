@@ -39,4 +39,18 @@ if is_plat("linux") then
         add_files("example_echo_chain.cpp")
         add_deps("libmuxio")
         add_cxflags("-fno-exceptions")
+
+    target("example_network_stack")
+        set_kind("binary")
+        set_default(false)
+        add_files("example_network_stack.cpp")
+        add_deps("libmuxio")
+        add_cxflags("-fno-exceptions")
+
+    target("example_udp_echo")
+        set_kind("binary")
+        set_default(false)
+        add_files("example_udp_echo.cpp")
+        add_deps("libmuxio")
+        add_cxflags("-fno-exceptions")
 end

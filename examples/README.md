@@ -19,8 +19,8 @@ Build all examples with:
 xmake build example_*
 ```
 
-The TCP example is a long-running echo server on the numeric IPv4/epoll backend
-(Linux only). It keeps accepting connections until interrupted:
+The TCP example is a long-running echo server on the Linux epoll backend. It
+keeps accepting connections until interrupted:
 
 ```sh
 xmake run example_tcp_echo                 # listens on 127.0.0.1:8080
@@ -34,6 +34,16 @@ nc 127.0.0.1 8080
 ```
 
 Press Ctrl-C in the server terminal to stop it.
+
+`example_udp_echo.cpp` demonstrates connectionless datagrams without an
+external peer: it binds an ephemeral loopback UDP socket, starts an in-process
+echo loop, and exchanges three datagrams. The optional argument selects the
+server bind endpoint (default: an ephemeral loopback port):
+
+```sh
+xmake run example_udp_echo
+xmake run example_udp_echo 127.0.0.1:9000
+```
 
 `example_echo_chain.cpp` is the same echo protocol written with `flow`-based
 error-handling pipelines instead of propagation macros. It starts its own client in the same
@@ -68,6 +78,8 @@ the server handler runs one chain per echo round inside its framing loop.
 | `example_custom_scheduler.cpp` | Supplying a scheduler policy to `Runtime` |
 | `example_structured_concurrency.cpp` | `when_all`, `try_join`, `select`, `JoinSet`, and cancellation tokens |
 | `example_channels.cpp` | Unbounded mpsc, watch, and broadcast channels |
+| `example_network_stack.cpp` | Blocking offload, UDP, Unix sockets, DNS, and `Framed` codecs |
+| `example_udp_echo.cpp` | A self-contained UDP client/server exchange with peer addresses |
 
 ## Examples versus tests
 

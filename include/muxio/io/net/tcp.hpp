@@ -1,8 +1,11 @@
 #pragma once
 
+#include <concepts>
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -10,17 +13,57 @@
 #include <muxio/coro/task.hpp>
 #include <muxio/io/backend.hpp>
 #include <muxio/io/net/endpoint.hpp>
+#include <muxio/io/net/iovec.hpp>
 #include <muxio/io/net/socket.hpp>
+#include <muxio/io/net/socket_options.hpp>
 #include <muxio/pal/socket.hpp>
 
 namespace muxio::io::net {
+
+namespace detail {
+
+[[nodiscard]] inline auto open_tcp_socket(const Endpoint& endpoint, bool dual_stack,
+                                          bool reuse_port) noexcept
+    -> expected<pal::NativeSocket, error_code> {
+    int family = 0;
+    if (endpoint.is_ipv4()) {
+        family = AF_INET;
+    } else if (endpoint.is_ipv6()) {
+        family = AF_INET6;
+    } else {
+        return fail(std::errc::address_family_not_supported);
+    }
+    auto native = pal::tcp_socket(family);
+    if (!native) {
+        return fail(native.error());
+    }
+    if (family == AF_INET6) {
+        if (auto option = pal::set_ipv6_only(*native, !dual_stack); !option) {
+            pal::close_socket(*native);
+            return fail(option.error());
+        }
+    }
+    if (auto option = pal::set_reuse_address(*native); !option) {
+        pal::close_socket(*native);
+        return fail(option.error());
+    }
+    if (reuse_port) {
+        if (auto option = pal::set_reuse_port(*native); !option) {
+            pal::close_socket(*native);
+            return fail(option.error());
+        }
+    }
+    return native;
+}
+
+} // namespace detail
 
 /// Independent write side of a split TCP stream. The shared socket state keeps
 /// the persistent reactor registration alive until both halves are destroyed.
 class TcpWriteHalf {
 public:
     TcpWriteHalf() noexcept = default;
-    explicit TcpWriteHalf(std::shared_ptr<detail::SocketStateBase> state) noexcept
+    explicit TcpWriteHalf(std::shared_ptr<muxio::io::detail::SocketStateBase> state) noexcept
         : state_(std::move(state)) {}
 
     TcpWriteHalf(TcpWriteHalf&&) noexcept = default;
@@ -31,11 +74,15 @@ public:
     [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
 
     [[nodiscard]] auto write(const void* buffer, std::size_t size) const noexcept {
-        return detail::submit_write(state_, buffer, size);
+        return muxio::io::detail::submit_write(state_, buffer, size);
     }
 
     [[nodiscard]] auto write(std::string_view data) const noexcept {
         return write(data.data(), data.size());
+    }
+
+    [[nodiscard]] auto writev(std::span<const IoSlice> buffers) const noexcept {
+        return muxio::io::detail::submit_writev(state_, buffers);
     }
 
     [[nodiscard]] auto write_all(const void* buffer, std::size_t size) const
@@ -62,14 +109,14 @@ public:
     }
 
 private:
-    std::shared_ptr<detail::SocketStateBase> state_{};
+    std::shared_ptr<muxio::io::detail::SocketStateBase> state_{};
 };
 
 /// Independent read side of a split TCP stream.
 class TcpReadHalf {
 public:
     TcpReadHalf() noexcept = default;
-    explicit TcpReadHalf(std::shared_ptr<detail::SocketStateBase> state) noexcept
+    explicit TcpReadHalf(std::shared_ptr<muxio::io::detail::SocketStateBase> state) noexcept
         : state_(std::move(state)) {}
 
     TcpReadHalf(TcpReadHalf&&) noexcept = default;
@@ -80,7 +127,11 @@ public:
     [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
 
     [[nodiscard]] auto read(void* buffer, std::size_t size) const noexcept {
-        return detail::submit_read(state_, buffer, size);
+        return muxio::io::detail::submit_read(state_, buffer, size);
+    }
+
+    [[nodiscard]] auto readv(std::span<IoSliceMut> buffers) const noexcept {
+        return muxio::io::detail::submit_readv(state_, buffers);
     }
 
     [[nodiscard]] auto read_exactly(void* buffer, std::size_t size) const
@@ -102,7 +153,7 @@ public:
     }
 
 private:
-    std::shared_ptr<detail::SocketStateBase> state_{};
+    std::shared_ptr<muxio::io::detail::SocketStateBase> state_{};
 };
 
 /// Nonblocking TCP byte stream. read() returns zero for an orderly shutdown.
@@ -118,15 +169,23 @@ public:
     void reset() noexcept { socket_.reset(); }
 
     [[nodiscard]] auto read(void* buffer, std::size_t size) const noexcept {
-        return detail::submit_read(socket_, buffer, size);
+        return muxio::io::detail::submit_read(socket_, buffer, size);
+    }
+
+    [[nodiscard]] auto readv(std::span<IoSliceMut> buffers) const noexcept {
+        return muxio::io::detail::submit_readv(socket_, buffers);
     }
 
     [[nodiscard]] auto write(const void* buffer, std::size_t size) const noexcept {
-        return detail::submit_write(socket_, buffer, size);
+        return muxio::io::detail::submit_write(socket_, buffer, size);
     }
 
     [[nodiscard]] auto write(std::string_view data) const noexcept {
         return write(data.data(), data.size());
+    }
+
+    [[nodiscard]] auto writev(std::span<const IoSlice> buffers) const noexcept {
+        return muxio::io::detail::submit_writev(socket_, buffers);
     }
 
     [[nodiscard]] auto read_exactly(void* buffer, std::size_t size) const
@@ -170,6 +229,58 @@ public:
         return write_all(data.data(), data.size());
     }
 
+    [[nodiscard]] status<error_code> set_nodelay(bool enabled) const noexcept {
+        return option([enabled](pal::NativeSocket fd) {
+            return pal::set_nodelay(fd, enabled);
+        });
+    }
+
+    [[nodiscard]] status<error_code> set_keepalive(bool enabled) const noexcept {
+        return option([enabled](pal::NativeSocket fd) {
+            return pal::set_keepalive(fd, enabled);
+        });
+    }
+
+    [[nodiscard]] status<error_code> set_keepalive(KeepAliveOptions options) const noexcept {
+        return option([options](pal::NativeSocket fd) {
+            return pal::set_keepalive(fd, options.idle, options.interval, options.retries);
+        });
+    }
+
+    [[nodiscard]] status<error_code> set_linger(bool enabled, int seconds) const noexcept {
+        return option([enabled, seconds](pal::NativeSocket fd) {
+            return pal::set_linger(fd, enabled, seconds);
+        });
+    }
+
+    [[nodiscard]] status<error_code> set_recv_buffer_size(std::size_t bytes) const noexcept {
+        return option([bytes](pal::NativeSocket fd) {
+            return pal::set_recv_buffer_size(fd, bytes);
+        });
+    }
+
+    [[nodiscard]] status<error_code> set_send_buffer_size(std::size_t bytes) const noexcept {
+        return option([bytes](pal::NativeSocket fd) {
+            return pal::set_send_buffer_size(fd, bytes);
+        });
+    }
+
+    [[nodiscard]] status<error_code> shutdown(ShutdownMode mode) const noexcept {
+        return option([mode](pal::NativeSocket fd) {
+            return pal::shutdown_socket(fd, detail::shutdown_how(mode));
+        });
+    }
+
+    [[nodiscard]] auto local_endpoint() const noexcept
+        -> expected<Endpoint, error_code> {
+        return option_value([](pal::NativeSocket fd) { return pal::local_endpoint(fd); });
+    }
+
+    [[nodiscard]] auto peer_endpoint() const noexcept
+        -> expected<Endpoint, error_code> {
+        return option_value([](pal::NativeSocket fd) { return pal::peer_endpoint(fd); });
+    }
+
     /// Split the stream into independent read and write halves sharing one
     /// persistent registration. The original stream becomes empty.
     [[nodiscard]] auto split() && noexcept
@@ -180,6 +291,27 @@ public:
     }
 
 private:
+    template <typename Fn>
+        requires std::invocable<Fn&, pal::NativeSocket>
+    [[nodiscard]] status<error_code> option(Fn&& fn) const noexcept {
+        const pal::NativeSocket fd = socket_.native_handle();
+        if (fd == pal::invalid_socket) {
+            return fail(std::errc::bad_file_descriptor);
+        }
+        return fn(fd);
+    }
+
+    template <typename Fn>
+        requires std::invocable<Fn&, pal::NativeSocket>
+    [[nodiscard]] auto option_value(Fn&& fn) const
+        -> expected<Endpoint, error_code> {
+        const pal::NativeSocket fd = socket_.native_handle();
+        if (fd == pal::invalid_socket) {
+            return fail(std::errc::bad_file_descriptor);
+        }
+        return fn(fd);
+    }
+
     Socket socket_{};
 };
 
@@ -188,20 +320,19 @@ public:
     TcpListener() noexcept = default;
     explicit TcpListener(Socket socket) noexcept : socket_(std::move(socket)) {}
 
-    [[nodiscard]] static auto bind(Endpoint endpoint, int backlog = SOMAXCONN)
+    [[nodiscard]] static auto bind(Endpoint endpoint,
+                                   TcpListenerOptions options = {})
         -> expected<TcpListener, error_code> {
-        auto native = pal::tcp_socket();
+        auto native = detail::open_tcp_socket(endpoint, options.dual_stack,
+                                               options.reuse_port);
         if (!native) {
             return fail(native.error());
         }
         Socket socket{*native};
-        if (auto r = pal::set_reuse_address(socket.native_handle()); !r) {
-            return fail(r.error());
-        }
         if (auto r = pal::bind_socket(socket.native_handle(), endpoint); !r) {
             return fail(r.error());
         }
-        if (auto r = pal::listen_socket(socket.native_handle(), backlog); !r) {
+        if (auto r = pal::listen_socket(socket.native_handle(), options.backlog); !r) {
             return fail(r.error());
         }
         auto local = pal::local_endpoint(socket.native_handle());
@@ -209,13 +340,25 @@ public:
             return fail(local.error());
         }
         TcpListener listener{std::move(socket)};
-        listener.endpoint_ = *local;
+        listener.endpoint_ = std::move(*local);
         return listener;
     }
 
-    [[nodiscard]] static auto bind(std::uint16_t port, int backlog = SOMAXCONN)
+    [[nodiscard]] static auto bind(Ipv4Endpoint endpoint,
+                                   TcpListenerOptions options = {})
         -> expected<TcpListener, error_code> {
-        return bind(Endpoint::loopback(port), backlog);
+        return bind(Endpoint{endpoint}, options);
+    }
+
+    [[nodiscard]] static auto bind(Ipv6Endpoint endpoint,
+                                   TcpListenerOptions options = {})
+        -> expected<TcpListener, error_code> {
+        return bind(Endpoint{endpoint}, options);
+    }
+
+    [[nodiscard]] static auto bind(std::uint16_t port, int backlog = 1024)
+        -> expected<TcpListener, error_code> {
+        return bind(Ipv4Endpoint::loopback(port), TcpListenerOptions{.backlog = backlog});
     }
 
     [[nodiscard]] Endpoint local_endpoint() const noexcept { return endpoint_; }
@@ -231,7 +374,7 @@ public:
     [[nodiscard]] auto accept() const
         -> task<std::expected<TcpStream, error_code>> {
         using result_type = std::expected<TcpStream, error_code>;
-        auto client = co_await detail::submit_accept(socket_);
+        auto client = co_await muxio::io::detail::submit_accept(socket_);
         if (!client) {
             co_return result_type{fail(client.error())};
         }
@@ -243,10 +386,13 @@ private:
     Endpoint endpoint_{};
 };
 
-[[nodiscard]] inline auto connect(Endpoint endpoint)
+[[nodiscard]] inline auto connect(const Endpoint& endpoint)
     -> task<std::expected<TcpStream, error_code>> {
     using result_type = std::expected<TcpStream, error_code>;
-    auto native = pal::tcp_socket();
+    if (endpoint.is_unix()) {
+        co_return result_type{fail(std::errc::address_family_not_supported)};
+    }
+    auto native = detail::open_tcp_socket(endpoint, false, false);
     if (!native) {
         co_return result_type{fail(native.error())};
     }
@@ -260,26 +406,12 @@ private:
         co_return result_type{fail(started.error())};
     }
     if (!*started) {
-        auto completed = co_await detail::submit_connect(socket);
+        auto completed = co_await muxio::io::detail::submit_connect(socket);
         if (!completed) {
             co_return result_type{fail(completed.error())};
         }
     }
     co_return result_type{TcpStream{std::move(socket)}};
-}
-
-[[nodiscard]] inline auto connect(std::string_view address)
-    -> task<std::expected<TcpStream, error_code>> {
-    using result_type = std::expected<TcpStream, error_code>;
-    auto endpoint = Endpoint::parse(address);
-    if (!endpoint) {
-        co_return result_type{fail(endpoint.error())};
-    }
-    auto connected = co_await connect(*endpoint);
-    if (!connected) {
-        co_return result_type{fail(connected.error())};
-    }
-    co_return result_type{std::move(*connected)};
 }
 
 } // namespace muxio::io::net

@@ -1,0 +1,423 @@
+#pragma once
+
+#include <chrono>
+#include <concepts>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+#include <muxio/core/concepts.hpp>
+#include <muxio/core/error.hpp>
+#include <muxio/core/waker.hpp>
+#include <muxio/coro/task.hpp>
+#include <muxio/runtime/context.hpp>
+
+namespace muxio {
+
+/// Blocking-pool sizing and idle-thread retirement. Worker threads are created
+/// on demand up to `max_threads`; an idle worker exits after `keep_alive` as
+/// long as at least `min_threads` remain resident.
+struct BlockingPoolOptions {
+    std::size_t max_threads = 256;
+    std::size_t min_threads = 0;
+    std::chrono::milliseconds keep_alive{30'000};
+};
+
+namespace detail {
+
+class BlockingJob {
+public:
+    BlockingJob() = default;
+    BlockingJob(const BlockingJob&) = delete;
+    BlockingJob& operator=(const BlockingJob&) = delete;
+    virtual ~BlockingJob() = default;
+
+    virtual void run() noexcept = 0;
+};
+
+/// Shared hand-off between a blocking worker and the awaiting coroutine. The
+/// worker owns one reference until it finishes, so a cancelled or dropped
+/// waiter never invalidates the job's result storage.
+template <TaskValue Result>
+struct BlockingState {
+    std::mutex mutex{};
+    std::optional<Result> result{};
+    Waker waker{};
+    bool completed = false;
+    bool cancelled = false;
+
+    void complete(Result value) noexcept {
+        Waker wake{};
+        {
+            std::lock_guard lock{mutex};
+            if (completed) {
+                return;
+            }
+            result.emplace(std::move(value));
+            completed = true;
+            wake = std::exchange(waker, Waker{});
+        }
+        // The awaiting task owns its scheduler and remains alive until either
+        // this wake runs or the task's frame is reclaimed after cancellation.
+        wake.wake();
+    }
+};
+
+template <typename F, TaskValue Result>
+    requires std::invocable<F&>
+class BlockingFnJob final : public BlockingJob {
+public:
+    BlockingFnJob(F fn, std::shared_ptr<BlockingState<Result>> state)
+        : fn_(std::move(fn)), state_(std::move(state)) {}
+
+    void run() noexcept override {
+        if constexpr (std::is_void_v<std::invoke_result_t<F&>>) {
+            fn_();
+            state_->complete(Result{});
+        } else {
+            state_->complete(Result{fn_()});
+        }
+    }
+
+private:
+    F fn_;
+    std::shared_ptr<BlockingState<Result>> state_;
+};
+
+} // namespace detail
+
+/// Dynamic pool that isolates synchronous blocking calls from scheduler
+/// workers. It is owned by a Runtime and persists across `block_on` sessions.
+/// Shutdown drains already-admitted jobs and waits for the worker threads to
+/// exit; a job that never returns therefore also holds shutdown.
+class BlockingPool {
+public:
+    explicit BlockingPool(BlockingPoolOptions options = {}) noexcept
+        : options_(normalize(options)) {}
+
+    BlockingPool(const BlockingPool&) = delete;
+    BlockingPool& operator=(const BlockingPool&) = delete;
+    ~BlockingPool() { shutdown(); }
+
+    /// Adjust sizing before the first job. A pool that already spawned a
+    /// worker rejects reconfiguration instead of silently resizing.
+    [[nodiscard]] status<error_code> configure(BlockingPoolOptions options) noexcept {
+        std::lock_guard lock{mutex_};
+        if (live_ != 0 || !queue_.empty() || stopping_) {
+            return fail(std::errc::operation_not_permitted);
+        }
+        options_ = normalize(options);
+        return {};
+    }
+
+    [[nodiscard]] status<error_code> submit(std::unique_ptr<detail::BlockingJob> job) noexcept {
+        if (job == nullptr) {
+            return fail(std::errc::invalid_argument);
+        }
+        bool spawn = false;
+        {
+            std::lock_guard lock{mutex_};
+            if (stopping_) {
+                return fail(std::errc::operation_not_permitted);
+            }
+            queue_.push_back(std::move(job));
+            // Spawn while the queued work outnumbers parked workers. This both
+            // grows the pool under load and avoids a spawn per submission once
+            // every idle worker already has a job to claim.
+            spawn = live_ < options_.max_threads &&
+                    (idle_ == 0 || queue_.size() > idle_);
+            if (spawn) {
+                ++live_;
+                if (idle_ > 0) {
+                    cv_.notify_all();
+                }
+            } else if (queue_.size() >= idle_) {
+                cv_.notify_all();
+            } else {
+                cv_.notify_one();
+            }
+        }
+        if (spawn) {
+            // Detached: a retired worker decrements live_ itself, and shutdown
+            // waits for live_ == 0 before the pool object can disappear.
+            std::thread{[this] { worker_loop(); }}.detach();
+        }
+        return {};
+    }
+
+    void shutdown() noexcept {
+        {
+            std::lock_guard lock{mutex_};
+            stopping_ = true;
+            cv_.notify_all();
+        }
+        std::unique_lock lock{mutex_};
+        drained_cv_.wait(lock, [this] { return live_ == 0; });
+    }
+
+    [[nodiscard]] std::size_t thread_count() const noexcept {
+        std::lock_guard lock{mutex_};
+        return live_;
+    }
+    [[nodiscard]] std::size_t idle_threads() const noexcept {
+        std::lock_guard lock{mutex_};
+        return idle_;
+    }
+    [[nodiscard]] std::size_t queued_jobs() const noexcept {
+        std::lock_guard lock{mutex_};
+        return queue_.size();
+    }
+    [[nodiscard]] std::size_t completed_jobs() const noexcept {
+        std::lock_guard lock{mutex_};
+        return completed_;
+    }
+    [[nodiscard]] BlockingPoolOptions options() const noexcept {
+        std::lock_guard lock{mutex_};
+        return options_;
+    }
+
+private:
+    [[nodiscard]] static BlockingPoolOptions normalize(BlockingPoolOptions options) noexcept {
+        if (options.max_threads == 0) {
+            options.max_threads = 1;
+        }
+        if (options.min_threads > options.max_threads) {
+            options.min_threads = options.max_threads;
+        }
+        if (options.keep_alive.count() <= 0) {
+            options.keep_alive = std::chrono::milliseconds{1};
+        }
+        return options;
+    }
+
+    void worker_loop() noexcept {
+        for (;;) {
+            std::unique_ptr<detail::BlockingJob> job;
+            {
+                std::unique_lock lock{mutex_};
+                ++idle_;
+                if (queue_.empty()) {
+                    if (stopping_) {
+                        retire_locked();
+                        return;
+                    }
+                    if (live_ > options_.min_threads) {
+                        (void)cv_.wait_for(lock, options_.keep_alive, [this] {
+                            return stopping_ || !queue_.empty();
+                        });
+                        if (queue_.empty() &&
+                            (stopping_ || live_ > options_.min_threads)) {
+                            retire_locked();
+                            return;
+                        }
+                    } else {
+                        cv_.wait(lock, [this] {
+                            return stopping_ || !queue_.empty();
+                        });
+                        if (queue_.empty()) {
+                            retire_locked();
+                            return;
+                        }
+                    }
+                }
+                --idle_;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            job->run();
+            job.reset();
+            {
+                std::lock_guard lock{mutex_};
+                ++completed_;
+            }
+        }
+    }
+
+    // Called with the queue mutex held. The last worker leaving a stopping pool
+    // publishes quiescence for shutdown().
+    void retire_locked() noexcept {
+        --idle_;
+        --live_;
+        if (live_ == 0) {
+            drained_cv_.notify_all();
+        }
+    }
+
+    mutable std::mutex mutex_{};
+    std::condition_variable cv_{};
+    std::condition_variable drained_cv_{};
+    std::deque<std::unique_ptr<detail::BlockingJob>> queue_{};
+    BlockingPoolOptions options_{};
+    std::size_t live_ = 0;
+    std::size_t idle_ = 0;
+    std::size_t completed_ = 0;
+    bool stopping_ = false;
+};
+
+namespace detail {
+
+template <typename F>
+    requires std::invocable<F&>
+using blocking_invoke_result_t = std::invoke_result_t<std::remove_reference_t<F>&>;
+
+template <TaskValue R>
+using blocking_result_t = std::conditional_t<
+    std::is_void_v<R>, status<error_code>,
+    expected<std::remove_cvref_t<R>, error_code>>;
+
+/// Awaitable for one submitted blocking job. Cancellation only abandons the
+/// wait: the synchronous function keeps running on its pool thread and its
+/// result is destroyed when the worker releases the shared state.
+template <TaskValue Result>
+class BlockingAwaiter {
+public:
+    explicit BlockingAwaiter(std::shared_ptr<BlockingState<Result>> state) noexcept
+        : state_(std::move(state)) {
+        cancellation_.ctx = this;
+        cancellation_.fn = [](CancellationNode* node) noexcept {
+            auto* self = static_cast<BlockingAwaiter*>(node->ctx);
+            Waker wake{};
+            {
+                std::lock_guard lock{self->state_->mutex};
+                self->cancelled_ = true;
+                wake = std::exchange(self->state_->waker, Waker{});
+            }
+            wake.wake();
+        };
+    }
+
+    BlockingAwaiter(const BlockingAwaiter&) = delete;
+    BlockingAwaiter& operator=(const BlockingAwaiter&) = delete;
+
+    ~BlockingAwaiter() {
+        (void)cancellation_.disarm();
+        if (state_ != nullptr) {
+            std::lock_guard lock{state_->mutex};
+            state_->waker = Waker{};
+        }
+    }
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        if (state_ == nullptr) {
+            return true;
+        }
+        std::lock_guard lock{state_->mutex};
+        return state_->completed;
+    }
+
+    template <PromiseWithWaker Promise>
+        requires PromiseWithCancellation<Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+        if (state_ == nullptr) {
+            return false;
+        }
+        control_ = &handle.promise().control();
+        if (!handle.promise().cancellation_root().arm(cancellation_)) {
+            cancelled_ = true;
+            return false;
+        }
+        std::lock_guard lock{state_->mutex};
+        // The completion callback takes the same lock, so registering the
+        // waker and observing completion is a single atomic step.
+        if (cancelled_ || state_->completed) {
+            return false;
+        }
+        state_->waker = handle.promise().waker();
+        return true;
+    }
+
+    [[nodiscard]] Result await_resume() {
+        (void)cancellation_.disarm();
+        if (state_ == nullptr) {
+            return fail(std::errc::state_not_recoverable);
+        }
+        std::lock_guard lock{state_->mutex};
+        if (cancelled_ ||
+            (control_ != nullptr && control_->cancellation_pending())) {
+            state_->waker = Waker{};
+            return fail(std::errc::operation_canceled);
+        }
+        if (!state_->completed || !state_->result.has_value()) {
+            return fail(std::errc::state_not_recoverable);
+        }
+        Result result = std::move(*state_->result);
+        state_->result.reset();
+        return result;
+    }
+
+private:
+    std::shared_ptr<BlockingState<Result>> state_;
+    TaskControl* control_ = nullptr;
+    CancellationNode cancellation_{};
+    bool cancelled_ = false;
+};
+
+} // namespace detail
+
+/// Owning handle for a blocking job. Dropping the handle does not stop the
+/// function; the pool still completes it and discards the unobserved result.
+template <TaskValue Result>
+class BlockingJoinHandle {
+public:
+    using result_type = Result;
+    using Awaiter = detail::BlockingAwaiter<Result>;
+
+    BlockingJoinHandle() noexcept = default;
+    explicit BlockingJoinHandle(std::shared_ptr<detail::BlockingState<Result>> state) noexcept
+        : state_(std::move(state)) {}
+
+    BlockingJoinHandle(BlockingJoinHandle&& other) noexcept
+        : state_(std::exchange(other.state_, nullptr)) {}
+    BlockingJoinHandle& operator=(BlockingJoinHandle&& other) noexcept {
+        if (this != &other) {
+            state_ = std::exchange(other.state_, nullptr);
+        }
+        return *this;
+    }
+    BlockingJoinHandle(const BlockingJoinHandle&) = delete;
+    BlockingJoinHandle& operator=(const BlockingJoinHandle&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
+    [[nodiscard]] Awaiter operator co_await() & noexcept {
+        return Awaiter{std::exchange(state_, nullptr)};
+    }
+    [[nodiscard]] Awaiter operator co_await() && noexcept {
+        return Awaiter{std::exchange(state_, nullptr)};
+    }
+
+private:
+    std::shared_ptr<detail::BlockingState<Result>> state_{};
+};
+
+/// Submit `fn` to the current runtime's blocking pool. The returned handle is
+/// awaitable from any runtime task; without an active runtime the submission is
+/// rejected explicitly. `fn` must be invocable without arguments.
+template <typename F>
+    requires std::invocable<F&>
+[[nodiscard]] auto spawn_blocking(F&& fn)
+    -> expected<BlockingJoinHandle<detail::blocking_result_t<detail::blocking_invoke_result_t<F>>>,
+                 error_code> {
+    using result_type = detail::blocking_result_t<detail::blocking_invoke_result_t<F>>;
+    if (t_runtime == nullptr || t_runtime->blocking_pool() == nullptr) {
+        return fail(std::errc::operation_not_permitted);
+    }
+    auto state = std::make_shared<detail::BlockingState<result_type>>();
+    auto job = std::make_unique<
+        detail::BlockingFnJob<std::decay_t<F>, result_type>>(
+        std::forward<F>(fn), state);
+    auto submitted = t_runtime->blocking_pool()->submit(std::move(job));
+    if (!submitted) {
+        return fail(submitted.error());
+    }
+    return BlockingJoinHandle<result_type>{std::move(state)};
+}
+
+} // namespace muxio

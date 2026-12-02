@@ -14,6 +14,7 @@
 
 namespace muxio {
 
+class BlockingPool;
 class RuntimeContext;
 
 namespace detail {
@@ -137,6 +138,11 @@ public:
         events_ = events;
     }
 
+    /// The owning Runtime installs its blocking pool. Tasks reach it through
+    /// `spawn_blocking`; the pointer never outlives the runtime.
+    void set_blocking_pool(BlockingPool* pool) noexcept { blocking_pool_ = pool; }
+    [[nodiscard]] BlockingPool* blocking_pool() const noexcept { return blocking_pool_; }
+
     [[nodiscard]] const std::shared_ptr<detail::RuntimeService>& service() const noexcept {
         return service_;
     }
@@ -241,6 +247,7 @@ private:
     NotifyFn notify_fn_ = nullptr;
     PrepareFn prepare_fn_ = nullptr;
     EventLoop* events_ = nullptr;
+    BlockingPool* blocking_pool_ = nullptr;
     detail::MpscQueue<Runnable> external_runnables_{};
     std::shared_ptr<detail::RuntimeService> service_;
     std::atomic<std::size_t> active_tasks_{0};

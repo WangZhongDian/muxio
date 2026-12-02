@@ -284,12 +284,20 @@ int main() {
         CHECK_TASK(r);
     }
     {
-        constexpr auto endpoint = net::Endpoint::parse("127.0.0.1:8080");
+        constexpr auto endpoint = net::Ipv4Endpoint::parse("127.0.0.1:8080");
         static_assert(endpoint && endpoint->port() == 8080);
         static_assert(endpoint->address() == std::array<std::uint8_t, 4>{127, 0, 0, 1});
+        const auto generic = net::Endpoint::parse("127.0.0.1:8080");
+        CHECK(generic && generic->is_ipv4() && generic->port() == 8080);
         CHECK(!net::Endpoint::parse("127.0.1:80"));
         CHECK(!net::Endpoint::parse("256.0.0.1:80"));
         CHECK(!net::Endpoint::parse("localhost:80"));
+        const auto v6 = net::Endpoint::parse("[::1]:8080");
+        CHECK(v6 && v6->is_ipv6() && v6->port() == 8080);
+        CHECK(v6 && v6->as_ipv6() != nullptr &&
+              v6->as_ipv6()->address()[15] == 1);
+        CHECK(!net::Endpoint::parse("[::1]"));
+        CHECK(!net::Endpoint::parse("[1:2:3:4:5:6:7:8:9]:80"));
     }
     {
         // A socket may outlive its Runtime. Registration detachment must make

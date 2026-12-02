@@ -10,6 +10,7 @@
 #include <muxio/sched/local.hpp>
 #include <muxio/sched/work_stealing.hpp>
 #include <muxio/runtime/context.hpp>
+#include <muxio/runtime/blocking_pool.hpp>
 #include <muxio/runtime/event_loop.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/coro/flow.hpp>
@@ -31,5 +32,13 @@
 #include <muxio/channel/broadcast.hpp>
 #if defined(__linux__)
 #  include <muxio/io/stream.hpp>
+#  include <muxio/io/codec.hpp>
+#  include <muxio/io/framed.hpp>
+#  include <muxio/io/net/endpoint.hpp>
+#  include <muxio/io/net/iovec.hpp>
+#  include <muxio/io/net/socket_options.hpp>
 #  include <muxio/io/net/tcp.hpp>
+#  include <muxio/io/net/udp.hpp>
+#  include <muxio/io/net/unix.hpp>
+#  include <muxio/io/net/resolve.hpp>
 #endif

@@ -15,10 +15,8 @@ namespace {
 constexpr std::size_t echo_buffer_size = 4096;
 
 void print_endpoint(const net::Endpoint& endpoint) {
-    const auto& address = endpoint.address();
-    std::printf("%u.%u.%u.%u:%u", static_cast<unsigned>(address[0]),
-                static_cast<unsigned>(address[1]), static_cast<unsigned>(address[2]),
-                static_cast<unsigned>(address[3]), static_cast<unsigned>(endpoint.port()));
+    const std::string text = endpoint.to_string();
+    std::printf("%s", text.c_str());
 }
 
 } // namespace

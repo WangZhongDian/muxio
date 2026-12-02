@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <expected>
 #include <functional>
+#include <optional>
+#include <string>
 #include <tuple>
 #include <variant>
 #include <type_traits>
@@ -473,6 +475,22 @@ concept ChannelValue = std::is_object_v<T> && std::is_nothrow_move_constructible
 /// value must also be copy constructible.
 template <typename T>
 concept CopyableChannelValue = ChannelValue<T> && std::copy_constructible<T>;
+
+/// Streaming decoder/encoder contract used by `io::Framed`.
+///
+/// `decode` inspects the front of `buffer` without consuming an incomplete
+/// frame. It returns `nullopt` when more bytes are needed, a value after
+/// erasing exactly one complete frame, or an error without consuming anything.
+/// `encode` appends one wire frame to `out`.
+template <typename C>
+concept Codec = requires(C& codec, std::string& buffer,
+                         const typename C::value_type& value) {
+    typename C::value_type;
+    {
+        codec.decode(buffer)
+    } -> std::same_as<std::expected<std::optional<typename C::value_type>, error_code>>;
+    { codec.encode(value, buffer) } -> std::same_as<status<error_code>>;
+};
 
 template <typename P>
 concept PromiseWithRuntime = requires(P& p) {
