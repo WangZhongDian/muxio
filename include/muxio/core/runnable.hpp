@@ -11,6 +11,11 @@ namespace muxio {
 struct Runnable {
     std::atomic<Runnable*> next_{nullptr};
     void (*run_fn_)(Runnable*) noexcept = nullptr;
+    /// Set by the cooperative-budget path and consumed by the scheduling
+    /// policy. A fair re-entry must not reuse the per-worker LIFO slot; it goes
+    /// behind other runnable work so a synchronous fast-path loop cannot starve
+    /// its peers.
+    std::atomic<bool> fair_{false};
 
     void run() noexcept { run_fn_(this); }
 };

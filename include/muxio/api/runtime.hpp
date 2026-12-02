@@ -7,6 +7,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <type_traits>
 #include <utility>
 
@@ -17,6 +18,7 @@
 #include <muxio/coro/task.hpp>
 #include <muxio/runtime/blocking_pool.hpp>
 #include <muxio/runtime/context.hpp>
+#include <muxio/runtime/metrics.hpp>
 #include <muxio/sched/local.hpp>
 #include <muxio/sched/timer.hpp>
 #include <muxio/sched/work_stealing.hpp>
@@ -88,18 +90,61 @@ public:
 
     [[nodiscard]] RuntimeHandle handle() const noexcept;
 
+    /// Install a custom time source. Must be called before the first block_on;
+    /// a ManualClock enables deterministic virtual-time tests.
+    void set_clock(ClockSource& clock) noexcept {
+        clock_ = &clock;
+        context_.set_clock(clock_);
+        events_.set_clock(clock_);
+    }
+    [[nodiscard]] ClockSource& clock() const noexcept { return *clock_; }
+
+    /// Install a slow-poll threshold and callback. A zero threshold disables
+    /// detection. The hook runs on the polling worker and must not block.
+    void set_slow_poll_hook(std::chrono::nanoseconds threshold, SlowPollHook hook,
+                            void* context = nullptr) noexcept {
+        const auto count = threshold.count();
+        context_.set_slow_poll(
+            count > 0 ? static_cast<std::uint64_t>(count) : std::uint64_t{0}, hook,
+            context);
+    }
+
+    /// Point-in-time observability snapshot. Safe to call after or between
+    /// block_on calls; concurrent calls while tasks run are also supported.
+    [[nodiscard]] RuntimeMetrics metrics() const {
+        RuntimeMetrics out = context_.metrics_snapshot();
+        if constexpr (requires(const S& s) {
+                          { s.queue_depths() } -> std::convertible_to<std::vector<std::size_t>>;
+                      }) {
+            out.worker_queue_depths = scheduler_.queue_depths();
+            for (std::size_t i = 0;
+                 i < out.worker_queue_depths.size() && i < out.workers.size(); ++i) {
+                out.workers[i].queue_depth = out.worker_queue_depths[i];
+            }
+        }
+        return out;
+    }
+
     /// Stop new foreign submissions while allowing admitted tasks to finish,
     /// including cooperative cleanup spawned from their runtime context. The
     /// next block_on reopens the runtime.
     status<error_code> shutdown() noexcept { return context_.shutdown(); }
 
     template <TaskValue T>
-    [[nodiscard]] auto block_on(task<T> t) -> std::expected<T, error_code> {
+    [[nodiscard]] auto block_on(
+        task<T> t,
+        std::source_location created = std::source_location::current())
+        -> std::expected<T, error_code> {
         if (!t.valid()) {
             return fail(std::errc::state_not_recoverable);
         }
         if (auto started = events_.start(S::background_events); !started) {
             return fail(started.error());
+        }
+        if constexpr (requires(const S& s) { s.worker_count(); }) {
+            context_.set_worker_count(scheduler_.worker_count());
+        } else {
+            context_.set_worker_count(1);
         }
         RunGuard run{context_};
         if (!run.activated()) {
@@ -107,7 +152,7 @@ public:
         }
 
         auto h = t.release();
-        h.promise().bind(&context_, true);
+        h.promise().bind(&context_, true, created);
         h.promise().schedule();
 
         scheduler_.run(context_);
@@ -155,12 +200,15 @@ private:
                           }
                       });
         context_.set_blocking_pool(&blocking_);
+        context_.set_clock(clock_);
+        events_.set_clock(clock_);
     }
 
     S scheduler_{};
     EventLoop events_{};
     RuntimeContext context_{};
     BlockingPool blocking_{};
+    ClockSource* clock_ = &default_clock();
 };
 
 using DefaultRuntime = Runtime<WorkStealingScheduler>;
@@ -168,9 +216,11 @@ using LocalRuntime = Runtime<LocalScheduler>;
 
 /// Default entry point: cooperative work stealing on the detected core count.
 template <TaskValue T>
-[[nodiscard]] auto block_on(task<T> t) -> std::expected<T, error_code> {
+[[nodiscard]] auto block_on(
+    task<T> t, std::source_location created = std::source_location::current())
+    -> std::expected<T, error_code> {
     DefaultRuntime runtime;
-    return runtime.block_on(std::move(t));
+    return runtime.block_on(std::move(t), created);
 }
 
 /// Owning handle to a spawned task. cancel() requests sticky cooperative
@@ -333,7 +383,10 @@ public:
         : service_(std::move(service)) {}
 
     template <TaskValue T>
-    [[nodiscard]] auto spawn(task<T> t) -> expected<JoinHandle<T>, error_code> {
+    [[nodiscard]] auto spawn(
+        task<T> t,
+        std::source_location created = std::source_location::current())
+        -> expected<JoinHandle<T>, error_code> {
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -349,14 +402,17 @@ public:
         auto h = t.release();
         // bind() uses the existing nothrow-allocation/terminate contract. The
         // admission is published before schedule(), so quiescence cannot pass.
-        h.promise().bind(*admitted, true);
+        h.promise().bind(*admitted, true, created);
         service_->finish_admission();
         h.promise().schedule();
         return JoinHandle<T>{h};
     }
 
     template <TaskValue T>
-    [[nodiscard]] auto spawn_detached(task<T> t) -> status<error_code> {
+    [[nodiscard]] auto spawn_detached(
+        task<T> t,
+        std::source_location created = std::source_location::current())
+        -> status<error_code> {
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -366,7 +422,7 @@ public:
             return fail(admitted.error());
         }
         auto h = t.release();
-        h.promise().bind(*admitted, true);
+        h.promise().bind(*admitted, true, created);
         h.promise().control().detached = true;
         service_->finish_admission();
         h.promise().schedule();
@@ -399,7 +455,9 @@ template <Scheduler S>
 /// TLS spawn reports admission failures explicitly rather than returning an
 /// invalid handle that can be mistaken for a successfully admitted task.
 template <TaskValue T>
-[[nodiscard]] auto spawn(task<T> t) -> expected<JoinHandle<T>, error_code> {
+[[nodiscard]] auto spawn(
+    task<T> t, std::source_location created = std::source_location::current())
+    -> expected<JoinHandle<T>, error_code> {
     if (!t_runtime) {
         return fail(std::errc::operation_not_permitted);
     }
@@ -408,14 +466,16 @@ template <TaskValue T>
         return fail(admitted.error());
     }
     auto h = t.release();
-    h.promise().bind(*admitted, true);
+    h.promise().bind(*admitted, true, created);
     t_runtime->finish_admission();
     h.promise().schedule();
     return JoinHandle<T>{h};
 }
 
 template <TaskValue T>
-[[nodiscard]] auto detach(task<T> t) -> status<error_code> {
+[[nodiscard]] auto detach(
+    task<T> t, std::source_location created = std::source_location::current())
+    -> status<error_code> {
     if (!t_runtime) {
         return fail(std::errc::operation_not_permitted);
     }
@@ -424,7 +484,7 @@ template <TaskValue T>
         return fail(admitted.error());
     }
     auto h = t.release();
-    h.promise().bind(*admitted, true);
+    h.promise().bind(*admitted, true, created);
     t_runtime->finish_admission();
     h.promise().control().detached = true;
     h.promise().schedule();
@@ -456,15 +516,29 @@ private:
 
 class SleepAwaitable {
 public:
-    explicit SleepAwaitable(std::uint64_t deadline_ns) noexcept : deadline_(deadline_ns) {
-        cancellation_.ctx = this;
-        cancellation_.fn = [](detail::CancellationNode* node) noexcept {
-            auto* self = static_cast<SleepAwaitable*>(node->ctx);
-            const Waker wake = self->entry_.waker;
-            self->cancelled_ = true;
-            self->retire();
-            wake.wake();
-        };
+    explicit SleepAwaitable(std::chrono::nanoseconds delay) noexcept
+        : delay_ns_(delay.count() > 0 ? static_cast<std::uint64_t>(delay.count())
+                                      : std::uint64_t{0}) {
+        init();
+    }
+
+    /// Absolute deadline in the installed runtime clock's domain.
+    struct DeadlineTag {};
+    SleepAwaitable(std::uint64_t deadline_ns, DeadlineTag) noexcept
+        : absolute_(true), delay_ns_(deadline_ns) {
+        init();
+    }
+
+    /// Absolute steady-clock deadline. Keeps the historical `sleep_until`
+    /// contract on real-time runtimes; a virtual clock treats it as a relative
+    /// delay from the moment the awaiter was created.
+    struct SystemDeadlineTag {};
+    SleepAwaitable(std::uint64_t deadline_ns, std::uint64_t delay_ns,
+                   SystemDeadlineTag) noexcept
+        : system_absolute_(true),
+          delay_ns_(delay_ns),
+          system_deadline_ns_(deadline_ns) {
+        init();
     }
 
     SleepAwaitable(const SleepAwaitable&) = delete;
@@ -475,16 +549,24 @@ public:
     template <typename Promise>
         requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
-        entry_.deadline_ns = deadline_;
-        entry_.waker = h.promise().waker();
         runtime_ = h.promise().runtime();
+        if (absolute_) {
+            entry_.deadline_ns = delay_ns_;
+        } else if (system_absolute_) {
+            entry_.deadline_ns = runtime_->virtual_time()
+                                     ? runtime_->now_ns() + delay_ns_
+                                     : system_deadline_ns_;
+        } else {
+            entry_.deadline_ns = runtime_->now_ns() + delay_ns_;
+        }
+        entry_.waker = h.promise().waker();
         control_ = &h.promise().control();
         if (!h.promise().cancellation_root().arm(cancellation_)) {
             cancelled_ = true;
             return false;
         }
         submitted_ = true;
-        runtime_->events().add_timer(&entry_);
+        runtime_->add_timer(&entry_);
         return true;
     }
 
@@ -503,6 +585,17 @@ public:
     }
 
 private:
+    void init() noexcept {
+        cancellation_.ctx = this;
+        cancellation_.fn = [](detail::CancellationNode* node) noexcept {
+            auto* self = static_cast<SleepAwaitable*>(node->ctx);
+            const Waker wake = self->entry_.waker;
+            self->cancelled_ = true;
+            self->retire();
+            wake.wake();
+        };
+    }
+
     void retire() noexcept {
         if (submitted_) {
             runtime_->events().remove_timer(&entry_);
@@ -510,7 +603,10 @@ private:
         }
     }
 
-    std::uint64_t deadline_;
+    bool absolute_ = false;
+    bool system_absolute_ = false;
+    std::uint64_t delay_ns_;
+    std::uint64_t system_deadline_ns_ = 0;
     TimerEntry entry_{};
     RuntimeContext* runtime_ = nullptr;
     detail::TaskControl* control_ = nullptr;
@@ -520,12 +616,18 @@ private:
 };
 
 [[nodiscard]] inline auto sleep_for(std::chrono::nanoseconds d) noexcept -> SleepAwaitable {
-    return SleepAwaitable{Clock::now_ns() + static_cast<std::uint64_t>(d.count())};
+    return SleepAwaitable{d};
 }
 
 [[nodiscard]] inline auto sleep_until(Clock::time_point tp) noexcept -> SleepAwaitable {
-    return SleepAwaitable{static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count())};
+    const auto target = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            tp.time_since_epoch())
+            .count());
+    const auto now = Clock::now_ns();
+    const std::uint64_t delay =
+        target > now ? target - now : std::uint64_t{0};
+    return SleepAwaitable{target, delay, SleepAwaitable::SystemDeadlineTag{}};
 }
 
 namespace detail {
@@ -613,9 +715,9 @@ auto timeout(std::chrono::nanoseconds d, task<T> inner)
     auto handle = std::move(*spawned);
     st.child = &handle.handle().promise().control();
     st.runtime = t_runtime;
-    st.timer.deadline_ns = Clock::now_ns() + static_cast<std::uint64_t>(d.count());
+    st.timer.deadline_ns = st.runtime->now_ns() + static_cast<std::uint64_t>(d.count());
     st.timer.waker = Waker{&st, &detail::timeout_on_timer<T>};
-    st.runtime->events().add_timer(&st.timer);
+    st.runtime->add_timer(&st.timer);
 
     auto result = co_await detail::TimeoutAwaiter<T>{
         &st, std::move(handle).operator co_await()};
@@ -653,18 +755,27 @@ public:
         : period_ns_(period.count() > 0
                          ? static_cast<std::uint64_t>(period.count())
                          : std::uint64_t{1}),
-          behavior_(behavior),
-          next_ns_(Clock::now_ns() + period_ns_) {}
+          behavior_(behavior) {}
 
     Interval(const Interval&) = delete;
     Interval& operator=(const Interval&) = delete;
 
     [[nodiscard]] auto tick() -> task<status<error_code>> {
-        auto slept = co_await SleepAwaitable{next_ns_};
+        RuntimeContext* runtime = t_runtime;
+        if (runtime == nullptr) {
+            co_return fail(std::errc::operation_not_permitted);
+        }
+        if (!initialized_) {
+            // Resolve lazily so an Interval constructed outside a runtime still
+            // follows the installed runtime clock (including virtual time).
+            next_ns_ = runtime->now_ns() + period_ns_;
+            initialized_ = true;
+        }
+        auto slept = co_await SleepAwaitable{next_ns_, SleepAwaitable::DeadlineTag{}};
         if (!slept) {
             co_return fail(std::move(slept).error());
         }
-        const std::uint64_t now = Clock::now_ns();
+        const std::uint64_t now = runtime->now_ns();
         switch (behavior_) {
         case MissedTickBehavior::burst:
             next_ns_ += period_ns_;
@@ -682,8 +793,8 @@ public:
         co_return {};
     }
 
-    /// Restart the phase from now.
-    void reset() noexcept { next_ns_ = Clock::now_ns() + period_ns_; }
+    /// Restart the phase from the clock's current time at the next tick.
+    void reset() noexcept { initialized_ = false; }
 
     [[nodiscard]] std::chrono::nanoseconds period() const noexcept {
         return std::chrono::nanoseconds{static_cast<std::chrono::nanoseconds::rep>(period_ns_)};
@@ -695,7 +806,8 @@ public:
 private:
     std::uint64_t period_ns_;
     MissedTickBehavior behavior_;
-    std::uint64_t next_ns_;
+    std::uint64_t next_ns_ = 0;
+    bool initialized_ = false;
 };
 
 } // namespace muxio

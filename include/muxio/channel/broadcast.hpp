@@ -15,6 +15,7 @@
 #include <utility>
 
 #include <muxio/channel/error.hpp>
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
@@ -320,6 +321,10 @@ public:
         const bool suspend = state_->begin_receive(
             node_, next_->load(std::memory_order_relaxed));
         node_.registration_in_flight.store(false, std::memory_order_release);
+        if (!suspend && !muxio::detail::poll_budget_consume()) {
+            handle.promise().waker().wake();
+            return true;
+        }
         return suspend;
     }
 

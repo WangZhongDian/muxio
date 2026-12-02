@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/core/waker.hpp>
@@ -257,6 +258,13 @@ public:
         // Callback/completion/destruction fences this registration tail. LAST
         // node access: after this store a different worker may destroy it.
         node->registration_in_flight.store(false, std::memory_order_release);
+        if (!suspend && !muxio::detail::poll_budget_consume()) {
+            // The resource is already acquired. Keep it, but return to the
+            // scheduler behind other runnable work instead of letting an
+            // always-ready loop monopolize this worker.
+            h.promise().waker().wake();
+            return true;
+        }
         return suspend;
     }
 

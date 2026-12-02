@@ -8,6 +8,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <source_location>
 #include <utility>
 #include <vector>
 
@@ -43,14 +44,16 @@ public:
 
     /// Admit one child. Returns the runtime admission error when the runtime is
     /// unavailable, shutting down, or this set was already closed.
-    [[nodiscard]] status<error_code> spawn(task<T> child) {
+    [[nodiscard]] status<error_code> spawn(
+        task<T> child,
+        std::source_location created = std::source_location::current()) {
         {
             std::lock_guard lock{state_->mutex};
             if (state_->closed) {
                 return fail(std::errc::operation_canceled);
             }
         }
-        auto spawned = muxio::spawn(std::move(child));
+        auto spawned = muxio::spawn(std::move(child), created);
         if (!spawned) {
             return fail(spawned.error());
         }

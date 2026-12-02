@@ -1,0 +1,162 @@
+# I/O 后端与平台移植
+
+Muxio 的 socket 上层签名不出现任何后端类型。选择发生在编译期，由 `io/backend/driver.hpp` 完成。
+
+## 选择链
+
+```cpp
+#if defined(MUXIO_IO_BACKEND_KQUEUE)
+#  define MUXIO_IO_REGISTRATIONS 1
+#  include <muxio/io/backend/kqueue/driver.hpp>
+#elif defined(__linux__)
+#  if defined(MUXIO_IO_BACKEND_URING)
+#    define MUXIO_IO_URING 1
+#    include <muxio/io/backend/uring/driver.hpp>
+#  else
+#    define MUXIO_IO_REGISTRATIONS 1
+#    include <muxio/io/backend/epoll/driver.hpp>
+#  endif
+#elif defined(__APPLE__) || ... 
+#  define MUXIO_IO_REGISTRATIONS 1
+#  include <muxio/io/backend/kqueue/driver.hpp>
+#elif defined(_WIN32)
+#  include <muxio/io/backend/iocp/driver.hpp>
+#else
+#  error "Muxio has no I/O driver for this platform"
+#endif
+```
+
+相关宏：
+
+| 宏 | 含义 |
+| --- | --- |
+| `MUXIO_HAS_IO_DRIVER` | 该平台有驱动 |
+| `MUXIO_IO_REGISTRATIONS` | 使用持久注册（epoll/kqueue） |
+| `MUXIO_IO_COMMANDS` | 注册变更需要命令队列 + 确认 |
+| `MUXIO_IO_EPOLL` / `MUXIO_IO_KQUEUE` / `MUXIO_IO_URING` / `MUXIO_IO_IOCP` | 具体后端 |
+
+`MUXIO_IO_BACKEND_URING` 由用户显式定义（xmake 的 `--io_driver=uring` 自动加）。不要在业务头里判断后端；只允许 `driver.hpp` 与 `pal/` 知道。
+
+## 两种完成模型
+
+### 就绪（epoll / kqueue）
+
+```text
+描述符生命周期开始
+  └─ add(registration, fd)      // 一次，读写兴趣常驻
+       ├─ read 等待: 先非阻塞 read()
+       │    ├─ 成功 -> 立即返回
+       │    └─ EAGAIN -> 存 read_waker，arm
+       └─ write 等待: 同理
+就绪事件 -> 唤醒对应方向的 waker -> 协程重试 syscall
+描述符关闭 -> remove(registration)
+```
+
+`IoRegistration` 内嵌在 socket 的共享状态里，不在每个操作的协程帧里：
+
+- `read_waker` / `write_waker` 两个槽，读写独立，支持全双工。
+- `arm()` 返回 `IoArm`：
+  - `suspended`：已挂起，等待就绪。
+  - `retry`：就绪已锁存，调用者应直接重试 syscall，不要挂起。
+  - `busy`：同一方向已有在途操作 → 上层返回 `operation_in_progress`。
+  - `closed`：描述符已关闭。
+- 稳态读写**不产生** `epoll_ctl`。取消时回滚 arm 并唤醒，不留下第二个等待者。
+
+kqueue 的过滤器变更可以从任意线程提交，因此不需要命令确认；epoll 的 `EPOLL_CTL_ADD` 需要 reactor 串行化，所以有 `MUXIO_IO_COMMANDS`。
+
+### 完成（io_uring / IOCP）
+
+```text
+每个操作:
+  submit(request, prep_sqe) 或 ReadFile/WriteFile(overlapped)
+       ├─ 发布 waker 到 request
+       └─ 标记 in-flight
+完成事件:
+  CQE / GetQueuedCompletionStatus
+       └─ 先发布结果，再唤醒（或唤醒后再发布，二者必须有序）
+取消:
+  提交 ASYNC_CANCEL / CancelIoEx
+       └─ 等内核确认完成后，帧才允许回收
+```
+
+- 一个操作一个请求，可以同时在途多个。
+- 请求对象必须活到内核完成；取消时不能提前释放缓冲区。
+- 完成路径必须先建立“结果可见 → 唤醒”的 happens-before，否则协程可能读到旧结果。
+- 取消的等待是**真正的内核完成**，不是“请求已提交”。
+
+## 事件循环的职责
+
+`EventLoop` 是驱动和定时器的唯一所有者：
+
+- `open()` 在第一次 `start()` 时调用（Locale 模式下也在首次 poll 前）。
+- `add` / `remove` / `wait` / `notify` / `detach_all` 构成驱动契约。
+- `ReactorScope` 标记当前线程是否就是 reactor。
+- 外部线程不能直接操作驱动；通过 MPSC 命令节点 + eventfd 唤醒。
+- `stop()` 先停止接受新命令，再 detach 所有注册，最后 join reactor 线程。
+
+删除注册是唯一可能阻塞的注册操作：必须等 reactor 处理完 add，避免描述符释放后驱动仍引用节点。
+
+## PAL 边界
+
+`pal/` 负责：
+
+- socket/handle 的创建、关闭、所有权。
+- 地址转换（`sockaddr` ↔ `Endpoint`）。
+- socket 选项（`SO_*`、`IPV6_V6ONLY`、`TCP_*`、`SO_REUSEPORT`）。
+- 文件打开/native 完成路径。
+- 平台错误码到 `std::error_code` 的映射。
+
+上层 `io/net/*.hpp` 只调用 `pal::`，不出现 `#ifdef _WIN32`。新增平台时优先补 `pal/<platform>/`，而不是在业务代码里加分支。
+
+## 平台映射
+
+| 平台 | 网络 | 文件 |
+| --- | --- | --- |
+| Linux epoll | 持久就绪注册 | `spawn_blocking` 回退 |
+| Linux io_uring | 每操作 SQE/CQE | 原生 `OPENAT/READ/WRITE/FSYNC` |
+| macOS / BSD | kqueue 持久过滤器 | `spawn_blocking` 回退 |
+| Windows | IOCP + Winsock2 | overlapped `ReadFile` / `WriteFile` |
+
+Unix 域套接字仅 POSIX；`process` 仅 Linux（pidfd）。
+
+## 新增一个后端
+
+按这个顺序做，可以减少返工：
+
+1. **确定模型**：就绪还是完成？决定 `MUXIO_IO_REGISTRATIONS` / `MUXIO_IO_COMMANDS`。
+2. **实现驱动契约**：`open`、`add`、`remove`、`wait`、`notify`、`detach_all`，以及关闭时的排空。
+3. **定义 socket 状态**：每个描述符的注册/请求对象必须活到描述符关闭或内核完成。
+4. **接入选择链**：在 `driver.hpp` 加宏分支，保证上层签名不变。
+5. **补 PAL**：地址、选项、句柄转换、错误映射。
+6. **契约测试**：
+   - 连接/接受/读写/关闭。
+   - 同一方向并发操作。
+   - 取消与关闭竞态。
+   - 部分读写与 `EAGAIN`/`WSAEWOULDBLOCK`。
+   - 描述符在操作中途关闭。
+7. **跨后端跑同一套测试**：`tcp_io`、`net_stack`、`async_dns`、`codecs`。
+8. **更新文档**：本页、[网络编程](/guide/networking) 与构建矩阵。
+
+## 常见错误
+
+| 错误 | 后果 |
+| --- | --- |
+| 每次读写都 `epoll_ctl` | 稳态多一次系统调用，违反性能红线 |
+| 同一方向注册两个 waker | 丢失唤醒或双重唤醒 |
+| 取消时提前释放请求/缓冲区 | 内核写已释放内存（UAF） |
+| 完成事件后忘记清除 in-flight | 下一个请求被误判为 `busy` |
+| 在 `wait()` 里调用用户回调 | 阻塞 reactor，定时器与 I/O 全部停摆 |
+| 关闭描述符后仍保留注册 | 驱动引用悬垂节点 |
+| 假设 `read` 一次读满 | 短读导致协议错位 |
+| 在 Local 上使用后台 reactor 的等待假设 | 死锁；Local 是 inline poll |
+
+## 验证矩阵
+
+| 后端 | 本地 | CI / 远程 |
+| --- | --- | --- |
+| epoll | `xmake f --io_driver=epoll && xmake test -j1` | Linux 默认 |
+| io_uring | `xmake f --io_driver=uring && xmake test -j1` | Linux，含 `io_uring_test` |
+| kqueue | `xmake run kqueue_driver_test`（libkqueue provider） | macOS/BSD runner |
+| IOCP | `xmake service --connect --host=windows` + `xmake test -j1` | Windows 远程构建 |
+
+后端相关的改动至少要在**两个模型**上验证：一个就绪后端、一个完成后端。只在 epoll 上通过的取消逻辑，很可能在 io_uring 上泄漏请求。

@@ -29,6 +29,13 @@ backends:
 xmake run example_async_fs
 ```
 
+`example_observability.cpp` installs a `ManualClock` to run leases, retries and
+timeouts in virtual time, then prints `RuntimeMetrics` and slow-poll counters:
+
+```sh
+xmake run example_observability
+```
+
 `example_tcp_echo`, `example_echo_chain` and `example_udp_echo` use only the
 portable public network API and build on Linux, macOS and Windows.
 `example_network_stack` uses Unix-domain sockets and is POSIX-only. The TCP
@@ -94,6 +101,7 @@ the server handler runs one chain per echo round inside its framing loop.
 | `example_network_stack.cpp` | Blocking offload, UDP, Unix sockets, DNS, and `Framed` codecs |
 | `example_udp_echo.cpp` | A self-contained UDP client/server exchange with peer addresses |
 | `example_async_fs.cpp` | Concurrent async file writes/reads with a heartbeat task showing the reactor stays responsive |
+| `example_observability.cpp` | Virtual-time simulation with `RuntimeMetrics`, slow-poll detection and a cooperative budget |
 
 ## Examples versus tests
 

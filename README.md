@@ -3,6 +3,24 @@
 Dependency-free, header-only C++23 asynchronous runtime built on stackless
 coroutines. Intrusive scheduling keeps task wakeups allocation-free.
 
+## Documentation
+
+The documentation site lives in [`docs/`](docs/) and is built with VitePress:
+
+```sh
+pnpm install
+pnpm docs:dev      # local preview
+pnpm docs:build    # static output in docs/.vitepress/dist
+```
+
+- [User guide](docs/guide/index.md) — installation, runtime model, tasks,
+  error handling, cancellation, channels, networking and system services.
+- [Contributor guide](docs/contributing/index.md) — architecture, build and
+  test matrix, coding rules, task internals and I/O backend porting.
+
+The guides are currently written in Chinese; the code, API names and build
+commands are language-neutral.
+
 ## Scheduler architecture
 
 `Runtime<Scheduler>` owns task lifetime and event services. The scheduler policy
@@ -604,13 +622,78 @@ xmake test -j1
 xmake service --disconnect
 ```
 
+## Observability and deterministic time
+
+Every runtime samples its own workers with cache-line-padded counters, so the
+poll path never contends on a shared metrics cache line. `Runtime::metrics()`
+returns a point-in-time `RuntimeMetrics` snapshot with task counts, per-worker
+queue depths, steal/external-injection counts, poll time totals and maximums,
+cooperative-budget yields and slow polls:
+
+```cpp
+muxio::LocalRuntime runtime;
+auto result = runtime.block_on(work());
+const auto metrics = runtime.metrics();
+std::printf("tasks=%llu pops=%llu max poll=%llu ns\n",
+            metrics.tasks_spawned, metrics.polls,
+            metrics.poll_time_ns_max);
+```
+
+A slow-poll hook runs on the worker without allocating when a single poll
+exceeds the threshold:
+
+```cpp
+runtime.set_slow_poll_hook(std::chrono::milliseconds{1},
+                           [](void*, const muxio::SlowPollInfo& info) noexcept {
+                               log_slow_poll(info.worker, info.elapsed_ns);
+                           });
+```
+
+Cheap, always-ready `co_await` paths (an uncontended mutex, a queued channel
+message, an already-cancelled token, `cancellation_point()`) draw from a
+128-unit per-poll cooperative budget. When the budget is exhausted the task
+keeps the resource or message it acquired, wakes itself and re-enters the
+scheduler behind other runnable work, so a fast-path loop cannot starve its
+peers. `RuntimeMetrics::budget_yields` reports how often this happened.
+
+Compile with `-DMUXIO_DIAGNOSTICS=1` to record a `std::source_location` creation
+point for every `spawn`/`block_on` and the current await point, and to export a
+snapshot of live tasks (define this macro consistently for every translation
+unit that includes Muxio):
+
+```cpp
+for (const auto& task : muxio::diagnostics::live_tasks()) {
+    std::printf("#%llu created %s:%u, awaiting %s:%u\n", task.id,
+                task.created.file_name(), task.created.line(),
+                task.awaited.file_name(), task.awaited.line());
+}
+```
+
+`muxio::ManualClock` turns a runtime into a deterministic simulator. Time only
+moves when the executor has no runnable work and a timer is armed, so timeouts,
+retries and lease renewals resolve in insertion order without wall-clock waits:
+
+```cpp
+muxio::ManualClock clock;
+muxio::LocalRuntime runtime;
+runtime.set_clock(clock);
+auto result = runtime.block_on(retry_with_backoff());
+// clock.now_ns() is now exactly the sum of the backoff deadlines.
+```
+
+`Clock::now_ns()` and the other static `Clock` helpers remain real-time even
+when a runtime uses `ManualClock`, so benchmarks and latency measurements are
+unaffected. Virtual time covers timers and sleep awaiters; descriptor I/O and
+blocking-pool jobs still complete in real time.
+
 ## Layout
 
 ```text
 include/muxio/
   core/     error, clock, waker, Runnable, concepts
   detail/   thread-local coroutine frame and TaskControl pool
-  runtime/  RuntimeContext, execution context, EventLoop, BlockingPool
+  runtime/  RuntimeContext, execution context, EventLoop, BlockingPool,
+            RuntimeMetrics and opt-in task diagnostics
   sched/    LocalScheduler, WorkStealingScheduler, queues, timers
   coro/     task, flows, combinators (when_all/try_join/when_any/select), JoinSet
   api/      Runtime, block_on, spawn, spawn_blocking, timers, timeout, Interval
@@ -623,7 +706,8 @@ include/muxio/
   sync/     cancellation-aware synchronization primitives and cancellation tokens
 test/       scheduler, coroutine, structured concurrency, channels, blocking pool,
             networking, DNS, codecs, filesystem, signals, processes, io_uring,
-            kqueue driver harness, lifecycle and TCP tests
+            kqueue driver harness, lifecycle, TCP, cooperative budget, metrics,
+            diagnostics and virtual-time tests
 bench/      bounded coroutine scheduling, error-chain and I/O benchmarks
 ```
 
@@ -727,7 +811,8 @@ four-worker), lifecycle, TCP cases, the blocking pool (parallelism cap,
 keep-alive recycling, abandoned jobs), multi-family networking (IPv6,
 dual-stack, UDP, Unix stream/datagram, socket options, vectored I/O), async DNS,
 codecs, `io_uring` batching/cancel/link-timeout, async filesystem, signal
-streams and pidfd processes, with ASan/UBSan variants. Windows runs the same
+streams and pidfd processes, cooperative budget, runtime metrics, diagnostics
+and deterministic virtual time, with ASan/UBSan variants. Windows runs the same
 suite minus the Linux-only signal/process/io_uring cases, and the kqueue driver
 has a standalone harness for a provider such as libkqueue. Optional ThreadSanitizer
 synchronization tests are enabled at configure time:

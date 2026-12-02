@@ -9,11 +9,13 @@
 #include <exception>
 #include <new>
 #include <optional>
+#include <source_location>
 #include <thread>
 #include <type_traits>
 #include <variant>
 #include <utility>
 
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/core/config.hpp>
 #include <muxio/core/error.hpp>
@@ -21,6 +23,7 @@
 #include <muxio/core/waker.hpp>
 #include <muxio/detail/frame_pool.hpp>
 #include <muxio/runtime/context.hpp>
+#include <muxio/runtime/diagnostics.hpp>
 
 namespace muxio {
 
@@ -100,6 +103,8 @@ struct TaskControl : Runnable, CancellationState {
     std::atomic<bool> root_done{false};
     bool detached = false;
     bool tracked = false;
+    detail::PollBudget budget{};
+    detail::TaskDiagnostics diagnostics{};
 
     TaskControl() noexcept { run_fn_ = &run; }
 
@@ -224,6 +229,7 @@ struct TaskControl : Runnable, CancellationState {
         bool reclaim = false;
         acquire();
         finish_task();
+        diagnostics.unregister_task();
         state.fetch_or(completed_bit, std::memory_order_release);
         notify_completion();
         reclaim = detached || (state.load(std::memory_order_relaxed) & orphaned_bit) != 0;
@@ -238,6 +244,9 @@ struct TaskControl : Runnable, CancellationState {
 
     void execute() noexcept {
         state.fetch_xor(scheduled_bit | running_bit, std::memory_order_acq_rel);
+        fair_.store(false, std::memory_order_relaxed);
+        budget.reset();
+        detail::PollBudgetScope budget_scope{budget};
         if ((state.load(std::memory_order_acquire) & abort_bit) != 0) {
             finish_aborted();
             return;
@@ -254,8 +263,14 @@ struct TaskControl : Runnable, CancellationState {
             return;
         }
         const auto reasons = state.fetch_and(~resume_bit, std::memory_order_acq_rel);
+        RuntimeContext* context = runtime;
         if ((reasons & resume_bit) != 0) {
             current.resume();
+        }
+        if (budget.exhausted) {
+            context->record_budget_yield();
+            // Re-queue behind other work instead of reusing the LIFO slot.
+            fair_.store(true, std::memory_order_relaxed);
         }
         // No frame access after resume: nested awaits transfer symmetrically.
         if ((state.load(std::memory_order_acquire) & abort_bit) != 0) {
@@ -266,7 +281,6 @@ struct TaskControl : Runnable, CancellationState {
             finish_completed();
             return;
         }
-        RuntimeContext* context = runtime;
         const auto previous = state.fetch_and(~running_bit, std::memory_order_acq_rel);
         // The queued/running state retains the control. No member access after
         // publishing the next poll, which may complete and reclaim this object.
@@ -341,7 +355,8 @@ struct TaskPromiseBase : TaskResultStorage<T> {
         return task<T>{Handle::from_promise(*static_cast<Derived*>(this))};
     }
 
-    void bind(RuntimeContext* runtime, bool tracked) noexcept {
+    void bind(RuntimeContext* runtime, bool tracked,
+              std::source_location created = std::source_location::current()) noexcept {
         auto* frame = Handle::from_promise(*static_cast<Derived*>(this)).address();
         control_ = new (static_cast<void*>(static_cast<char*>(frame) - control_prefix))
             TaskControl{};
@@ -349,6 +364,7 @@ struct TaskPromiseBase : TaskResultStorage<T> {
         control_->root = Handle::from_promise(*static_cast<Derived*>(this));
         control_->current = control_->root;
         control_->tracked = tracked;
+        control_->diagnostics.register_task(created);
         if (tracked) {
             runtime->add_task();
         }
@@ -373,6 +389,20 @@ struct TaskPromiseBase : TaskResultStorage<T> {
     }
 
     std::suspend_always initial_suspend() noexcept { return {}; }
+
+#if defined(MUXIO_DIAGNOSTICS)
+    /// Diagnostic builds record the await site before the awaiter runs. The
+    /// awaiter is forwarded unchanged: no wrapper, no extra suspension.
+    template <typename Awaiter>
+    decltype(auto) await_transform(
+        Awaiter&& awaiter,
+        std::source_location location = std::source_location::current()) noexcept {
+        if (control_ != nullptr) {
+            control_->diagnostics.update_awaited(location);
+        }
+        return std::forward<Awaiter>(awaiter);
+    }
+#endif
 
     struct FinalAwaiter {
         [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -477,6 +507,12 @@ public:
     template <PromiseWithCancellation Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
         control_ = &h.promise().control();
+        if (!detail::poll_budget_consume()) {
+            // A cancellation point normally resumes inline; count it so a tight
+            // loop cannot bypass the cooperative budget.
+            h.promise().waker().wake();
+            return true;
+        }
         return false;
     }
     [[nodiscard]] status<error_code> await_resume() const noexcept {
@@ -528,6 +564,10 @@ public:
     template <PromiseWithCancellation Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
         control_ = &h.promise().control();
+        if (!detail::poll_budget_consume()) {
+            h.promise().waker().wake();
+            return true;
+        }
         return false;
     }
     [[nodiscard]] CancellationShield await_resume() const noexcept {

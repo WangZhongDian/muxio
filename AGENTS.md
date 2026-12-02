@@ -129,6 +129,21 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   the blocking `waitpid` path is only a fallback when pidfd is unavailable.
   Child stdio uses `io::Fd`; do not use regular-file offsets on pipes.
 
+### Scheduling, observability and virtual time
+- Cheap always-ready await paths (uncontended locks, queued channel messages,
+  cancelled tokens, `cancellation_point()`) must call
+  `detail::poll_budget_consume()`. On failure keep the acquired resource, set
+  `Runnable::fair_`, wake the task and suspend; never spin in a fast path.
+- `RuntimeMetrics` uses one cache-line slot per worker with a single writer.
+  Do not replace it with contended global counters on the poll path.
+- Task diagnostics are compile-time (`MUXIO_DIAGNOSTICS`); registry locks must
+  not appear in ordinary builds.
+- Timers and sleep awaiters must read the runtime clock
+  (`RuntimeContext::now_ns()` / `EventLoop`'s installed `ClockSource`), not the
+  static real-time `Clock`. Static `Clock` stays wall-clock for benchmarks.
+  Virtual time may only advance when the executor has no runnable work and no
+  poll is in flight.
+
 ### Process and signal safety
 - Never send session-wide signals from background or orphaned shells: no
   `kill -1`, `kill 0`, `kill -INT $PPID`, or broad `pkill -f` patterns. An

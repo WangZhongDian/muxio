@@ -15,6 +15,7 @@ local examples = {
     "structured_concurrency",
     "channels",
     "async_fs",
+    "observability",
 }
 
 for _, name in ipairs(examples) do

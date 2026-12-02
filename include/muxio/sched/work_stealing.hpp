@@ -47,10 +47,24 @@ public:
 
     [[nodiscard]] std::size_t worker_count() const noexcept { return worker_count_; }
 
+    /// Approximate depth of each worker's local deque for RuntimeMetrics.
+    [[nodiscard]] std::vector<std::size_t> queue_depths() const {
+        std::vector<std::size_t> depths;
+        depths.reserve(worker_count_);
+        for (const auto& worker : workers_) {
+            depths.push_back(worker->queue.size());
+        }
+        return depths;
+    }
+
     void schedule(Runnable* r) noexcept {
         // Account before publication: a thief may consume the node immediately.
         ready_.fetch_add(1, std::memory_order_release);
-        if (t_scheduler == this && t_worker_index < worker_count_) {
+        // A cooperative-budget re-entry must not reuse the LIFO slot: push it
+        // through the shared injection lane so peers and older local work run
+        // first. exchange() clears the flag before the node is visible again.
+        const bool fair = r->fair_.exchange(false, std::memory_order_relaxed);
+        if (!fair && t_scheduler == this && t_worker_index < worker_count_) {
             Worker& worker = *workers_[t_worker_index];
             if (worker.lifo_slot == nullptr) {
                 worker.lifo_slot = r;
@@ -135,6 +149,7 @@ private:
         if (turn == 0) {
             r = runtime_->next_external();
             if (r != nullptr) {
+                runtime_->record_external_run();
                 return take(r);
             }
             if ((r = injection_.pop()) != nullptr) {
@@ -142,6 +157,7 @@ private:
             }
         } else if (turn == 8) {
             if ((r = worker.queue.steal()) != nullptr) {
+                runtime_->record_steal();
                 return take(r);
             }
         }
@@ -149,6 +165,7 @@ private:
             return take(r);
         }
         if ((r = runtime_->next_external()) != nullptr) {
+            runtime_->record_external_run();
             return take(r);
         }
         if ((r = injection_.pop()) != nullptr) {
@@ -157,6 +174,7 @@ private:
         for (std::size_t offset = 1; r == nullptr && offset < worker_count_; ++offset) {
             const std::size_t victim = (index + offset) % worker_count_;
             if ((r = workers_[victim]->queue.steal()) != nullptr) {
+                runtime_->record_steal();
                 return take(r);
             }
         }
@@ -184,8 +202,29 @@ private:
                 break;
             }
             if (Runnable* r = next(index); r != nullptr) {
+                running_.fetch_add(1, std::memory_order_acq_rel);
                 runtime_->execute(r);
+                running_.fetch_sub(1, std::memory_order_acq_rel);
                 continue;
+            }
+            // Virtual time advances only while the whole executor is idle: no
+            // queued runnable and no poll in flight anywhere. The try-lock keeps
+            // exactly one worker as clock driver while the others park; the
+            // re-check under the lock prevents a driver that lost the race from
+            // skipping past tasks woken by an earlier deadline.
+            if (runtime_->virtual_time() &&
+                ready_.load(std::memory_order_acquire) == 0 &&
+                running_.load(std::memory_order_acquire) == 0 &&
+                !virtual_lock_.test_and_set(std::memory_order_acquire)) {
+                bool advanced = false;
+                if (ready_.load(std::memory_order_acquire) == 0 &&
+                    running_.load(std::memory_order_acquire) == 0) {
+                    advanced = runtime_->events().advance_virtual_time();
+                }
+                virtual_lock_.clear(std::memory_order_release);
+                if (advanced) {
+                    continue;
+                }
             }
             if (ready_.load(std::memory_order_acquire) != 0) {
                 // A producer is publishing, or another consumer won a race.
@@ -296,6 +335,8 @@ private:
     std::atomic<bool> session_active_{false};
     std::atomic<bool> shutdown_{false};
     std::atomic<std::uint32_t> wake_epoch_{0};
+    std::atomic<std::size_t> running_{0};
+    std::atomic_flag virtual_lock_ = ATOMIC_FLAG_INIT;
 };
 
 } // namespace muxio

@@ -36,6 +36,14 @@ public:
 
     [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
 
+    [[nodiscard]] std::size_t size() const noexcept {
+        std::size_t count = 0;
+        for (Runnable* r = head_; r != nullptr; r = r->next_.load(std::memory_order_relaxed)) {
+            ++count;
+        }
+        return count;
+    }
+
 private:
     Runnable* head_ = nullptr;
     Runnable* tail_ = nullptr;
@@ -172,6 +180,13 @@ public:
             return nullptr;
         }
         return r;
+    }
+
+    /// Approximate depth for metrics; only the owner mutates either index.
+    [[nodiscard]] std::size_t size() const noexcept {
+        const std::size_t bottom = bottom_.load(std::memory_order_acquire);
+        const std::size_t top = top_.load(std::memory_order_acquire);
+        return bottom > top ? bottom - top : 0;
     }
 
 private:

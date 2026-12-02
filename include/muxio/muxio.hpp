@@ -5,11 +5,14 @@
 #include <muxio/core/waker.hpp>
 #include <muxio/core/clock.hpp>
 #include <muxio/core/runnable.hpp>
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/sched/timer.hpp>
 #include <muxio/sched/local.hpp>
 #include <muxio/sched/work_stealing.hpp>
 #include <muxio/runtime/context.hpp>
+#include <muxio/runtime/metrics.hpp>
+#include <muxio/runtime/diagnostics.hpp>
 #include <muxio/runtime/blocking_pool.hpp>
 #include <muxio/runtime/event_loop.hpp>
 #include <muxio/coro/task.hpp>

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 
 #include <muxio/core/clock.hpp>
@@ -22,6 +23,13 @@ public:
     EventLoop(const EventLoop&) = delete;
     EventLoop& operator=(const EventLoop&) = delete;
     ~EventLoop() { stop(); }
+
+    /// Timers are compared against the runtime's installable time source.
+    void set_clock(ClockSource* clock) noexcept {
+        clock_ = clock != nullptr ? clock : &default_clock();
+    }
+    [[nodiscard]] ClockSource& clock() const noexcept { return *clock_; }
+    [[nodiscard]] bool virtual_time() const noexcept { return clock_->virtual_time(); }
 
     void add_timer(TimerEntry* entry) noexcept {
         timers_.push(entry);
@@ -128,17 +136,57 @@ public:
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(0);
         process_commands();
-        timers_.fire_expired(Clock::now_ns());
+        timers_.fire_expired(clock_->now_ns());
         return record_result(result);
 #else
-        timers_.fire_expired(Clock::now_ns());
+        timers_.fire_expired(clock_->now_ns());
         return {};
 #endif
     }
 
     [[nodiscard]] status<error_code> wait_inline() noexcept {
         ReactorScope scope;
-        return poll();
+        if (!clock_->virtual_time()) {
+            return poll();
+        }
+        // Virtual time: collect already-ready completions, then move the clock
+        // to the next armed deadline if one exists. If no timer is pending the
+        // runtime is waiting for real I/O, so fall back to a blocking poll.
+        process_commands();
+#if defined(MUXIO_HAS_IO_DRIVER)
+        const auto result = driver_.wait(0);
+        process_commands();
+        timers_.fire_expired(clock_->now_ns());
+        if (!result) {
+            return record_result(result);
+        }
+#endif
+        if (!advance_virtual_time()) {
+            return poll();
+        }
+        return {};
+    }
+
+    /// Advance a virtual clock to its earliest pending deadline and fire every
+    /// timer that became due. Returns false when no timer is pending. Called by
+    /// the executor only when it has no runnable work left, which is what keeps
+    /// the simulation deterministic.
+    bool advance_virtual_time() noexcept {
+        if (!clock_->virtual_time()) {
+            return false;
+        }
+        const std::uint64_t next = timers_.next_deadline_ns();
+        if (next == UINT64_MAX) {
+            return false;
+        }
+        std::lock_guard lock{virtual_mutex_};
+        const std::uint64_t deadline = timers_.next_deadline_ns();
+        if (deadline == UINT64_MAX) {
+            return false;
+        }
+        clock_->advance_to(deadline);
+        timers_.fire_expired(clock_->now_ns());
+        return true;
     }
 
     /// Shared eventfd wake for foreign scheduler publications. The runnable is
@@ -206,11 +254,15 @@ private:
 
     [[nodiscard]] status<error_code> poll() noexcept {
         process_commands();
-        const std::uint64_t now = Clock::now_ns();
+        const std::uint64_t now = clock_->now_ns();
         int timeout_ms = -1;
         const std::uint64_t next = timers_.next_deadline_ns();
         if (next != UINT64_MAX) {
-            if (next <= now) {
+            if (clock_->virtual_time()) {
+                // The executor is the only clock driver; the reactor must not
+                // block on a deadline expressed in virtual time.
+                timeout_ms = 1;
+            } else if (next <= now) {
                 timeout_ms = 0;
             } else {
                 const std::uint64_t ns = next - now;
@@ -222,13 +274,18 @@ private:
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(timeout_ms);
         process_commands();
-        timers_.fire_expired(Clock::now_ns());
+        timers_.fire_expired(clock_->now_ns());
         return record_result(result);
 #else
         if (timeout_ms < 0) {
             timeout_ms = 1;
         }
-        Clock::sleep_until_ns(now + static_cast<std::uint64_t>(timeout_ms) * 1'000'000);
+        if (clock_->virtual_time()) {
+            Clock::sleep_until_ns(Clock::now_ns() +
+                                  static_cast<std::uint64_t>(timeout_ms) * 1'000'000);
+        } else {
+            clock_->sleep_until_ns(now + static_cast<std::uint64_t>(timeout_ms) * 1'000'000);
+        }
         return {};
 #endif
     }
@@ -242,6 +299,8 @@ private:
     }
 
     TimerShards timers_{};
+    ClockSource* clock_ = &default_clock();
+    std::mutex virtual_mutex_{};
 #if defined(MUXIO_HAS_IO_DRIVER)
     backend_driver driver_{};
 #endif

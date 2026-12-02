@@ -1,15 +1,18 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 
+#include <muxio/core/clock.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/core/runnable.hpp>
 #include <muxio/runtime/event_loop.hpp>
 #include <muxio/runtime/execution_context.hpp>
+#include <muxio/runtime/metrics.hpp>
 #include <muxio/sched/queue.hpp>
 
 namespace muxio {
@@ -143,6 +146,26 @@ public:
     void set_blocking_pool(BlockingPool* pool) noexcept { blocking_pool_ = pool; }
     [[nodiscard]] BlockingPool* blocking_pool() const noexcept { return blocking_pool_; }
 
+    /// Timers and sleep awaiters read the runtime's time source. Installing a
+    /// ManualClock before the first block_on enables deterministic virtual time.
+    void set_clock(ClockSource* clock) noexcept {
+        clock_ = clock != nullptr ? clock : &default_clock();
+    }
+    [[nodiscard]] ClockSource& clock() const noexcept { return *clock_; }
+    [[nodiscard]] std::uint64_t now_ns() const noexcept { return clock_->now_ns(); }
+    [[nodiscard]] bool virtual_time() const noexcept { return clock_->virtual_time(); }
+
+    void set_worker_count(std::size_t count) noexcept { metrics_.set_worker_count(count); }
+    [[nodiscard]] detail::RuntimeMetricsState& metrics() noexcept { return metrics_; }
+    [[nodiscard]] const detail::RuntimeMetricsState& metrics() const noexcept {
+        return metrics_;
+    }
+
+    void set_slow_poll(std::uint64_t threshold_ns, SlowPollHook hook,
+                       void* context) noexcept {
+        metrics_.set_slow_poll(threshold_ns, hook, context);
+    }
+
     [[nodiscard]] const std::shared_ptr<detail::RuntimeService>& service() const noexcept {
         return service_;
     }
@@ -191,7 +214,22 @@ public:
         // active count is the only thing preventing a premature drain. Keep the
         // service alive because a detached control may be reclaimed in run().
         auto keep_alive = service_;
+        const auto begin = std::chrono::steady_clock::now();
         r->run();
+        const auto elapsed_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - begin)
+                .count());
+        const std::size_t worker = t_worker_index;
+        metrics_.record_poll(worker, elapsed_ns);
+        if (metrics_.slow_poll_threshold_ns != 0 &&
+            elapsed_ns > metrics_.slow_poll_threshold_ns) {
+            metrics_.record_slow_poll(worker);
+            if (metrics_.slow_poll_hook != nullptr) {
+                const SlowPollInfo info{elapsed_ns, worker};
+                metrics_.slow_poll_hook(metrics_.slow_poll_context, info);
+            }
+        }
         if (pending_runnables_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             // Retiring the last queued control can enable quiescence without a
             // scheduler publication. Wake once on that edge, not per completion.
@@ -199,7 +237,18 @@ public:
         }
     }
 
-    void add_task() noexcept { active_tasks_.fetch_add(1, std::memory_order_relaxed); }
+    void record_budget_yield() noexcept {
+        metrics_.record_budget_yield(t_worker_index);
+    }
+
+    void record_steal() noexcept { metrics_.record_steal(t_worker_index); }
+
+    void record_external_run() noexcept { metrics_.record_external_run(t_worker_index); }
+
+    void add_task() noexcept {
+        tasks_spawned_.fetch_add(1, std::memory_order_relaxed);
+        active_tasks_.fetch_add(1, std::memory_order_relaxed);
+    }
 
     void finish_admission() noexcept {
         service_->finish_admission();
@@ -210,6 +259,7 @@ public:
     }
 
     void finish_task() noexcept {
+        tasks_completed_.fetch_add(1, std::memory_order_relaxed);
         active_tasks_.fetch_sub(1, std::memory_order_acq_rel);
         // execute() observes the corresponding last-runnable edge and performs
         // the final wake after both counters have been updated.
@@ -227,7 +277,30 @@ public:
         return active_tasks_.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] std::size_t ready_runnables() const noexcept {
+        return pending_runnables_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] RuntimeMetrics metrics_snapshot() const noexcept {
+        RuntimeMetrics out = metrics_.snapshot();
+        out.tasks_spawned = tasks_spawned_.load(std::memory_order_relaxed);
+        out.tasks_completed = tasks_completed_.load(std::memory_order_relaxed);
+        out.active_tasks = active_tasks_.load(std::memory_order_relaxed);
+        out.ready_runnables = pending_runnables_.load(std::memory_order_relaxed);
+        return out;
+    }
+
     [[nodiscard]] EventLoop& events() const noexcept { return *events_; }
+
+    /// Arm a timer through the runtime so a virtual clock can also wake the
+    /// executor, not just the reactor. Real-time clocks keep the legacy
+    /// reactor-only notification and pay no extra cost.
+    void add_timer(TimerEntry* entry) noexcept {
+        events_->add_timer(entry);
+        if (clock_->virtual_time()) {
+            notify_external();
+        }
+    }
 
 private:
     void notify_external() noexcept {
@@ -248,10 +321,14 @@ private:
     PrepareFn prepare_fn_ = nullptr;
     EventLoop* events_ = nullptr;
     BlockingPool* blocking_pool_ = nullptr;
+    ClockSource* clock_ = &default_clock();
+    detail::RuntimeMetricsState metrics_{};
     detail::MpscQueue<Runnable> external_runnables_{};
     std::shared_ptr<detail::RuntimeService> service_;
     std::atomic<std::size_t> active_tasks_{0};
     std::atomic<std::size_t> pending_runnables_{0};
+    std::atomic<std::uint64_t> tasks_spawned_{0};
+    std::atomic<std::uint64_t> tasks_completed_{0};
 };
 
 inline RuntimeScope::RuntimeScope(RuntimeContext* runtime) noexcept

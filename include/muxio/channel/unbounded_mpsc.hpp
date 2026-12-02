@@ -13,6 +13,7 @@
 #include <utility>
 
 #include <muxio/channel/error.hpp>
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
@@ -486,6 +487,12 @@ public:
         }
         const bool suspend = derived().enqueue_or_acquire();
         node.registration_in_flight.store(false, std::memory_order_release);
+        if (!suspend && !muxio::detail::poll_budget_consume()) {
+            // Keep the granted operation and re-enter through the scheduler so
+            // a queue that is always ready cannot starve its peers.
+            handle.promise().waker().wake();
+            return true;
+        }
         return suspend;
     }
 
@@ -537,12 +544,16 @@ public:
 
         template <typename Promise>
             requires PromiseWithWaker<Promise>
-        bool await_suspend(std::coroutine_handle<Promise>) noexcept {
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
             if (!permitted_ || state_ == nullptr || !value_) {
                 result_ = fail(std::errc::operation_not_permitted);
             } else {
                 result_ = state_->try_send_value(std::move(*value_));
                 value_.reset();
+            }
+            if (!muxio::detail::poll_budget_consume()) {
+                handle.promise().waker().wake();
+                return true;
             }
             return false;
         }

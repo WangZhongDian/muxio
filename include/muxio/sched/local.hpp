@@ -1,5 +1,10 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
 #include <muxio/runtime/context.hpp>
 #include <muxio/sched/queue.hpp>
 
@@ -14,6 +19,11 @@ public:
 
     void schedule(Runnable* r) noexcept { queue_.push(r); }
 
+    /// Only the owner queue exists for Local; exposed for RuntimeMetrics.
+    [[nodiscard]] std::vector<std::size_t> queue_depths() const {
+        return {queue_.size()};
+    }
+
     void run(RuntimeContext& runtime) noexcept {
         RuntimeScope runtime_scope{&runtime};
         WorkerScope worker_scope{this, 0};
@@ -27,6 +37,9 @@ public:
             Runnable* r = queue_.pop();
             if (r == nullptr) {
                 r = runtime.next_external();
+                if (r != nullptr) {
+                    runtime.record_external_run();
+                }
             }
             if (r != nullptr) {
                 runtime.execute(r);

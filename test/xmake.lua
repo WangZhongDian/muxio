@@ -315,7 +315,7 @@ target("combinators_test")
     add_files("combinators.cpp")
     add_deps("libmuxio")
     add_cxflags(muxio_no_exceptions)
-    add_tests("default", {group = "m4", run_timeout = 120000})
+    add_tests("default", {group = "concurrency", run_timeout = 120000})
 
 target("combinators_sanitize_test")
     set_kind("binary")
@@ -334,7 +334,7 @@ target("join_set_test")
     add_files("join_set.cpp")
     add_deps("libmuxio")
     add_cxflags(muxio_no_exceptions)
-    add_tests("default", {group = "m4", run_timeout = 120000})
+    add_tests("default", {group = "concurrency", run_timeout = 120000})
 
 target("join_set_sanitize_test")
     set_kind("binary")
@@ -353,7 +353,7 @@ target("cancellation_token_test")
     add_files("cancellation_token.cpp")
     add_deps("libmuxio")
     add_cxflags(muxio_no_exceptions)
-    add_tests("default", {group = "m4", run_timeout = 120000})
+    add_tests("default", {group = "concurrency", run_timeout = 120000})
 
 target("cancellation_token_sanitize_test")
     set_kind("binary")
@@ -372,7 +372,7 @@ target("channel_matrix_test")
     add_files("channel_matrix.cpp")
     add_deps("libmuxio")
     add_cxflags(muxio_no_exceptions)
-    add_tests("default", {group = "m4", run_timeout = 120000})
+    add_tests("default", {group = "concurrency", run_timeout = 120000})
 
 target("channel_matrix_sanitize_test")
     set_kind("binary")
@@ -385,25 +385,25 @@ target("channel_matrix_sanitize_test")
     add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     add_tests("sanitize", {group = "sanitize", run_timeout = 180000})
 
--- M5.1-M5.3: blocking pool, multi-family networking, DNS and codecs.
-local m5_tests = {
+-- Blocking pool, multi-family networking, DNS and codecs.
+local io_tests = {
     {"blocking_pool", "blocking_pool.cpp"},
     {"net_stack", "net_stack.cpp"},
     {"async_dns", "async_dns.cpp"},
     {"codecs", "codecs.cpp"},
 }
 
-for _, item in ipairs(m5_tests) do
+for _, item in ipairs(io_tests) do
     target(item[1] .. "_test")
         set_kind("binary")
         set_default(false)
         add_files(item[2])
         add_deps("libmuxio")
         add_cxflags(muxio_no_exceptions)
-        add_tests("default", {group = "m5", run_timeout = 180000})
+        add_tests("default", {group = "io", run_timeout = 180000})
 end
 
-for _, item in ipairs(m5_tests) do
+for _, item in ipairs(io_tests) do
     target(item[1] .. "_sanitize_test")
         set_kind("binary")
         set_default(false)
@@ -416,7 +416,7 @@ for _, item in ipairs(m5_tests) do
         add_tests("sanitize", {group = "sanitize", run_timeout = 240000})
 end
 
--- M6.1: direct completion-backend contract (batch, link timeout, cancel).
+-- Direct completion-backend contract (batch, link timeout, cancel).
 if is_plat("linux") then
     target("io_uring_test")
         set_kind("binary")
@@ -424,7 +424,7 @@ if is_plat("linux") then
         add_files("io_uring.cpp")
         add_deps("libmuxio")
         add_cxflags(muxio_no_exceptions)
-        add_tests("default", {group = "m6", run_timeout = 120000})
+        add_tests("default", {group = "system", run_timeout = 120000})
 
     target("io_uring_sanitize_test")
         set_kind("binary")
@@ -438,14 +438,65 @@ if is_plat("linux") then
         add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
 end
 
--- M6.3: async filesystem, signal streams and pidfd process management.
-local m6_tests = {
+-- Cooperative budget, runtime metrics, diagnostics and virtual time.
+local observability_tests = {
+    {"budget", "budget.cpp"},
+    {"metrics", "metrics.cpp"},
+    {"virtual_time", "virtual_time.cpp"},
+}
+
+for _, item in ipairs(observability_tests) do
+    target(item[1] .. "_test")
+        set_kind("binary")
+        set_default(false)
+        add_files(item[2])
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions)
+        add_tests("default", {group = "observability", run_timeout = 120000})
+end
+
+for _, item in ipairs(observability_tests) do
+    target(item[1] .. "_sanitize_test")
+        set_kind("binary")
+        set_default(false)
+        add_files(item[2])
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions, muxio_sanitize_cxflags())
+        add_ldflags(muxio_sanitize_ldflags())
+        add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+        add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
+end
+
+target("diagnostics_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("diagnostics.cpp")
+    add_deps("libmuxio")
+    add_defines("MUXIO_DIAGNOSTICS=1")
+    add_cxflags(muxio_no_exceptions)
+    add_tests("default", {group = "observability", run_timeout = 120000})
+
+target("diagnostics_sanitize_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("diagnostics.cpp")
+    add_deps("libmuxio")
+    add_defines("MUXIO_DIAGNOSTICS=1")
+    add_cxflags(muxio_no_exceptions, muxio_sanitize_cxflags())
+    add_ldflags(muxio_sanitize_ldflags())
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
+
+-- Async filesystem, signal streams and pidfd process management.
+local system_tests = {
     {"fs", "fs.cpp", true},
     {"signal", "signal.cpp", not is_plat("windows")},
     {"process", "process.cpp", is_plat("linux")},
 }
 
-for _, item in ipairs(m6_tests) do
+for _, item in ipairs(system_tests) do
     if item[3] then
         target(item[1] .. "_test")
             set_kind("binary")
@@ -453,7 +504,7 @@ for _, item in ipairs(m6_tests) do
             add_files(item[2])
             add_deps("libmuxio")
             add_cxflags(muxio_no_exceptions)
-            add_tests("default", {group = "m6", run_timeout = 180000})
+            add_tests("default", {group = "system", run_timeout = 180000})
 
         target(item[1] .. "_sanitize_test")
             set_kind("binary")

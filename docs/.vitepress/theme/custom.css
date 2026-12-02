@@ -1,0 +1,227 @@
+/**
+ * Muxio docs theme
+ * 在 VitePress 默认主题上做少量覆盖：品牌色、首页卡片、代码块与表格细节。
+ */
+
+:root {
+  --vp-c-brand-1: #3b5bdb;
+  --vp-c-brand-2: #4f7cff;
+  --vp-c-brand-3: #5b7cfa;
+  --vp-c-brand-soft: rgba(79, 124, 255, 0.14);
+
+  --vp-c-bg-soft: #f6f8fc;
+  --vp-c-border: #e2e8f0;
+  --vp-c-divider: #e8edf5;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #3b5bdb 10%, #22b8cf 90%);
+  --vp-home-hero-image-background-image: linear-gradient(
+    135deg,
+    rgba(79, 124, 255, 0.35) 10%,
+    rgba(34, 211, 238, 0.3) 90%
+  );
+  --vp-home-hero-image-filter: blur(56px);
+
+  --vp-font-family-base: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    sans-serif;
+  --vp-font-family-mono: 'JetBrains Mono', 'Fira Code', 'SFMono-Regular',
+    Menlo, Consolas, 'Liberation Mono', monospace;
+}
+
+.dark {
+  --vp-c-brand-1: #8fa8ff;
+  --vp-c-brand-2: #7c9cff;
+  --vp-c-brand-3: #5b7cfa;
+  --vp-c-brand-soft: rgba(124, 156, 255, 0.16);
+
+  --vp-c-bg: #0b1020;
+  --vp-c-bg-alt: #0e1428;
+  --vp-c-bg-soft: #131a31;
+  --vp-c-bg-elv: #16203a;
+  --vp-c-border: #24304d;
+  --vp-c-divider: #1e2942;
+
+  --vp-home-hero-name-background: linear-gradient(120deg, #8fa8ff 10%, #4dd8e8 90%);
+  --vp-home-hero-image-background-image: linear-gradient(
+    135deg,
+    rgba(79, 124, 255, 0.5) 10%,
+    rgba(34, 211, 238, 0.35) 90%
+  );
+}
+
+/* ---------- 首页 ---------- */
+
+.VPHero .name .clip {
+  letter-spacing: -0.02em;
+}
+
+.VPHero .tagline {
+  max-width: 46ch;
+  line-height: 1.6;
+}
+
+.VPHero .VPImage {
+  border-radius: 24px;
+  box-shadow: 0 20px 60px rgba(30, 64, 175, 0.25);
+}
+
+.VPFeature {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--vp-c-bg-soft), var(--vp-c-bg));
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.VPFeature:hover {
+  transform: translateY(-2px);
+  border-color: var(--vp-c-brand-2);
+  box-shadow: 0 12px 32px rgba(59, 91, 219, 0.12);
+}
+
+.VPFeature .icon {
+  font-size: 28px;
+}
+
+.VPFeature .title {
+  font-size: 16px;
+}
+
+.VPFeature .details {
+  line-height: 1.65;
+}
+
+/* 首页正文区域的“双视角”入口 */
+
+.path-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+  margin: 24px 0 8px;
+}
+
+.path-card {
+  display: block;
+  padding: 22px 24px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 14px;
+  background: var(--vp-c-bg-soft);
+  color: inherit;
+  text-decoration: none;
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.path-card:hover {
+  border-color: var(--vp-c-brand-2);
+  transform: translateY(-2px);
+}
+
+.path-card h3 {
+  margin: 0 0 6px;
+  font-size: 17px;
+  color: var(--vp-c-brand-1);
+}
+
+.path-card p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--vp-c-text-2);
+}
+
+.path-card .path-arrow {
+  display: inline-block;
+  margin-top: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vp-c-brand-1);
+}
+
+/* ---------- 正文 ---------- */
+
+.vp-doc h2 {
+  margin-top: 40px;
+  padding-top: 18px;
+  border-top: 1px solid var(--vp-c-divider);
+  letter-spacing: -0.01em;
+}
+
+.vp-doc h3 {
+  margin-top: 28px;
+}
+
+.vp-doc a {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+.vp-doc table {
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.vp-doc th {
+  background: var(--vp-c-bg-soft);
+  font-weight: 600;
+}
+
+.vp-doc tr:nth-child(2n) {
+  background: transparent;
+}
+
+/* 代码块 */
+
+.vp-doc div[class*='language-'] {
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-divider);
+}
+
+.dark .vp-doc div[class*='language-'] {
+  border-color: var(--vp-c-border);
+}
+
+.vp-doc div[class*='language-'] code {
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+/* 行内代码 */
+
+.vp-doc :not(pre) > code {
+  border-radius: 6px;
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+}
+
+/* 自定义容器 */
+
+.vp-doc .custom-block {
+  border-radius: 10px;
+  border-width: 1px;
+}
+
+.vp-doc .custom-block.tip {
+  border-color: rgba(59, 91, 219, 0.35);
+}
+
+/* 侧边栏与导航 */
+
+.VPSidebarItem.is-active > .item .link > .text {
+  font-weight: 600;
+}
+
+.VPNavBar .container {
+  max-width: 1200px;
+}
+
+/* 移动端 */
+
+@media (max-width: 640px) {
+  .VPHero .name {
+    font-size: 44px;
+  }
+
+  .vp-doc h2 {
+    margin-top: 32px;
+  }
+}

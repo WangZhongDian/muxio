@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Muxio">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3b5bdb"/>
+      <stop offset="55%" stop-color="#4f7cff"/>
+      <stop offset="100%" stop-color="#22b8cf"/>
+    </linearGradient>
+    <linearGradient id="stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e3f6ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <path d="M128 360V168l128 104 128-104v192" fill="none" stroke="url(#stroke)"
+        stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="128" cy="168" r="22" fill="#ffffff"/>
+  <circle cx="256" cy="272" r="18" fill="#ffffff" fill-opacity="0.85"/>
+  <circle cx="384" cy="168" r="22" fill="#ffffff"/>
+</svg>

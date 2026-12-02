@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
@@ -161,7 +162,12 @@ public:
     }
 
     [[nodiscard]] bool await_ready() const noexcept {
-        return !state_ || state_->is_cancelled();
+        if (!state_ || !state_->is_cancelled()) {
+            return !state_;
+        }
+        // A cancelled token is always ready; still bound a loop that polls it
+        // without ever reaching a real suspension point.
+        return muxio::detail::poll_budget_consume();
     }
 
     template <typename Promise>
@@ -174,6 +180,10 @@ public:
             // Cancellation won before registration; await_resume reports the
             // already-satisfied wait without suspending.
             node_.registration_in_flight.store(false, std::memory_order_release);
+            if (!muxio::detail::poll_budget_consume()) {
+                handle.promise().waker().wake();
+                return true;
+            }
             return false;
         }
         if (!handle.promise().cancellation_root().arm(cancellation_)) {

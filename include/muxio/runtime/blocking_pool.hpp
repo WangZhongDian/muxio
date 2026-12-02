@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <muxio/core/budget.hpp>
 #include <muxio/core/concepts.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/core/waker.hpp>
@@ -308,8 +309,13 @@ public:
         if (state_ == nullptr) {
             return true;
         }
-        std::lock_guard lock{state_->mutex};
-        return state_->completed;
+        {
+            std::lock_guard lock{state_->mutex};
+            if (!state_->completed) {
+                return false;
+            }
+        }
+        return muxio::detail::poll_budget_consume();
     }
 
     template <PromiseWithWaker Promise>
@@ -327,6 +333,10 @@ public:
         // The completion callback takes the same lock, so registering the
         // waker and observing completion is a single atomic step.
         if (cancelled_ || state_->completed) {
+            if (!muxio::detail::poll_budget_consume()) {
+                handle.promise().waker().wake();
+                return true;
+            }
             return false;
         }
         state_->waker = handle.promise().waker();
