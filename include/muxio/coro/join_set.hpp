@@ -8,8 +8,10 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <source_location>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <muxio/api/runtime.hpp>
@@ -19,6 +21,39 @@
 #include <muxio/sync/wait_queue.hpp>
 
 namespace muxio {
+
+namespace detail {
+
+template <typename T>
+struct JoinSetValue {
+    using type = T;
+};
+
+template <>
+struct JoinSetValue<void> {
+    using type = std::monostate;
+};
+
+template <typename T>
+struct JoinSetResult {
+    using value_type = typename JoinSetValue<T>::type;
+    using error_type = error_code;
+};
+
+template <typename V, typename E>
+struct JoinSetResult<std::expected<V, E>> {
+    using value_type = typename JoinSetValue<V>::type;
+    using error_type = E;
+};
+
+template <typename T>
+struct JoinSetErrorOk : std::true_type {};
+
+template <typename V, typename E>
+struct JoinSetErrorOk<std::expected<V, E>>
+    : std::bool_constant<RuntimeError<E>> {};
+
+} // namespace detail
 
 /// Dynamically sized structured-concurrency scope. Children may be spawned
 /// while the set is alive; `join_next()` yields them in completion order.
@@ -30,13 +65,17 @@ namespace muxio {
 /// cancels every child, detaches the completion callbacks, and lets each child
 /// reclaim its own frame after exit.
 template <TaskValue T>
+    requires detail::JoinSetErrorOk<std::remove_cvref_t<T>>::value
 class JoinSet {
 public:
-    using result_type = expected<T, error_code>;
+    using result_type = T;
+    using next_value_type = typename detail::JoinSetResult<T>::value_type;
+    using next_error_type = typename detail::JoinSetResult<T>::error_type;
+    using next_result_type =
+        expected<std::optional<next_value_type>, next_error_type>;
 
-    /// Explicit lifecycle state. `join_next()` still reports an empty set as
-    /// `state_not_recoverable` for source compatibility, but internal control
-    /// flow uses this state instead of treating that error as success.
+    /// Explicit lifecycle state. `join_next()` reports an empty set as
+    /// `nullopt`; internal control flow reads this state directly.
     enum class State : std::uint8_t {
         open,
         closing,
@@ -62,7 +101,7 @@ public:
                 return fail(std::errc::operation_canceled);
             }
         }
-        auto spawned = muxio::spawn(std::move(child), created);
+        auto spawned = detail::spawn_admitted(std::move(child), created);
         if (!spawned) {
             return fail(spawned.error());
         }
@@ -94,11 +133,10 @@ public:
         return {};
     }
 
-    /// Wait for the next child in completion order. Returns
-    /// `operation_canceled` when the awaiting task is cancelled and
-    /// `state_not_recoverable` once no unjoined child remains. The latter is an
-    /// emptiness signal used to terminate a drain loop, not a failure of the
-    /// set; `shutdown()` relies on that distinction.
+    /// Wait for the next child in completion order. `nullopt` means no unjoined
+    /// child remains; an error means the child failed (in its own error domain)
+    /// or this wait was cancelled. No separate runtime layer is added around a
+    /// child that already carries an `expected`.
     [[nodiscard]] auto join_next() noexcept { return JoinNextAwaitable{*state_}; }
 
     void cancel_all() noexcept { state_->cancel_children(false); }
@@ -107,7 +145,7 @@ public:
     /// This is a cancellation barrier: cancellation is propagated to every
     /// child on entry, delivery to this coroutine is masked for the drain, and
     /// the sticky request is re-published when the shield goes away.
-    [[nodiscard]] auto shutdown() -> task<status<error_code>> {
+    [[nodiscard]] auto shutdown() -> task<void> {
         auto shield = co_await cancellation_shield();
         (void)shield;
         state_->cancel_children(true);
@@ -118,19 +156,13 @@ public:
                 done = state_->lifecycle_locked() == State::drained;
             }
             if (done) {
-                co_return status<error_code>{};
+                co_return {};
             }
             auto next = co_await join_next();
-            if (!next) {
-                // The error is retained for source compatibility, but the
-                // decision is made from the explicit lifecycle state.
-                if (next.error() ==
-                        std::make_error_code(std::errc::state_not_recoverable) &&
-                    drained()) {
-                    co_return status<error_code>{};
-                }
-                co_return fail(next.error());
-            }
+            // A child failure is consumed by the loop; the shield above makes
+            // a cancelled drain impossible, and the lifecycle check decides
+            // when the set is empty.
+            (void)next;
         }
     }
 
@@ -358,24 +390,45 @@ private:
             return true;
         }
 
-        [[nodiscard]] auto await_resume() -> expected<result_type, error_code> {
+        [[nodiscard]] auto await_resume() -> next_result_type {
             const auto wait_status = Base::await_resume();
             if (!wait_status) {
-                return fail(wait_status.error());
+                return detail::fail_result<next_result_type>(wait_status.error());
             }
             if (abandoned_) {
-                return fail(std::errc::state_not_recoverable);
+                return next_result_type{std::optional<next_value_type>{}};
             }
             std::unique_ptr<Entry> owned;
             Entry* entry = owner_.take_ready(owned);
-            if (entry == nullptr || !owned) {
-                return fail(std::errc::state_not_recoverable);
+            if (entry == nullptr || !owned) [[unlikely]] {
+                detail::fatal("JoinSet::join_next lost a ready entry");
             }
-            auto result = take_completed(owned->handle);
-            // The entry releases its JoinHandle here; all children in ready
-            // are complete, so release_owner reclaims immediately.
-            owned.reset();
-            return result;
+            if constexpr (std::is_void_v<T>) {
+                take_completed(owned->handle);
+                owned.reset();
+                return next_result_type{
+                    std::optional<next_value_type>{std::in_place}};
+            } else if constexpr (ExpectedResult<T>) {
+                T child = take_completed(owned->handle);
+                owned.reset();
+                if (!child) {
+                    return next_result_type{std::unexpected<next_error_type>{
+                        std::move(child).error()}};
+                }
+                if constexpr (std::is_void_v<
+                                  typename detail::ExpectedTraits<T>::value_type>) {
+                    return next_result_type{
+                        std::optional<next_value_type>{std::in_place}};
+                } else {
+                    return next_result_type{std::optional<next_value_type>{
+                        std::in_place, std::move(*child)}};
+                }
+            } else {
+                T child = take_completed(owned->handle);
+                owned.reset();
+                return next_result_type{std::optional<next_value_type>{
+                    std::in_place, std::move(child)}};
+            }
         }
 
     private:
@@ -387,21 +440,16 @@ private:
     };
 
     template <TaskValue U>
-    static auto take_completed(JoinHandle<U>& handle)
-        -> expected<U, error_code> {
-        if (!handle.valid()) {
-            return fail(std::errc::state_not_recoverable);
+    static U take_completed(JoinHandle<U>& handle) {
+        if (!handle.valid()) [[unlikely]] {
+            detail::fatal("JoinSet observed an invalid child handle");
         }
         auto& promise = handle.handle().promise();
-        auto& control = promise.control();
-        if (control.cancelled.load(std::memory_order_acquire)) {
-            return fail(std::errc::operation_canceled);
-        }
-        if (!control.completed() || !promise.has_result()) {
-            return fail(std::errc::state_not_recoverable);
+        if (!promise.control().completed() || !promise.has_result()) [[unlikely]] {
+            detail::fatal("JoinSet observed an incomplete child");
         }
         if constexpr (std::is_void_v<U>) {
-            return {};
+            return;
         } else {
             return std::move(*promise.result_);
         }

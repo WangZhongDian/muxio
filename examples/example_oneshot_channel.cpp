@@ -32,5 +32,5 @@ mx::task<mx::status<mx::error_code>> demo() {
 int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo());
-    return result && *result ? 0 : 1;
+    return result.has_value() ? 0 : 1;
 }

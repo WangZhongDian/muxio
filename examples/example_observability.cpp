@@ -69,21 +69,21 @@ int main() {
                 static_cast<unsigned long long>(to_ms(clock.now_ns())));
 
     auto lease = runtime.block_on(renew_lease(5));
-    if (!lease || !*lease) {
+    if (!lease) {
         std::puts("lease simulation failed");
         return 1;
     }
-    std::printf("lease renewals: %d, clock=%llu ms\n", **lease,
+    std::printf("lease renewals: %d, clock=%llu ms\n", *lease,
                 static_cast<unsigned long long>(to_ms(clock.now_ns())));
 
     clock.set_ns(0);
     int attempts = 0;
     auto retry = runtime.block_on(retry_with_backoff(attempts));
-    if (!retry || !*retry) {
+    if (!retry) {
         std::puts("retry simulation failed");
         return 1;
     }
-    std::printf("retry attempts: %d, virtual elapsed=%llu ms\n", **retry,
+    std::printf("retry attempts: %d, virtual elapsed=%llu ms\n", *retry,
                 static_cast<unsigned long long>(to_ms(clock.now_ns())));
 
     clock.set_ns(0);

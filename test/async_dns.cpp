@@ -91,7 +91,6 @@ static mx::task<mx::expected<bool, mx::error_code>> hostname_connect_probe() {
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(echo_once(std::move(listener), "dns"));
-    REQUIRE(server.has_value());
 
     auto client = co_await net::connect("localhost", port);
     REQUIRE(client.has_value());
@@ -101,8 +100,8 @@ static mx::task<mx::expected<bool, mx::error_code>> hostname_connect_probe() {
     auto read = co_await client->read_exactly(buffer.data(), 3);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 3} == "dns"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     co_return true;
 }
 
@@ -112,7 +111,6 @@ static mx::task<mx::expected<bool, mx::error_code>> string_connect_probe() {
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(echo_once(std::move(listener), "string"));
-    REQUIRE(server.has_value());
 
     auto client = co_await net::connect("127.0.0.1:" + std::to_string(port));
     REQUIRE(client.has_value());
@@ -122,8 +120,8 @@ static mx::task<mx::expected<bool, mx::error_code>> string_connect_probe() {
     auto read = co_await client->read_exactly(buffer.data(), 6);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 6} == "string"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
 
     auto bad = co_await net::connect("no-port");
     REQUIRE(!bad);
@@ -145,7 +143,6 @@ static mx::task<mx::expected<bool, mx::error_code>> ipv6_string_connect_probe() 
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(echo_once(std::move(listener), "v6dns"));
-    REQUIRE(server.has_value());
     auto client = co_await net::connect("[::1]:" + std::to_string(port));
     REQUIRE(client.has_value());
     auto sent = co_await client->write_all("v6dns");
@@ -154,8 +151,8 @@ static mx::task<mx::expected<bool, mx::error_code>> ipv6_string_connect_probe() 
     auto read = co_await client->read_exactly(buffer.data(), 5);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 5} == "v6dns"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     co_return true;
 }
 
@@ -168,7 +165,6 @@ static mx::task<mx::expected<bool, mx::error_code>> race_probe() {
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(echo_once(std::move(listener), "race"));
-    REQUIRE(server.has_value());
 
     // The IPv4 candidate has no listener and must lose; the IPv6 candidate
     // succeeds, and the failing attempt is drained before the winner escapes.
@@ -184,8 +180,8 @@ static mx::task<mx::expected<bool, mx::error_code>> race_probe() {
     auto read = co_await raced->read_exactly(buffer.data(), 4);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 4} == "race"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     co_return true;
 }
 

@@ -130,16 +130,24 @@ public:
     /// next block_on reopens the runtime.
     status<error_code> shutdown() noexcept { return context_.shutdown(); }
 
+    /// Start the event backend explicitly and observe its error. `block_on`
+    /// starts it automatically; a failure there is a fatal runtime error
+    /// because the task value cannot represent a second error domain.
+    [[nodiscard]] status<error_code> start() noexcept {
+        return events_.start(S::background_events);
+    }
+
+    /// Run one root task to quiescence and return its value unchanged. The task
+    /// owns its own error channel; the runtime never wraps it in another one.
     template <TaskValue T>
-    [[nodiscard]] auto block_on(
+    [[nodiscard]] T block_on(
         task<T> t,
-        std::source_location created = std::source_location::current())
-        -> std::expected<T, error_code> {
+        std::source_location created = std::source_location::current()) {
         if (!t.valid()) {
-            return fail(std::errc::invalid_argument);
+            detail::fatal("block_on requires a valid task");
         }
         if (auto started = events_.start(S::background_events); !started) {
-            return fail(started.error());
+            detail::fatal("block_on could not start the event backend");
         }
         if constexpr (requires(const S& s) { s.worker_count(); }) {
             context_.set_worker_count(scheduler_.worker_count());
@@ -148,7 +156,7 @@ public:
         }
         RunGuard run{context_};
         if (!run.activated()) {
-            return fail(std::errc::operation_not_permitted);
+            detail::fatal("block_on requires an inactive runtime");
         }
 
         auto h = t.release();
@@ -158,24 +166,17 @@ public:
         scheduler_.run(context_);
 
         auto& p = h.promise();
-        auto out = [&]() -> std::expected<T, error_code> {
-            if (p.control().cancelled.load(std::memory_order_acquire)) {
-                return fail(std::errc::operation_canceled);
-            }
-            if (!p.has_result()) {
-                return events_.io_error()
-                           ? std::unexpected<error_code>{events_.io_error()}
-                           : std::unexpected<error_code>{
-                                 std::make_error_code(std::errc::state_not_recoverable)};
-            }
-            if constexpr (std::is_void_v<T>) {
-                return {};
-            } else {
-                return std::move(*p.result_);
-            }
-        }();
-        p.control().reclaim_root();
-        return out;
+        if (!p.has_result()) {
+            detail::fatal("block_on task did not produce a result");
+        }
+        if constexpr (std::is_void_v<T>) {
+            p.control().reclaim_root();
+            return;
+        } else {
+            T out = std::move(*p.result_);
+            p.control().reclaim_root();
+            return out;
+        }
     }
 
 private:
@@ -216,25 +217,23 @@ using LocalRuntime = Runtime<LocalScheduler>;
 
 /// Default entry point: cooperative work stealing on the detected core count.
 template <TaskValue T>
-[[nodiscard]] auto block_on(
-    task<T> t, std::source_location created = std::source_location::current())
-    -> std::expected<T, error_code> {
+[[nodiscard]] T block_on(
+    task<T> t, std::source_location created = std::source_location::current()) {
     DefaultRuntime runtime;
     return runtime.block_on(std::move(t), created);
 }
 
 /// Owning handle to a spawned task. cancel() requests sticky cooperative
-/// cancellation; only abort() abruptly terminates a body. A cancelled child
-/// can handle its request and return success. Cancelling the awaiting parent
-/// requests child cancellation and waits for actual child exit before reporting
-/// the parent's cancellation. co_await consumes the handle and yields the
-/// outer runtime expected<T, error_code>; the task<Result> itself returns Result.
-/// Dropping the awaiter cancels/orphans the child, just like dropping the handle.
+/// cancellation. A cancelled child can handle its request and return success;
+/// awaiting the handle always yields the child's actual value, never a
+/// fabricated outer error. Cancelling the awaiting parent requests child
+/// cancellation and waits for actual child exit. Dropping the awaiter
+/// cancels/orphans the child, just like dropping the handle.
 template <TaskValue T>
 class JoinHandle {
 public:
     using Handle = std::coroutine_handle<TaskPromise<T>>;
-    using result_type = std::expected<T, error_code>;
+    using result_type = T;
 
     JoinHandle() noexcept = default;
     explicit JoinHandle(Handle h) noexcept : h_(h) {}
@@ -258,20 +257,6 @@ public:
         }
     }
 
-    /// Explicit unsafe-to-user-state abrupt termination, distinct from cancel.
-    /// The worker first joins cancellation callbacks; frame/control reclamation
-    /// still follows the owner handoff. No cooperative cleanup body is run.
-    /// Prefer `cancel()` (or `cancellation_shield()` around cleanup); this is
-    /// only for awaiters that can never observe a cooperative request.
-    void abort_unsafe() noexcept {
-        if (h_ && !done()) {
-            h_.promise().abort();
-        }
-    }
-
-    /// Source-compatible alias for `abort_unsafe()`.
-    void abort() noexcept { abort_unsafe(); }
-
     [[nodiscard]] bool done() const noexcept {
         return h_ && h_.promise().completed(h_);
     }
@@ -287,7 +272,6 @@ public:
                 // Join is a cancellation barrier: request the child's cleanup,
                 // but only its actual completion is allowed to wake the parent.
                 // Keep the completion registration and all frame-owned state.
-                self->cancelled_ = true;
                 self->h_.promise().cancel();
             };
         }
@@ -309,9 +293,7 @@ public:
             requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
         bool await_suspend(std::coroutine_handle<Promise> parent) noexcept {
             parent_ = parent.promise().waker();
-            parent_control_ = &parent.promise().control();
             if (!parent.promise().cancellation_root().arm(cancellation_)) {
-                cancelled_ = true;
                 h_.promise().cancel();
                 // Even an already-sticky parent waits for actual child exit.
             }
@@ -324,20 +306,16 @@ public:
             (void)cancellation_.disarm();
             unregister();
             if (!h_) [[unlikely]] {
-                return fail(std::errc::state_not_recoverable);
+                detail::fatal("join requires a valid handle");
             }
             auto& promise = h_.promise();
-            if (cancelled_ || (parent_control_ != nullptr && parent_control_->cancellation_pending()) ||
-                promise.control().cancelled.load(std::memory_order_acquire)) {
-                return fail(std::errc::operation_canceled);
-            }
             if (!promise.control().completed() || !promise.has_result()) [[unlikely]] {
-                return fail(std::errc::state_not_recoverable);
+                detail::fatal("join observed an incomplete task");
             }
             // The awaiter retains ownership until its destructor; reclamation
             // is serialized with the worker's final control/frame access.
             if constexpr (std::is_void_v<T>) {
-                return {};
+                return;
             } else {
                 return std::move(*promise.result_);
             }
@@ -352,9 +330,7 @@ public:
 
         Handle h_{};
         Waker parent_{};
-        detail::TaskControl* parent_control_ = nullptr;
         detail::CancellationNode cancellation_{};
-        bool cancelled_ = false;
     };
 
     [[nodiscard]] Awaiter operator co_await() & noexcept {
@@ -465,10 +441,12 @@ template <Scheduler S>
     return RuntimeHandle{context_.service()};
 }
 
-/// TLS spawn reports admission failures explicitly rather than returning an
-/// invalid handle that can be mistaken for a successfully admitted task.
+namespace detail {
+
+/// Fallible admission helper used by owners that must report a rejected child
+/// (JoinSet) and by the fatal public spawn/detach contract.
 template <TaskValue T>
-[[nodiscard]] auto spawn(
+[[nodiscard]] auto spawn_admitted(
     task<T> t, std::source_location created = std::source_location::current())
     -> expected<JoinHandle<T>, error_code> {
     if (!t.valid()) {
@@ -489,7 +467,7 @@ template <TaskValue T>
 }
 
 template <TaskValue T>
-[[nodiscard]] auto detach(
+[[nodiscard]] auto detach_admitted(
     task<T> t, std::source_location created = std::source_location::current())
     -> status<error_code> {
     if (!t.valid()) {
@@ -508,6 +486,31 @@ template <TaskValue T>
     h.promise().control().detached = true;
     h.promise().schedule();
     return {};
+}
+
+} // namespace detail
+
+/// Admit a child into the active runtime. Calling this outside a runtime or
+/// after shutdown violates the execution contract; use `RuntimeHandle::spawn`
+/// when a rejected external submission must be observed.
+template <TaskValue T>
+[[nodiscard]] auto spawn(
+    task<T> t, std::source_location created = std::source_location::current())
+    -> JoinHandle<T> {
+    auto h = detail::spawn_admitted(std::move(t), created);
+    if (!h) {
+        detail::fatal("spawn requires an active runtime");
+    }
+    return std::move(*h);
+}
+
+template <TaskValue T>
+void detach(
+    task<T> t, std::source_location created = std::source_location::current()) {
+    auto detached = detail::detach_admitted(std::move(t), created);
+    if (!detached) {
+        detail::fatal("detach requires an active runtime");
+    }
 }
 
 class YieldAwaitable {
@@ -655,20 +658,28 @@ private:
 
 namespace detail {
 
+/// The first of timeout and parent cancellation to arrive owns the outcome.
+/// Completion only wins when it is observed before either event.
 template <TaskValue T>
 struct TimeoutState {
-    std::atomic<bool> timed_out{false};
+    static constexpr int outcome_none = 0;
+    static constexpr int outcome_timed_out = 1;
+    static constexpr int outcome_cancelled = 2;
+
+    std::atomic<int> winner{outcome_none};
     TimerEntry timer{};
     RuntimeContext* runtime = nullptr;
     TaskControl* child = nullptr;
     CancellationNode cancellation{};
-    bool parent_cancelled = false;
 
     TimeoutState() noexcept {
         cancellation.ctx = this;
         cancellation.fn = [](CancellationNode* node) noexcept {
             auto* self = static_cast<TimeoutState*>(node->ctx);
-            self->parent_cancelled = true;
+            int expected = outcome_none;
+            (void)self->winner.compare_exchange_strong(
+                expected, outcome_cancelled, std::memory_order_acq_rel,
+                std::memory_order_acquire);
             self->disarm();
             self->child->cancel();
         };
@@ -692,9 +703,23 @@ struct TimeoutState {
 template <TaskValue T>
 void timeout_on_timer(void* p) noexcept {
     auto* st = static_cast<TimeoutState<T>*>(p);
-    st->timed_out.store(true, std::memory_order_release);
+    int expected = TimeoutState<T>::outcome_none;
+    (void)st->winner.compare_exchange_strong(
+        expected, TimeoutState<T>::outcome_timed_out, std::memory_order_acq_rel,
+        std::memory_order_acquire);
     st->child->cancel();
 }
+
+/// A timeout keeps the producer's error domain when it already has one; only a
+/// plain value or void gains the runtime error layer.
+template <typename T>
+struct TimeoutErrorOk : std::true_type {};
+
+template <typename V, typename E>
+struct TimeoutErrorOk<std::expected<V, E>> : std::bool_constant<RuntimeError<E>> {};
+
+template <typename T>
+concept TimeoutValue = TaskValue<T> && TimeoutErrorOk<std::remove_cvref_t<T>>::value;
 
 // Keep the child owned until the timer callback has also retired. Both normal
 // completion and parent cancellation reuse JoinHandle's registration protocol.
@@ -709,16 +734,23 @@ struct TimeoutAwaiter {
         requires PromiseWithWaker<Promise> && PromiseWithCancellation<Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
         if (!h.promise().cancellation_root().arm(st->cancellation)) {
-            st->parent_cancelled = true;
+            int expected = TimeoutState<T>::outcome_none;
+            (void)st->winner.compare_exchange_strong(
+                expected, TimeoutState<T>::outcome_cancelled,
+                std::memory_order_acq_rel, std::memory_order_acquire);
             st->disarm();
             st->child->cancel();
         }
         return join.await_suspend(h);
     }
 
-    [[nodiscard]] auto await_resume() -> std::expected<T, error_code> {
+    [[nodiscard]] auto await_resume() {
         st->retire();
-        return join.await_resume();
+        if constexpr (std::is_void_v<T>) {
+            join.await_resume();
+        } else {
+            return join.await_resume();
+        }
     }
 
     ~TimeoutAwaiter() { st->retire(); }
@@ -726,18 +758,17 @@ struct TimeoutAwaiter {
 
 } // namespace detail
 
-template <TaskValue T>
+template <detail::TimeoutValue T>
 auto timeout(std::chrono::nanoseconds d, task<T> inner)
-    -> task<std::expected<T, error_code>> {
-    using result_type = std::expected<T, error_code>;
+    -> task<typename detail::ResultTraits<T>::result_type> {
+    using result_type = typename detail::ResultTraits<T>::result_type;
     detail::TimeoutState<T> st;
-    auto spawned = spawn(std::move(inner));
-    if (!spawned) {
-        co_return result_type{std::unexpected<error_code>{spawned.error()}};
-    }
-    auto handle = std::move(*spawned);
+    auto handle = spawn(std::move(inner));
     st.child = &handle.handle().promise().control();
     st.runtime = t_runtime;
+    if (st.runtime == nullptr) [[unlikely]] {
+        detail::fatal("timeout requires an active runtime");
+    }
     // A non-positive timeout expires immediately. Casting a negative count
     // straight to uint64_t would instead produce a multi-century delay.
     const std::uint64_t delay_ns =
@@ -748,21 +779,33 @@ auto timeout(std::chrono::nanoseconds d, task<T> inner)
     st.timer.waker = Waker{&st, &detail::timeout_on_timer<T>};
     st.runtime->add_timer(&st.timer);
 
-    auto result = co_await detail::TimeoutAwaiter<T>{
-        &st, std::move(handle).operator co_await()};
-    if (st.parent_cancelled) {
-        co_return result_type{std::unexpected<error_code>{
-            std::make_error_code(std::errc::operation_canceled)}};
+    if constexpr (std::is_void_v<T>) {
+        co_await detail::TimeoutAwaiter<T>{
+            &st, std::move(handle).operator co_await()};
+        const int outcome = st.winner.load(std::memory_order_acquire);
+        if (outcome == detail::TimeoutState<T>::outcome_cancelled) {
+            co_return detail::fail_result<result_type>(
+                std::make_error_code(std::errc::operation_canceled));
+        }
+        if (outcome == detail::TimeoutState<T>::outcome_timed_out) {
+            co_return detail::fail_result<result_type>(
+                std::make_error_code(std::errc::timed_out));
+        }
+        co_return result_type{};
+    } else {
+        T value = co_await detail::TimeoutAwaiter<T>{
+            &st, std::move(handle).operator co_await()};
+        const int outcome = st.winner.load(std::memory_order_acquire);
+        if (outcome == detail::TimeoutState<T>::outcome_cancelled) {
+            co_return detail::fail_result<result_type>(
+                std::make_error_code(std::errc::operation_canceled));
+        }
+        if (outcome == detail::TimeoutState<T>::outcome_timed_out) {
+            co_return detail::fail_result<result_type>(
+                std::make_error_code(std::errc::timed_out));
+        }
+        co_return result_type{std::move(value)};
     }
-    auto cancellation = co_await cancellation_point();
-    if (!cancellation) {
-        co_return result_type{std::unexpected<error_code>{cancellation.error()}};
-    }
-    if (st.timed_out.load(std::memory_order_acquire)) {
-        co_return result_type{
-            std::unexpected<error_code>{std::make_error_code(std::errc::timed_out)}};
-    }
-    co_return std::move(result);
 }
 
 /// Policy applied by Interval when the caller falls behind.

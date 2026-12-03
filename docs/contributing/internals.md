@@ -50,7 +50,7 @@ static constexpr std::size_t control_prefix =
 
 ## TaskControl 状态机
 
-`TaskControl` 继承 `Runnable` 和 `CancellationState`，用 8 个状态位协调调度、取消和回收：
+`TaskControl` 继承 `Runnable` 和 `CancellationState`，用 7 个状态位协调调度、取消和回收：
 
 | 位 | 含义 |
 | --- | --- |
@@ -61,7 +61,6 @@ static constexpr std::size_t control_prefix =
 | `reclaiming_bit` | 拥有者取得独占回收权 |
 | `completed_bit` | 结果已发布 |
 | `resume_bit` | 执行期间收到“再 poll 一次”的请求 |
-| `abort_bit` | 请求跳过协程体，直接拆帧 |
 
 关键转移：
 
@@ -208,8 +207,8 @@ bool release_owner() noexcept {
 
 - 返回 `true`：调用者独占，直接 `root.destroy()`。
 - 返回 `false`：控制权交给 worker；调用者**立即**放弃所有访问。
-- `abort()` 走 `abort_bit`，`execute()` 会跳过 `resume()`，但仍销毁帧（析构运行）。
 - `cancel()` 只是置位并通过取消节点回调唤醒等待点，不会强制恢复任意代码。
+- 不存在强制拆帧路径；取消必须协作完成，join 只等待实际退出并返回任务值。
 
 ## Detached 任务
 

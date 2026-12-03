@@ -50,9 +50,6 @@ mx::task<mx::expected<bool, mx::error_code>> demo(net::Endpoint endpoint) {
                 server_endpoint.to_string().c_str());
 
     auto server_task = mx::spawn(echo_loop(std::move(server), 3));
-    if (!server_task) {
-        co_return mx::fail(server_task.error());
-    }
 
     auto client = server_endpoint.is_ipv6()
                       ? net::UdpSocket::bind(net::Ipv6Endpoint::loopback(0))
@@ -84,12 +81,9 @@ mx::task<mx::expected<bool, mx::error_code>> demo(net::Endpoint endpoint) {
         }
     }
 
-    auto joined = co_await std::move(*server_task);
+    auto joined = co_await std::move(server_task);
     if (!joined) {
         co_return mx::fail(joined.error());
-    }
-    if (!*joined) {
-        co_return mx::fail(joined->error());
     }
     co_return true;
 }
@@ -120,7 +114,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!*result) {
-        std::printf("udp demo error: %s\n", result->error().message().c_str());
+        std::printf("udp demo failed\n");
         return 1;
     }
     return 0;

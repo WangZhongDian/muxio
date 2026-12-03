@@ -83,6 +83,8 @@ public:
             fn_();
             state_->complete(Result{});
         } else {
+            // ResultTraits flattens an expected return instead of nesting a
+            // second transport error around it.
             state_->complete(Result{fn_()});
         }
     }
@@ -269,9 +271,17 @@ template <typename F>
 using blocking_invoke_result_t = std::invoke_result_t<std::remove_reference_t<F>&>;
 
 template <TaskValue R>
-using blocking_result_t = std::conditional_t<
-    std::is_void_v<R>, status<error_code>,
-    expected<std::remove_cvref_t<R>, error_code>>;
+using blocking_result_t =
+    typename ResultTraits<std::remove_cvref_t<R>>::result_type;
+
+/// A flattened blocking result may need to report cancellation in the
+/// producer's own error domain.
+template <typename R>
+struct BlockingErrorOk : std::true_type {};
+
+template <typename V, typename E>
+struct BlockingErrorOk<std::expected<V, E>>
+    : std::bool_constant<RuntimeError<E>> {};
 
 /// Awaitable for one submitted blocking job. Cancellation only abandons the
 /// wait: the synchronous function keeps running on its pool thread and its
@@ -346,16 +356,19 @@ public:
     [[nodiscard]] Result await_resume() {
         (void)cancellation_.disarm();
         if (state_ == nullptr) {
-            return fail(std::errc::state_not_recoverable);
+            return fail_result<Result>(
+                std::make_error_code(std::errc::state_not_recoverable));
         }
         std::lock_guard lock{state_->mutex};
         if (cancelled_ ||
             (control_ != nullptr && control_->cancellation_pending())) {
             state_->waker = Waker{};
-            return fail(std::errc::operation_canceled);
+            return fail_result<Result>(
+                std::make_error_code(std::errc::operation_canceled));
         }
         if (!state_->completed || !state_->result.has_value()) {
-            return fail(std::errc::state_not_recoverable);
+            return fail_result<Result>(
+                std::make_error_code(std::errc::state_not_recoverable));
         }
         Result result = std::move(*state_->result);
         state_->result.reset();
@@ -408,21 +421,26 @@ private:
 };
 
 /// Submit `fn` to the current runtime's blocking pool. The returned handle is
-/// awaitable from any runtime task; without an active runtime the submission is
-/// rejected explicitly. `fn` must be invocable without arguments.
+/// awaitable from any runtime task; using it without an active runtime is a
+/// contract violation. `fn` must be invocable without arguments.
 ///
-/// Cancellation or dropping the handle abandons only the wait: the worker still
-/// runs `fn` and destroys its result. Any descriptor, handle or other resource
-/// in that result must therefore be owned by an RAII type; a bare integer fd
-/// would leak when nobody observes it.
+/// Awaiting yields the function's value directly. A plain value gains one
+/// `error_code` layer for cancellation/state; an `expected<T, E>` keeps its own
+/// error domain. Cancellation or dropping the handle abandons only the wait:
+/// the worker still runs `fn` and destroys its result. Any descriptor, handle
+/// or other resource in that result must therefore be owned by an RAII type; a
+/// bare integer fd would leak when nobody observes it.
 template <typename F>
-    requires std::invocable<F&>
+    requires std::invocable<F&> &&
+             detail::BlockingErrorOk<
+                 std::remove_cvref_t<std::invoke_result_t<F&>>>::value
 [[nodiscard]] auto spawn_blocking(F&& fn)
-    -> expected<BlockingJoinHandle<detail::blocking_result_t<detail::blocking_invoke_result_t<F>>>,
-                 error_code> {
-    using result_type = detail::blocking_result_t<detail::blocking_invoke_result_t<F>>;
+    -> BlockingJoinHandle<
+        detail::blocking_result_t<detail::blocking_invoke_result_t<F>>> {
+    using result_type =
+        detail::blocking_result_t<detail::blocking_invoke_result_t<F>>;
     if (t_runtime == nullptr || t_runtime->blocking_pool() == nullptr) {
-        return fail(std::errc::operation_not_permitted);
+        detail::fatal("spawn_blocking requires an active runtime");
     }
     auto state = std::make_shared<detail::BlockingState<result_type>>();
     auto job = std::make_unique<
@@ -430,7 +448,7 @@ template <typename F>
         std::forward<F>(fn), state);
     auto submitted = t_runtime->blocking_pool()->submit(std::move(job));
     if (!submitted) {
-        return fail(submitted.error());
+        detail::fatal("spawn_blocking could not submit the job");
     }
     return BlockingJoinHandle<result_type>{std::move(state)};
 }

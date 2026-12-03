@@ -45,20 +45,13 @@ bool run_concurrent_timer_burst(const char* label,
             // Scramble deadlines with a multiplicative hash when staggered.
             const std::uint64_t bucket_us =
                 staggered ? (200ULL + ((i * 2654435761ULL) % 2800ULL)) : 1000ULL;
-            auto h = mx::spawn(sleep_task(std::chrono::microseconds{bucket_us}, fired));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+            handles.push_back(mx::spawn(sleep_task(std::chrono::microseconds{bucket_us}, fired)));
         }
 
         for (std::size_t i = 0; i < count; ++i) {
             auto r = co_await std::move(handles[i]);
             if (!r) {
                 co_return mx::fail(std::move(r).error());
-            }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
             }
         }
         co_return mx::status<mx::error_code>{};
@@ -68,7 +61,7 @@ bool run_concurrent_timer_burst(const char* label,
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || fired.load(std::memory_order_acquire) != count) {
+    if (!res || fired.load(std::memory_order_acquire) != count) {
         std::printf("  [FAIL] %s timer burst failed\n", label);
         return false;
     }
@@ -104,11 +97,7 @@ bool run_timer_cancel_storm(const char* label, mx::Runtime<S>& runtime, std::siz
         const auto t0 = Clock::now();
         for (std::size_t i = 0; i < count; ++i) {
             const std::uint64_t delay_ms = 30'000ULL + ((i * 40503ULL) % 30'000ULL);
-            auto h = mx::spawn(sleeper(std::chrono::milliseconds{delay_ms}));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+            handles.push_back(mx::spawn(sleeper(std::chrono::milliseconds{delay_ms})));
         }
         auto y = co_await mx::yield_now();
         if (!y) {
@@ -125,7 +114,7 @@ bool run_timer_cancel_storm(const char* label, mx::Runtime<S>& runtime, std::siz
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto r = co_await std::move(handles[i]);
-            if (r && *r) {
+            if (r) {
                 co_return mx::fail(std::errc::state_not_recoverable);
             }
         }
@@ -135,7 +124,7 @@ bool run_timer_cancel_storm(const char* label, mx::Runtime<S>& runtime, std::siz
     };
 
     auto res = runtime.block_on(driver());
-    if (!res || !*res || cancelled_count.load(std::memory_order_acquire) != count) {
+    if (!res || cancelled_count.load(std::memory_order_acquire) != count) {
         std::printf("  [FAIL] %s timer cancellation storm failed (cancelled=%zu/%zu)\n",
                     label, cancelled_count.load(), count);
         return false;
@@ -178,10 +167,7 @@ bool run_timeout_benchmarks() {
                 if (!r) {
                     co_return mx::fail(std::move(r).error());
                 }
-                if (!*r) {
-                    co_return mx::fail(std::move(*r).error());
-                }
-                sum += static_cast<std::size_t>(**r);
+                sum += static_cast<std::size_t>(*r);
             }
             if (sum != (count * (count + 1)) / 2) {
                 co_return mx::fail(std::errc::state_not_recoverable);
@@ -192,7 +178,7 @@ bool run_timeout_benchmarks() {
         const auto t0 = Clock::now();
         auto res = runtime.block_on(driver());
         const auto t1 = Clock::now();
-        if (!res || !*res) {
+        if (!res) {
             std::printf("  [FAIL] timeout fast-path failed\n");
             return false;
         }
@@ -222,19 +208,12 @@ bool run_timeout_benchmarks() {
             std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
             handles.reserve(count);
             for (std::size_t i = 0; i < count; ++i) {
-                auto h = mx::spawn(worker());
-                if (!h) {
-                    co_return mx::fail(std::move(h).error());
-                }
-                handles.push_back(std::move(*h));
+                handles.push_back(mx::spawn(worker()));
             }
             for (std::size_t i = 0; i < count; ++i) {
                 auto r = co_await std::move(handles[i]);
                 if (!r) {
                     co_return mx::fail(std::move(r).error());
-                }
-                if (!*r) {
-                    co_return mx::fail(std::move(*r).error());
                 }
             }
             co_return mx::status<mx::error_code>{};
@@ -243,7 +222,7 @@ bool run_timeout_benchmarks() {
         const auto t0 = Clock::now();
         auto res = runtime.block_on(driver());
         const auto t1 = Clock::now();
-        if (!res || !*res || timed_out_count.load(std::memory_order_acquire) != count) {
+        if (!res || timed_out_count.load(std::memory_order_acquire) != count) {
             std::printf("  [FAIL] timeout expiration storm failed\n");
             return false;
         }

@@ -23,52 +23,40 @@ auto t = answer();
 ## spawn、join、detach
 
 ```cpp
-auto child = muxio::spawn(work());     // expected<JoinHandle<T>, error_code>
-if (!child) {
-    co_return muxio::fail(std::move(child).error());
-}
-
-auto result = co_await std::move(*child);   // expected<T, error_code>（外层）
-```
-
-| 操作 | 语义 |
-| --- | --- |
-| `spawn(task)` | 在当前运行时接纳任务，返回 move-only 的 `JoinHandle<T>` |
-| `co_await handle` | 等待完成，消费 handle，返回 `expected<T, error_code>` |
-| `handle.cancel()` | 请求协作式取消；不强制中断 |
-| `handle.abort()` | 强制拆帧：不运行协作清理体，但仍执行帧析构；对需要有序清理的状态不安全 |
-| `handle.done()` | 仅查询完成状态，不消费 |
-| `detach(task)` | 放弃 join 所有权，任务继续运行；返回 `status<error_code>` |
-| 丢弃 handle | 请求取消并孤儿化子任务；运行时仍跟踪到它真正退出 |
-
-`spawn` / `detach` 在**没有活动运行时**时返回 `operation_not_permitted`；被拒绝的任务由 API 负责销毁。运行时的外部提交入口是 `RuntimeHandle`，见[运行时与调度器](/guide/runtime#关闭与外部提交)。
-
-### 两层错误的实际形状
-
-```cpp
 muxio::task<muxio::expected<int, muxio::error_code>> child_task() {
     auto slept = co_await muxio::sleep_for(5ms);
     if (!slept) co_return muxio::fail(std::move(slept).error());
     co_return 7;
 }
 
-auto child = muxio::spawn(child_task());
-auto result = co_await std::move(*child);
-// result 的类型是 expected<expected<int, error_code>, error_code>
-if (!result) { /* 运行时/取消层失败 */ }
-if (!*result) { /* 业务层失败 */ }
+auto child = muxio::spawn(child_task());   // JoinHandle<expected<int, error_code>>
+auto result = co_await std::move(child);   // expected<int, error_code>
+if (!result) { /* 业务失败 */ }
 ```
 
-内层 `expected` 是任务值本身，外层是 `JoinHandle` 的运行时结果。`co_await` 一个 `expected` 类型的任务不会自动展平，必须显式检查两次。
+| 操作 | 语义 |
+| --- | --- |
+| `spawn(task)` | 在当前运行时接纳任务，直接返回 move-only 的 `JoinHandle<T>` |
+| `co_await handle` | 等待完成，消费 handle，返回子任务的实际值 `T` |
+| `handle.cancel()` | 请求协作式取消；不强制中断 |
+| `handle.done()` | 仅查询完成状态，不消费 |
+| `detach(task)` | 放弃 join 所有权，任务继续运行；返回 `void` |
+| 丢弃 handle | 请求取消并孤儿化子任务；运行时仍跟踪到它真正退出 |
+
+`spawn` / `detach` 在**没有活动运行时**时属于违反执行契约，会直接终止；需要显式观察外部准入失败时使用 `RuntimeHandle`，见[运行时与调度器](/guide/runtime#关闭与外部提交)。
+
+### 执行边界不额外包错误
+
+任务值如果本身是 `expected<T, E>`，join 后仍然是同一个 `expected<T, E>`；如果任务值是 `int`，join 后就是 `int`。库不会因为经过了 `block_on` 或 `JoinHandle` 就再造一层运行时错误。取消是请求：子任务可以清理后返回成功，join 保留这个实际结果。
 
 ## 组合子
 
 | 助手 | 结果 | 行为 |
 | --- | --- | --- |
-| `when_all(tasks...)` | `task<expected<tuple<Ts...>, error_code>>` | 全部运行，按参数顺序返回 |
+| `when_all(tasks...)` | `task<tuple<Ts...>>` | 全部运行，按参数顺序返回原始值 |
 | `try_join(tasks...)` | `task<expected<tuple<Ts...>, E>>` | 首个失败取消所有兄弟，等完整屏障后返回该错误 |
-| `when_any(tasks...)` | `task<expected<variant<Ts...>, error_code>>` | 第一个完成者胜出，其余取消并 join |
-| `select(factories...)` | `task<expected<variant<...>, error_code>>` | 同上，但分支在各自帧内就地构造 |
+| `when_any(tasks...)` | `task<variant<Ts...>>` | 第一个完成者胜出，其余取消并 join |
+| `select(factories...)` | `task<variant<...>>` | 同上，但分支在各自帧内就地构造 |
 | `JoinSet<T>` | 动态集合 | `spawn` / `join_next` / `cancel_all` / `shutdown` |
 
 `void` 分支用 `std::monostate` 表示；`status<E>`（即 `expected<void, E>`）在 `try_join` 中同样映射为 `monostate`。
@@ -76,14 +64,13 @@ if (!*result) { /* 业务层失败 */ }
 ```cpp
 auto all = co_await muxio::when_all(work("first", 1, 30ms),
                                     work("second", 2, 10ms));
-if (!all) co_return muxio::fail(all.error());
-std::printf("%d, %d\n", std::get<0>(*all), std::get<1>(*all));
+std::printf("%d, %d\n", std::get<0>(all), std::get<1>(all));
 ```
 
 ### try_join 的要求
 
 - 每个任务必须是 `task<expected<Ti, E>>`，且 `E` 相同。
-- `E` 必须能由 `muxio::error_code` 构造，这样父任务取消和准入失败可以复用同一错误层。
+- 父任务取消只请求兄弟取消，不会擅自把运行时错误塞进 `E` 的域。
 - 失败按**完成顺序**决定：第一个失败者触发兄弟取消，但必须等所有分支退出后才返回。
 
 ### select 与不可移动的 awaiter
@@ -95,8 +82,7 @@ auto raced = co_await muxio::select(
     [&] { return socket.read(buffer); },
     [&] { return muxio::sleep_for(1s); });
 
-if (!raced) co_return muxio::fail(std::move(raced).error());
-if (raced->index() == 1) {
+if (raced.index() == 1) {
     // 超时分支
 }
 ```
@@ -114,20 +100,23 @@ for (int i = 0; i < 3; ++i) {
 
 for (;;) {
     auto next = co_await set.join_next();
-    if (!next) break;                       // state_not_recoverable：没有未 join 的子任务
-    if (next->has_value()) {
-        std::printf("value: %d\n", **next);
+    if (!next) {
+        // 子任务失败或等待者被取消
+        break;
     }
+    if (!next->has_value()) break;          // 没有未 join 的子任务
+    std::printf("value: %d\n", **next);
 }
 ```
 
-`join_next()` 返回 `expected<expected<T, error_code>, error_code>`：
+`join_next()` 对普通值返回 `expected<optional<T>, error_code>`；子任务自身已经是
+`expected<U, E>` 时返回 `expected<optional<U>, E>`：
 
-- 内层错误是子任务的运行结果。
-- 外层 `state_not_recoverable` 表示集合里没有剩余子任务。
-- 外层 `operation_canceled` 表示**等待者**被取消。
+- `nullopt` 表示集合里没有剩余子任务。
+- 错误表示子任务失败，或**等待者**被取消。
+- 值表示一个成功结果。
 
-`cancel_all()` 请求取消但保持集合打开；`shutdown()` 关闭集合、取消所有剩余子任务，并等待它们真正退出。
+`cancel_all()` 请求取消但保持集合打开；`shutdown()` 关闭集合、取消所有剩余子任务，等待它们真正退出，并返回 `task<void>`。
 
 ::: warning JoinSet 的析构不会同步等待
 单线程调度器上，析构函数阻塞等待可能死锁。因此析构只会取消子任务、摘掉完成回调，让每个子任务退出后自行回收帧。需要取消屏障时，显式 `co_await set.shutdown()`。

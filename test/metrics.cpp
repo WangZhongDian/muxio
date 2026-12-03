@@ -26,20 +26,14 @@ mx::task<mx::expected<int, mx::error_code>> workload() {
     auto a = mx::spawn(leaf(1));
     auto b = mx::spawn(leaf(2));
     auto c = mx::spawn(leaf(3));
-    if (!a || !b || !c) {
-        co_return mx::fail(std::errc::state_not_recoverable);
-    }
-    auto ra = co_await std::move(*a);
-    auto rb = co_await std::move(*b);
-    auto rc = co_await std::move(*c);
-    if (!ra || !rb || !rc) {
-        co_return mx::fail(std::errc::state_not_recoverable);
-    }
+    auto ra = co_await std::move(a);
+    auto rb = co_await std::move(b);
+    auto rc = co_await std::move(c);
     auto slept = co_await mx::sleep_for(1ms);
     if (!slept) {
         co_return mx::fail(slept.error());
     }
-    co_return *ra + *rb + *rc;
+    co_return ra + rb + rc;
 }
 
 void slow_poll_hook(void* context, const mx::SlowPollInfo& info) noexcept {

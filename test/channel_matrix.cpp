@@ -90,15 +90,12 @@ mx::task<bool> unbounded_multi_producer_probe() {
     for (int producer = 0; producer < 4; ++producer) {
         auto cloned = sender.clone();
         CHECK(cloned.has_value());
-        auto spawned = mx::spawn(
+        producers[producer] = mx::spawn(
             unbounded_produce(std::move(*cloned), producer * 1000));
-        CHECK(spawned.has_value());
-        producers[producer] = std::move(*spawned);
     }
     for (int producer = 0; producer < 4; ++producer) {
         auto joined = co_await std::move(producers[producer]);
         CHECK(joined.has_value());
-        CHECK(joined->has_value());
     }
     auto closed = sender.close();
     CHECK(closed.has_value());
@@ -128,14 +125,12 @@ mx::task<bool> unbounded_cancel_receive_probe() {
     auto& receiver = made->receiver;
 
     auto waiter = mx::spawn(unbounded_recv_once(receiver));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
-    waiter->cancel();
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(joined->error() ==
+    waiter.cancel();
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined.has_value());
+    CHECK(joined.error() ==
           std::make_error_code(std::errc::operation_canceled));
 
     auto sent = co_await sender.send(5);
@@ -181,15 +176,13 @@ mx::task<bool> unbounded_close_waiter_probe() {
     auto made = mx::channel::make_unbounded<int>();
     CHECK(made.has_value());
     auto waiter = mx::spawn(unbounded_recv_once(made->receiver));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto closed = made->sender.close();
     CHECK(closed.has_value());
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(closed_error(joined->error()));
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined.has_value());
+    CHECK(closed_error(joined.error()));
     co_return true;
 }
 
@@ -253,17 +246,16 @@ mx::task<bool> watch_probe() {
     auto first = mx::spawn(watch_waiter(*receiver_a, &woken));
     auto second = mx::spawn(watch_waiter(*receiver_b, &woken));
     auto third = mx::spawn(watch_waiter(*receiver_c, &woken));
-    CHECK(first.has_value() && second.has_value() && third.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto next = sender.send(3);
     CHECK(next.has_value());
-    auto a = co_await std::move(*first);
-    auto b = co_await std::move(*second);
-    auto c = co_await std::move(*third);
-    CHECK(a.has_value() && a->has_value());
-    CHECK(b.has_value() && b->has_value());
-    CHECK(c.has_value() && c->has_value());
+    auto a = co_await std::move(first);
+    auto b = co_await std::move(second);
+    auto c = co_await std::move(third);
+    CHECK(a.has_value());
+    CHECK(b.has_value());
+    CHECK(c.has_value());
     CHECK(woken.load(std::memory_order_relaxed) == 3);
     auto latest = receiver.borrow_and_update();
     CHECK(latest.has_value() && *latest == 3);
@@ -281,15 +273,13 @@ mx::task<bool> watch_close_waiter_probe() {
     CHECK(made.has_value());
     std::atomic<int> woken{0};
     auto waiter = mx::spawn(watch_waiter(made->receiver, &woken));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto closed = made->sender.close();
     CHECK(closed.has_value());
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(closed_error(joined->error()));
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined.has_value());
+    CHECK(closed_error(joined.error()));
     CHECK(woken.load(std::memory_order_relaxed) == 0);
     co_return true;
 }
@@ -375,14 +365,12 @@ mx::task<bool> broadcast_probe() {
 
     // A cancelled receive keeps the position untouched for the next receive.
     auto waiter = mx::spawn(broadcast_recv_once(first));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
-    waiter->cancel();
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(joined->error() ==
+    waiter.cancel();
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined.has_value());
+    CHECK(joined.error() ==
           std::make_error_code(std::errc::operation_canceled));
     auto sent = sender.send(8);
     CHECK(sent.has_value());
@@ -402,15 +390,13 @@ mx::task<bool> broadcast_close_waiter_probe() {
     auto made = mx::channel::make_broadcast<int>(4);
     CHECK(made.has_value());
     auto waiter = mx::spawn(broadcast_recv_once(made->receiver));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto closed = made->sender.close();
     CHECK(closed.has_value());
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(closed_error(joined->error()));
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined.has_value());
+    CHECK(closed_error(joined.error()));
     co_return true;
 }
 
@@ -466,7 +452,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result || !*result) {
+        if (!result) {
             std::fprintf(stderr, "channel matrix probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

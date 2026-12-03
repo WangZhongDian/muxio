@@ -56,21 +56,14 @@ mx::task<mx::status<mx::error_code>> multi_accept_server(const net::TcpListener&
         if (!accepted) {
             co_return mx::fail(std::move(accepted).error());
         }
-        auto session = mx::spawn(
-            echo_session_handler(std::move(*accepted), rounds, payload_size));
-        if (!session) {
-            co_return mx::fail(std::move(session).error());
-        }
-        sessions.push_back(std::move(*session));
+        sessions.push_back(mx::spawn(
+            echo_session_handler(std::move(*accepted), rounds, payload_size)));
     }
 
     for (std::size_t i = 0; i < connections; ++i) {
         auto r = co_await std::move(sessions[i]);
         if (!r) {
             co_return mx::fail(std::move(r).error());
-        }
-        if (!*r) {
-            co_return mx::fail(std::move(*r).error());
         }
     }
     co_return mx::status<mx::error_code>{};
@@ -124,20 +117,14 @@ bool run_concurrent_echo_stress(const char* label,
 
         auto server = mx::spawn(
             multi_accept_server(listener, connections, rounds, payload_size));
-        if (!server) {
-            co_return mx::fail(std::move(server).error());
-        }
 
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> clients;
         clients.reserve(connections);
 
         const auto t0 = Clock::now();
         for (std::size_t i = 0; i < connections; ++i) {
-            auto c = mx::spawn(echo_client_worker(ep, i, rounds, payload_size));
-            if (!c) {
-                co_return mx::fail(std::move(c).error());
-            }
-            clients.push_back(std::move(*c));
+            clients.push_back(
+                mx::spawn(echo_client_worker(ep, i, rounds, payload_size)));
         }
 
         for (std::size_t i = 0; i < connections; ++i) {
@@ -145,16 +132,10 @@ bool run_concurrent_echo_stress(const char* label,
             if (!cr) {
                 co_return mx::fail(std::move(cr).error());
             }
-            if (!*cr) {
-                co_return mx::fail(std::move(*cr).error());
-            }
         }
-        auto sr = co_await std::move(*server);
+        auto sr = co_await std::move(server);
         if (!sr) {
             co_return mx::fail(std::move(sr).error());
-        }
-        if (!*sr) {
-            co_return mx::fail(std::move(*sr).error());
         }
         const auto t1 = Clock::now();
         elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -162,7 +143,7 @@ bool run_concurrent_echo_stress(const char* label,
     };
 
     auto res = runtime.block_on(driver());
-    if (!res || !*res) {
+    if (!res) {
         std::printf("  [FAIL] %s concurrent echo stress failed\n", label);
         return false;
     }
@@ -227,9 +208,6 @@ bool run_bulk_stream_bench(const char* label,
 
         auto server = mx::spawn(
             stream_sink_server(listener, chunk_size, chunk_count, bytes_received));
-        if (!server) {
-            co_return mx::fail(std::move(server).error());
-        }
 
         auto connected = co_await net::connect(listener.local_endpoint());
         if (!connected) {
@@ -256,18 +234,15 @@ bool run_bulk_stream_bench(const char* label,
         const auto t1 = Clock::now();
         elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        auto sr = co_await std::move(*server);
+        auto sr = co_await std::move(server);
         if (!sr) {
             co_return mx::fail(std::move(sr).error());
-        }
-        if (!*sr) {
-            co_return mx::fail(std::move(*sr).error());
         }
         co_return mx::status<mx::error_code>{};
     };
 
     auto res = runtime.block_on(driver());
-    if (!res || !*res || bytes_received != total_bytes) {
+    if (!res || bytes_received != total_bytes) {
         std::printf("  [FAIL] %s bulk stream benchmark failed\n", label);
         return false;
     }
@@ -301,31 +276,25 @@ bool run_connection_churn_stress(const char* label,
         const net::Endpoint ep = listener.local_endpoint();
 
         auto server = mx::spawn(multi_accept_server(listener, total_conns, 1, 16));
-        if (!server) {
-            co_return mx::fail(std::move(server).error());
-        }
 
         const auto t0 = Clock::now();
         for (std::size_t w = 0; w < waves; ++w) {
             std::vector<mx::JoinHandle<mx::status<mx::error_code>>> batch;
             batch.reserve(conns_per_wave);
             for (std::size_t c = 0; c < conns_per_wave; ++c) {
-                auto h = mx::spawn(echo_client_worker(ep, w * conns_per_wave + c, 1, 16));
-                if (!h) {
-                    co_return mx::fail(std::move(h).error());
-                }
-                batch.push_back(std::move(*h));
+                batch.push_back(mx::spawn(
+                    echo_client_worker(ep, w * conns_per_wave + c, 1, 16)));
             }
             for (std::size_t c = 0; c < conns_per_wave; ++c) {
                 auto r = co_await std::move(batch[c]);
-                if (!r || !*r) {
-                    co_return mx::fail(r ? std::move(*r).error() : std::move(r).error());
+                if (!r) {
+                    co_return mx::fail(std::move(r).error());
                 }
             }
         }
-        auto sr = co_await std::move(*server);
-        if (!sr || !*sr) {
-            co_return mx::fail(sr ? std::move(*sr).error() : std::move(sr).error());
+        auto sr = co_await std::move(server);
+        if (!sr) {
+            co_return mx::fail(std::move(sr).error());
         }
         const auto t1 = Clock::now();
         elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -333,7 +302,7 @@ bool run_connection_churn_stress(const char* label,
     };
 
     auto res = runtime.block_on(driver());
-    if (!res || !*res) {
+    if (!res) {
         std::printf("  [FAIL] %s connection churn stress failed\n", label);
         return false;
     }

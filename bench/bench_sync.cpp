@@ -75,19 +75,12 @@ bool run_mutex_contention(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            auto h = mx::spawn(contended_mutex_worker(mtx, loops_per_coro, counter));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+            handles.push_back(mx::spawn(contended_mutex_worker(mtx, loops_per_coro, counter)));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
             if (!r) {
                 co_return mx::fail(std::move(r).error());
-            }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
             }
         }
         co_return mx::status<mx::error_code>{};
@@ -96,7 +89,7 @@ bool run_mutex_contention(const char* label,
     const auto t0 = Clock::now();
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
-    if (!res || !*res || counter != total_ops) {
+    if (!res || counter != total_ops) {
         std::printf("  [FAIL] %s mutex contention failed (counter=%zu/%zu)\n",
                     label, counter, total_ops);
         return false;
@@ -151,19 +144,12 @@ bool run_semaphore_stress(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            auto h = mx::spawn(semaphore_worker(sem, active, peak_active, completed));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+            handles.push_back(mx::spawn(semaphore_worker(sem, active, peak_active, completed)));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
             if (!r) {
                 co_return mx::fail(std::move(r).error());
-            }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
             }
         }
         co_return mx::status<mx::error_code>{};
@@ -173,7 +159,7 @@ bool run_semaphore_stress(const char* label,
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || completed.load() != coros || peak_active.load() > permits) {
+    if (!res || completed.load() != coros || peak_active.load() > permits) {
         std::printf("  [FAIL] %s semaphore stress failed (completed=%zu, peak=%zu/%zu)\n",
                     label, completed.load(), peak_active.load(), permits);
         return false;
@@ -248,21 +234,14 @@ bool run_rwlock_stress(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            auto h = mx::spawn(rwlock_worker(rw, i, ops_per_coro, write_every,
+            handles.push_back(mx::spawn(rwlock_worker(rw, i, ops_per_coro, write_every,
                                              active_readers, writer_active,
-                                             shared_value, observed_sum));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+                                             shared_value, observed_sum)));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
             if (!r) {
                 co_return mx::fail(std::move(r).error());
-            }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
             }
         }
         co_return mx::status<mx::error_code>{};
@@ -272,7 +251,7 @@ bool run_rwlock_stress(const char* label,
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || shared_value == 0) {
+    if (!res || shared_value == 0) {
         std::printf("  [FAIL] %s rwlock stress failed\n", label);
         return false;
     }
@@ -308,11 +287,7 @@ bool run_event_broadcast_stress(const char* label, mx::Runtime<S>& runtime, std:
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(waiters);
         for (std::size_t i = 0; i < waiters; ++i) {
-            auto h = mx::spawn(waiter_fn());
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+            handles.push_back(mx::spawn(waiter_fn()));
         }
         auto y = co_await mx::yield_now();
         if (!y) {
@@ -326,9 +301,6 @@ bool run_event_broadcast_stress(const char* label, mx::Runtime<S>& runtime, std:
             if (!r) {
                 co_return mx::fail(std::move(r).error());
             }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
-            }
         }
         const auto t1 = Clock::now();
         broadcast_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -336,7 +308,7 @@ bool run_event_broadcast_stress(const char* label, mx::Runtime<S>& runtime, std:
     };
 
     auto res = runtime.block_on(driver());
-    if (!res || !*res || awakened.load() != waiters) {
+    if (!res || awakened.load() != waiters) {
         std::printf("  [FAIL] %s event broadcast stress failed\n", label);
         return false;
     }
@@ -380,19 +352,12 @@ bool run_lazy_single_flight_stress(const char* label, mx::Runtime<S>& runtime, s
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            auto h = mx::spawn(reader_coro());
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            handles.push_back(std::move(*h));
+            handles.push_back(mx::spawn(reader_coro()));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
             if (!r) {
                 co_return mx::fail(std::move(r).error());
-            }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
             }
         }
         co_return mx::status<mx::error_code>{};
@@ -402,7 +367,7 @@ bool run_lazy_single_flight_stress(const char* label, mx::Runtime<S>& runtime, s
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || init_calls.load() != 1 || total_sum.load() != coros * 42ULL) {
+    if (!res || init_calls.load() != 1 || total_sum.load() != coros * 42ULL) {
         std::printf("  [FAIL] %s lazy single-flight failed (init_calls=%zu)\n",
                     label, init_calls.load());
         return false;
@@ -431,7 +396,7 @@ int main() {
         const auto t0 = Clock::now();
         auto res = local_rt.block_on(uncontended_mutex_loop(mtx, uncontended_iters, counter));
         const auto t1 = Clock::now();
-        if (!res || !*res || counter != uncontended_iters) {
+        if (!res || counter != uncontended_iters) {
             return 1;
         }
         const double total_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();

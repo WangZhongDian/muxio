@@ -101,29 +101,25 @@ int main() {
     mx::LocalRuntime runtime;
 
     auto fetched = runtime.block_on(fetch());
-    if (!fetched || !*fetched) {
+    if (!fetched) {
         std::printf("fetch failed unexpectedly\n");
         return 1;
     }
-    std::printf("success: %s\n", (**fetched).c_str());
+    std::printf("success: %s\n", fetched->c_str());
 
     auto recovered = runtime.block_on(fetch_recovered());
-    if (!recovered || !*recovered) {
+    if (!recovered) {
         std::printf("recovery failed unexpectedly\n");
         return 1;
     }
-    std::printf("recovered: %s\n", (**recovered).c_str());
+    std::printf("recovered: %s\n", recovered->c_str());
 
     auto failed = runtime.block_on(fetch_failed());
-    if (!failed) {
-        std::printf("runtime error\n");
-        return 1;
-    }
-    if (failed->has_value()) {
+    if (failed) {
         std::printf("failure was not propagated\n");
         return 1;
     }
-    std::printf("failure: code %d\n", failed->error().code);
+    std::printf("failure: code %d\n", failed.error().code);
 
     // Loops and branches remain ordinary coroutine bodies; explicit checks are
     // the propagation form there. Flows describe one-shot linear pipelines.

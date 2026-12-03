@@ -37,10 +37,7 @@ static mx::task<mx::expected<bool, mx::error_code>> basic_probe() {
         separate_thread.store(std::this_thread::get_id() != caller);
         return std::string{"blocked"};
     });
-    if (!text) {
-        co_return mx::fail(text.error());
-    }
-    auto text_result = co_await std::move(*text);
+    auto text_result = co_await std::move(text);
     if (!text_result) {
         co_return mx::fail(text_result.error());
     }
@@ -49,28 +46,18 @@ static mx::task<mx::expected<bool, mx::error_code>> basic_probe() {
     }
 
     auto nothing = mx::spawn_blocking([] { std::this_thread::sleep_for(1ms); });
-    if (!nothing) {
-        co_return mx::fail(nothing.error());
-    }
-    auto void_result = co_await std::move(*nothing);
+    auto void_result = co_await std::move(nothing);
     if (!void_result) {
         co_return mx::fail(void_result.error());
     }
 
-    auto free_call = mx::spawn_blocking(blocking_free_function);
-    if (!free_call) {
-        co_return mx::fail(free_call.error());
-    }
-    auto free_result = co_await std::move(*free_call);
+    auto free_result = co_await mx::spawn_blocking(blocking_free_function);
     if (!free_result || *free_result != 21) {
         co_return false;
     }
 
-    auto owned = mx::spawn_blocking([] { return std::make_unique<int>(7); });
-    if (!owned) {
-        co_return mx::fail(owned.error());
-    }
-    auto owned_result = co_await std::move(*owned);
+    auto owned_result =
+        co_await mx::spawn_blocking([] { return std::make_unique<int>(7); });
     if (!owned_result) {
         co_return mx::fail(owned_result.error());
     }
@@ -86,7 +73,7 @@ static mx::task<mx::expected<bool, mx::error_code>> parallelism_probe() {
     std::atomic<int> started{0};
     std::array<IntHandle, 6> handles{};
     for (auto& handle : handles) {
-        auto submitted = mx::spawn_blocking([&active, &peak, &started] {
+        handle = mx::spawn_blocking([&active, &peak, &started] {
             started.fetch_add(1);
             const int now = active.fetch_add(1) + 1;
             int observed = peak.load(std::memory_order_relaxed);
@@ -97,10 +84,6 @@ static mx::task<mx::expected<bool, mx::error_code>> parallelism_probe() {
             active.fetch_sub(1);
             return now;
         });
-        if (!submitted) {
-            co_return mx::fail(submitted.error());
-        }
-        handle = std::move(*submitted);
     }
     for (auto& handle : handles) {
         auto result = co_await std::move(handle);
@@ -115,11 +98,7 @@ static mx::task<mx::expected<bool, mx::error_code>> parallelism_probe() {
 }
 
 static mx::task<mx::expected<bool, mx::error_code>> keep_alive_probe() {
-    auto handle = mx::spawn_blocking([] { return 1; });
-    if (!handle) {
-        co_return mx::fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await mx::spawn_blocking([] { return 1; });
     if (!result) {
         co_return mx::fail(result.error());
     }
@@ -134,11 +113,7 @@ static mx::task<mx::expected<bool, mx::error_code>> keep_alive_probe() {
 }
 
 static mx::task<mx::expected<bool, mx::error_code>> min_threads_probe() {
-    auto handle = mx::spawn_blocking([] { return 1; });
-    if (!handle) {
-        co_return mx::fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await mx::spawn_blocking([] { return 1; });
     if (!result) {
         co_return mx::fail(result.error());
     }
@@ -152,11 +127,7 @@ static mx::task<mx::expected<bool, mx::error_code>> min_threads_probe() {
     if (pool->thread_count() != 1 || pool->idle_threads() != 1) {
         co_return false;
     }
-    auto again = mx::spawn_blocking([] { return 2; });
-    if (!again) {
-        co_return mx::fail(again.error());
-    }
-    auto second = co_await std::move(*again);
+    auto second = co_await mx::spawn_blocking([] { return 2; });
     if (!second) {
         co_return mx::fail(second.error());
     }
@@ -165,15 +136,11 @@ static mx::task<mx::expected<bool, mx::error_code>> min_threads_probe() {
 
 static mx::task<mx::expected<int, mx::error_code>> abandoned_job(
     std::atomic<int>* completed) {
-    auto handle = mx::spawn_blocking([completed] {
+    auto result = co_await mx::spawn_blocking([completed] {
         std::this_thread::sleep_for(60ms);
         completed->fetch_add(1);
         return 9;
     });
-    if (!handle) {
-        co_return mx::fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
     if (!result) {
         co_return mx::fail(result.error());
     }
@@ -197,11 +164,7 @@ static mx::task<mx::expected<bool, mx::error_code>> cancellation_probe() {
     if (completed.load() != 1) {
         co_return false;
     }
-    auto follow_up = mx::spawn_blocking([] { return 5; });
-    if (!follow_up) {
-        co_return mx::fail(follow_up.error());
-    }
-    auto result = co_await std::move(*follow_up);
+    auto result = co_await mx::spawn_blocking([] { return 5; });
     if (!result) {
         co_return mx::fail(result.error());
     }
@@ -213,14 +176,10 @@ static mx::task<mx::expected<bool, mx::error_code>> stress_probe() {
     std::vector<IntHandle> handles;
     handles.reserve(200);
     for (int i = 0; i < 200; ++i) {
-        auto handle = mx::spawn_blocking([&sum, i] {
+        handles.push_back(mx::spawn_blocking([&sum, i] {
             sum.fetch_add(i, std::memory_order_relaxed);
             return i;
-        });
-        if (!handle) {
-            co_return mx::fail(handle.error());
-        }
-        handles.push_back(std::move(*handle));
+        }));
     }
     int total = 0;
     for (auto& handle : handles) {
@@ -234,11 +193,7 @@ static mx::task<mx::expected<bool, mx::error_code>> stress_probe() {
 }
 
 static mx::task<mx::expected<bool, mx::error_code>> reused_runtime_probe() {
-    auto handle = mx::spawn_blocking([] { return 3; });
-    if (!handle) {
-        co_return mx::fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await mx::spawn_blocking([] { return 3; });
     if (!result) {
         co_return mx::fail(result.error());
     }
@@ -274,12 +229,8 @@ static void check_case(const char* scheduler, const char* name, Probe probe,
 }
 
 int main() {
-    // No active runtime: submission is rejected explicitly instead of returning
-    // an invalid handle that could be mistaken for admitted work.
-    auto rejected = mx::spawn_blocking([] { return 1; });
-    CHECK(!rejected);
-    CHECK(rejected.error() ==
-          std::make_error_code(std::errc::operation_not_permitted));
+    // Submitting outside an active runtime is a fatal contract violation; the
+    // execution APIs no longer encode that misuse as a per-call result layer.
 
     struct Case {
         const char* name;

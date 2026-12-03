@@ -33,10 +33,9 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   Keep explicit checks for coroutine bodies with loops and branches.
 - Flows can start from a `task` or a synchronous `expected`, including
   `spawn`, `detach` and calls such as `TcpListener::bind`. A flow threads one
-  value with a single error layer, so
-  fan-out/join shapes and nested results (`co_await JoinHandle<T>` yields
-  `expected<T, error_code>` even when `T` is itself an `expected`, requiring an
-  explicit inner check) stay in coroutine bodies with the linear steps chained.
+  value with a single error layer. Fan-out/join shapes stay in coroutine bodies
+  with the linear steps chained; `co_await JoinHandle<T>` yields the child's
+  value directly, including when that value is itself an `expected`.
 - `task<void>` success is `co_return {};`. A fallible task must explicitly use
   `task<std::expected<T, E>>`; system APIs use
   `task<muxio::expected<T, muxio::error_code>>` or
@@ -67,6 +66,10 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 ### Blocking work
 - Synchronous calls that may block (file I/O, `getaddrinfo`, compression, CPU
   kernels) go through `spawn_blocking`; never block a scheduler worker.
+- `spawn_blocking(fn)` returns `BlockingJoinHandle<R>` directly. Awaiting it
+  yields the invocation result in one layer: plain values become
+  `expected<U, error_code>`, an `expected<U, E>` keeps its own domain, and
+  `void` becomes `status<error_code>`.
 - `BlockingPool` is owned by the Runtime. Configure it before the first job;
   cancellation abandons only the wait, while the function still runs and its
   result is destroyed by the worker.
@@ -75,6 +78,16 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   bodies in long-lived programs.
 
 ### Coroutine conventions
+- Execution boundaries are transparent: `block_on(task<T>)` and
+  `co_await JoinHandle<T>` return `T` unchanged; `spawn(task<T>)` returns
+  `JoinHandle<T>` and `detach(task<T>)` returns `void`. Never add a runtime
+  `expected<..., error_code>` layer around a task value.
+- A task value that is already an `expected<T, E>` keeps that single error
+  layer. `timeout` and blocking waits flatten it instead of nesting, so their
+  new failures (timeout/cancellation) must be expressible in `E`; the existing
+  constraints require `E` to be constructible from `error_code`. Misuse
+  (invalid task, no active runtime, concurrent `block_on`) is a fatal contract
+  violation; `RuntimeHandle`/`JoinSet` admission remains explicitly fallible.
 - `task<T>` is lazy (`initial_suspend` = `suspend_always`).
 - `final_suspend` uses symmetric transfer. Never change it to `suspend_never`.
 - Detached tasks self-destroy via the in-frame `Reaper`. **Never `destroy()` yourself inside `final_suspend`.**

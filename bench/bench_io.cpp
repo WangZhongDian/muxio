@@ -31,8 +31,6 @@ static mx::task<mx::status<mx::error_code>> round_trip(std::size_t rounds, std::
     if (!_muxio_try_27) co_return mx::fail(std::move(_muxio_try_27).error());
     auto listener = std::move(*bound);
     auto server = mx::spawn(echo_server(listener, rounds));
-    auto&& _muxio_try_30 = server;
-    if (!_muxio_try_30) co_return mx::fail(std::move(_muxio_try_30).error());
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_33 = connected;
@@ -50,15 +48,12 @@ static mx::task<mx::status<mx::error_code>> round_trip(std::size_t rounds, std::
         *total_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
     }
-    while (!server->done()) {
+    while (!server.done()) {
         auto&& _muxio_try_46 = co_await mx::sleep_for(std::chrono::microseconds{1});
         if (!_muxio_try_46) co_return mx::fail(std::move(_muxio_try_46).error());
     }
-    auto server_result = co_await std::move(*server);
-    auto&& _muxio_try_49 = server_result;
-    if (!_muxio_try_49) co_return mx::fail(std::move(_muxio_try_49).error());
-    auto&& _muxio_try_50 = *server_result;
-    if (!_muxio_try_50) co_return mx::fail(std::move(_muxio_try_50).error());
+    auto server_result = co_await std::move(server);
+    if (!server_result) co_return mx::fail(std::move(server_result).error());
     if (received != sent) {
         co_return mx::fail(std::errc::protocol_error);
     }
@@ -74,10 +69,7 @@ int main() {
         std::printf("I/O benchmark runtime failed: %s\n", r.error().message().c_str());
         return 1;
     }
-    if (!*r) {
-        std::printf("I/O benchmark failed: %s\n", r->error().message().c_str());
-        return 1;
-    }
+
     std::printf("TCP 1-byte round trip: %.0f ns (%zu samples)\n",
                 static_cast<double>(total_ns) / (warmup + rounds), warmup + rounds);
     return 0;

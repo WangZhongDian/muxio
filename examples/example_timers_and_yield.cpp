@@ -35,11 +35,7 @@ int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(timeline());
     if (!result) {
-        std::printf("timer runtime error: %s\n", result.error().message().c_str());
-        return 1;
-    }
-    if (!*result) {
-        std::printf("timer error: %s\n", result->error().message().c_str());
+        std::printf("timer error: %s\n", result.error().message().c_str());
         return 1;
     }
     return 0;

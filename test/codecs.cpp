@@ -49,22 +49,16 @@ tcp_pair() {
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(accept_one(std::move(listener)));
-    if (!server) {
-        co_return result_type{mx::fail(server.error())};
-    }
     auto client = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     if (!client) {
         co_return result_type{mx::fail(client.error())};
     }
-    auto accepted = co_await std::move(*server);
+    auto accepted = co_await std::move(server);
     if (!accepted) {
         co_return result_type{mx::fail(accepted.error())};
     }
-    if (!*accepted) {
-        co_return result_type{mx::fail((*accepted).error())};
-    }
-    co_return std::pair{std::move(*client), std::move(**accepted)};
+    co_return std::pair{std::move(*client), std::move(*accepted)};
 }
 
 static mx::task<mx::status<mx::error_code>> lines_echo_server(net::TcpStream stream,
@@ -150,7 +144,6 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     REQUIRE(pair.has_value());
     auto [client_stream, server_stream] = std::move(*pair);
     auto server = mx::spawn(lines_echo_server(std::move(server_stream), 3));
-    REQUIRE(server.has_value());
 
     mx::io::Framed<net::TcpStream, mx::io::LinesCodec> client{std::move(client_stream)};
     REQUIRE((co_await client.send("alpha")).has_value());
@@ -162,8 +155,8 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     REQUIRE(first.has_value() && second.has_value() && third.has_value());
     REQUIRE(*first == "alpha" && *second == "beta" && *third == "gamma");
 
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
 
     // Multiple raw frames arriving in one read are drained from the buffer
     // before a second read syscall is issued.
@@ -171,7 +164,6 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     REQUIRE(pair2.has_value());
     auto [client_stream2, server_stream2] = std::move(*pair2);
     auto server2 = mx::spawn(lines_echo_server(std::move(server_stream2), 3));
-    REQUIRE(server2.has_value());
     auto sent = co_await client_stream2.write_all("one\ntwo\nthree\n");
     REQUIRE(sent.has_value());
     mx::io::Framed<net::TcpStream, mx::io::LinesCodec> reader{std::move(client_stream2)};
@@ -180,8 +172,8 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     auto line3 = co_await reader.next();
     REQUIRE(line1 && line2 && line3);
     REQUIRE(*line1 == "one" && *line2 == "two" && *line3 == "three");
-    auto joined2 = co_await std::move(*server2);
-    REQUIRE(joined2.has_value() && *joined2);
+    auto joined2 = co_await std::move(server2);
+    REQUIRE(joined2.has_value());
     co_return true;
 }
 
@@ -207,7 +199,6 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
     REQUIRE(pair.has_value());
     auto [client_stream, server_stream] = std::move(*pair);
     auto server = mx::spawn(length_echo_server(std::move(server_stream), 2));
-    REQUIRE(server.has_value());
 
     mx::io::Framed<net::TcpStream, mx::io::LengthDelimitedCodec> client{
         std::move(client_stream)};
@@ -220,15 +211,14 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
     REQUIRE(*first == "hello");
     REQUIRE(*second == large);
 
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
 
     // A frame split across two writes is assembled by the codec buffer.
     auto pair2 = co_await tcp_pair();
     REQUIRE(pair2.has_value());
     auto [client_stream2, server_stream2] = std::move(*pair2);
     auto server2 = mx::spawn(length_echo_server(std::move(server_stream2), 1));
-    REQUIRE(server2.has_value());
     std::string encoded;
     mx::io::LengthDelimitedCodec codec;
     REQUIRE(codec.encode("split", encoded).has_value());
@@ -239,8 +229,8 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
         std::move(client_stream2)};
     auto message = co_await reader.next();
     REQUIRE(message.has_value() && *message == "split");
-    auto joined2 = co_await std::move(*server2);
-    REQUIRE(joined2.has_value() && *joined2);
+    auto joined2 = co_await std::move(server2);
+    REQUIRE(joined2.has_value());
     co_return true;
 }
 

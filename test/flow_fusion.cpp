@@ -402,18 +402,13 @@ mx::task<IntResult> timeout_flow_root(bool* observed) {
 
 mx::task<IntResult> in_flight_cancel_root(bool* started, bool* observed) {
     mx::sync::Event ready;
-    auto spawned = mx::spawn(
+    auto child = mx::spawn(
         mx::flow(source_value(4))
             .and_then([&ready, observed](int value) {
                 ready.set();
                 return cancellable_step(value, observed);
             })
             .run());
-    if (!spawned) {
-        co_return mx::fail(spawned.error());
-    }
-
-    auto child = std::move(*spawned);
     auto wait_status = co_await ready.wait();
     if (!wait_status) {
         co_return mx::fail(wait_status.error());
@@ -425,10 +420,7 @@ mx::task<IntResult> in_flight_cancel_root(bool* started, bool* observed) {
     if (!joined) {
         co_return mx::fail(joined.error());
     }
-    if (!*joined) {
-        co_return mx::fail((*joined).error());
-    }
-    co_return **joined;
+    co_return *joined;
 }
 
 void test_heterogeneous_local() {
@@ -450,8 +442,7 @@ void test_heterogeneous_local() {
             .run());
 
     CHECK(result.has_value());
-    CHECK(result->has_value());
-    CHECK(**result == 13);
+    CHECK(*result == 13);
     CHECK(tapped == 13);
     CHECK(mapped_errors == 0);
 }
@@ -468,14 +459,12 @@ void test_void_local() {
             .map([] { return 42; })
             .run());
     CHECK(success.has_value());
-    CHECK(success->has_value());
-    CHECK(**success == 42);
+    CHECK(*success == 42);
     CHECK(taps == 1);
 
     auto failed = runtime.block_on(mx::flow(void_failure()).tap_error([](const mx::error_code&) {}).run());
-    CHECK(failed.has_value());
-    CHECK(!failed->has_value());
-    CHECK(failed->error() == std::errc::permission_denied);
+    CHECK(!failed.has_value());
+    CHECK(failed.error() == std::errc::permission_denied);
 }
 
 void test_move_only_local() {
@@ -489,8 +478,7 @@ void test_move_only_local() {
             })
             .run());
     CHECK(payload_result.has_value());
-    CHECK(payload_result->has_value());
-    CHECK(**payload_result == 28);
+    CHECK(*payload_result == 28);
     CHECK(payload == nullptr);
 
     auto error_multiplier = std::make_unique<int>(2);
@@ -501,16 +489,14 @@ void test_move_only_local() {
                 return AppError{error.code * *multiplier};
             })
             .run());
-    CHECK(mapped.has_value());
-    CHECK(!mapped->has_value());
-    CHECK(mapped->error() == AppError{46});
+    CHECK(!mapped.has_value());
+    CHECK(mapped.error() == AppError{46});
     CHECK(error_multiplier == nullptr);
 
     auto consumed = runtime.block_on(
         mx::flow(move_payload_source()).and_then(consume_move_payload).run());
     CHECK(consumed.has_value());
-    CHECK(consumed->has_value());
-    CHECK(**consumed == 21);
+    CHECK(*consumed == 21);
 }
 
 void test_async_reference_lifetimes_local() {
@@ -527,8 +513,7 @@ void test_async_reference_lifetimes_local() {
             })
             .run());
     CHECK(const_ref_result.has_value());
-    CHECK(const_ref_result->has_value());
-    CHECK(**const_ref_result == 18);
+    CHECK(*const_ref_result == 18);
     CHECK(const_observed == 17);
     CHECK(const_suspended);
     CHECK(!payload_alive);
@@ -546,8 +531,7 @@ void test_async_reference_lifetimes_local() {
             })
             .run());
     CHECK(rvalue_result.has_value());
-    CHECK(rvalue_result->has_value());
-    CHECK(**rvalue_result == 19);
+    CHECK(*rvalue_result == 19);
     CHECK(rvalue_observed == 17);
     CHECK(rvalue_suspended);
     CHECK(!payload_alive);
@@ -564,8 +548,7 @@ void test_async_reference_lifetimes_local() {
             })
             .run());
     CHECK(recovered.has_value());
-    CHECK(recovered->has_value());
-    CHECK(**recovered == 26);
+    CHECK(*recovered == 26);
     CHECK(error_observed == 23);
     CHECK(error_suspended);
     CHECK(!error_alive);
@@ -600,8 +583,7 @@ void test_error_skip_and_recover_local() {
             .run());
 
     CHECK(recovered.has_value());
-    CHECK(recovered->has_value());
-    CHECK(**recovered == observed_error + 31);
+    CHECK(*recovered == observed_error + 31);
     CHECK(!skipped_async);
     CHECK(!skipped_map);
     CHECK(observed_error == static_cast<int>(std::errc::invalid_argument) + 30);
@@ -613,8 +595,7 @@ void test_error_skip_and_recover_local() {
             .recover(recover_async)
             .run());
     CHECK(async_recovered.has_value());
-    CHECK(async_recovered->has_value());
-    CHECK(**async_recovered == static_cast<int>(std::errc::invalid_argument) + 15);
+    CHECK(*async_recovered == static_cast<int>(std::errc::invalid_argument) + 15);
 
     bool success_error_map_called = false;
     auto success = runtime.block_on(
@@ -625,8 +606,7 @@ void test_error_skip_and_recover_local() {
             })
             .run());
     CHECK(success.has_value());
-    CHECK(success->has_value());
-    CHECK(**success == 6);
+    CHECK(*success == 6);
     CHECK(!success_error_map_called);
 
     int mapped = 0;
@@ -643,9 +623,8 @@ void test_error_skip_and_recover_local() {
             .map_error(map_error)
             .tap_error([](const AppError&) {})
             .run());
-    CHECK(still_failed.has_value());
-    CHECK(!still_failed->has_value());
-    CHECK(still_failed->error() ==
+    CHECK(!still_failed.has_value());
+    CHECK(still_failed.error() ==
           AppError{static_cast<int>(std::errc::invalid_argument) + 10});
     CHECK(mapped == 0);
 }
@@ -667,8 +646,7 @@ void test_tap_forwarding_lifetimes_local() {
                 })
                 .run());
         CHECK(result.has_value());
-        CHECK(result->has_value());
-        CHECK((**result).value == 17);
+        CHECK((*result).value == 17);
         CHECK(observed_value == 17);
         CHECK(observed_destructions == 0);
         CHECK(payload_alive);
@@ -690,9 +668,8 @@ void test_tap_forwarding_lifetimes_local() {
                     observed_error_destructions = error_destructions;
                 })
                 .run());
-        CHECK(error_result.has_value());
-        CHECK(!error_result->has_value());
-        CHECK(error_result->error() == MoveError{23});
+        CHECK(!error_result.has_value());
+        CHECK(error_result.error() == MoveError{23});
         CHECK(observed_error == 23);
         CHECK(observed_error_destructions == 0);
         CHECK(error_alive);
@@ -724,8 +701,7 @@ void test_laziness_and_direct_await() {
     mx::LocalRuntime runtime;
     auto direct = runtime.block_on(direct_await_flow());
     CHECK(direct.has_value());
-    CHECK(direct->has_value());
-    CHECK(**direct == 11);
+    CHECK(*direct == 11);
 }
 
 std::size_t measure_append_allocations(std::size_t& run_allocations) {
@@ -781,9 +757,8 @@ void run_timeout_and_cancel_local() {
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(timeout_flow_root(&timeout_observed));
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::timed_out);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::timed_out);
         timeout_started = timeout_observed;
     }
     CHECK(timeout_started);
@@ -793,9 +768,8 @@ void run_timeout_and_cancel_local() {
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(in_flight_cancel_root(&started, &cancelled));
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::operation_canceled);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::operation_canceled);
     }
     CHECK(started);
     CHECK(cancelled);
@@ -807,9 +781,8 @@ void run_timeout_and_cancel_multiworker() {
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 4}};
         auto result = runtime.block_on(timeout_flow_root(&timeout_observed));
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::timed_out);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::timed_out);
         timeout_started = timeout_observed;
     }
     CHECK(timeout_started);
@@ -819,9 +792,8 @@ void run_timeout_and_cancel_multiworker() {
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 4}};
         auto result = runtime.block_on(in_flight_cancel_root(&started, &cancelled));
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::operation_canceled);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::operation_canceled);
     }
     CHECK(started);
     CHECK(cancelled);

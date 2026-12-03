@@ -50,11 +50,8 @@ bool run_oneshot_stress(const char* label, mx::Runtime<S>& runtime, std::size_t 
                 co_return mx::fail(std::move(pair).error());
             }
             receivers.push_back(std::move(pair->receiver));
-            auto h = mx::spawn(oneshot_producer(std::move(pair->sender), i + 1));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            producers.push_back(std::move(*h));
+            producers.push_back(
+                mx::spawn(oneshot_producer(std::move(pair->sender), i + 1)));
         }
 
         for (std::size_t i = 0; i < count; ++i) {
@@ -69,9 +66,6 @@ bool run_oneshot_stress(const char* label, mx::Runtime<S>& runtime, std::size_t 
             if (!r) {
                 co_return mx::fail(std::move(r).error());
             }
-            if (!*r) {
-                co_return mx::fail(std::move(*r).error());
-            }
         }
         co_return mx::status<mx::error_code>{};
     };
@@ -80,7 +74,7 @@ bool run_oneshot_stress(const char* label, mx::Runtime<S>& runtime, std::size_t 
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || sum != expected) {
+    if (!res || sum != expected) {
         std::printf("  [FAIL] %s oneshot stress failed\n", label);
         return false;
     }
@@ -141,21 +135,15 @@ bool run_mpsc_spsc_bench(const char* label,
             co_return mx::fail(std::move(chan).error());
         }
         auto prod = mx::spawn(mpsc_producer_loop(std::move(chan->sender), 1, messages));
-        if (!prod) {
-            co_return mx::fail(std::move(prod).error());
-        }
         auto cons = mx::spawn(mpsc_consumer_loop(std::move(chan->receiver), messages, sum));
-        if (!cons) {
-            co_return mx::fail(std::move(cons).error());
-        }
 
-        auto pr = co_await std::move(*prod);
-        if (!pr || !*pr) {
-            co_return mx::fail(pr ? std::move(*pr).error() : std::move(pr).error());
+        auto pr = co_await std::move(prod);
+        if (!pr) {
+            co_return mx::fail(std::move(pr).error());
         }
-        auto cr = co_await std::move(*cons);
-        if (!cr || !*cr) {
-            co_return mx::fail(cr ? std::move(*cr).error() : std::move(cr).error());
+        auto cr = co_await std::move(cons);
+        if (!cr) {
+            co_return mx::fail(std::move(cr).error());
         }
         co_return mx::status<mx::error_code>{};
     };
@@ -164,7 +152,7 @@ bool run_mpsc_spsc_bench(const char* label,
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || sum != expected) {
+    if (!res || sum != expected) {
         std::printf("  [FAIL] %s mpsc spsc failed\n", label);
         return false;
     }
@@ -203,38 +191,29 @@ bool run_mpsc_fan_in_stress(const char* label,
         producers.reserve(producers_count);
 
         auto cons = mx::spawn(mpsc_consumer_loop(std::move(chan->receiver), total_messages, sum));
-        if (!cons) {
-            co_return mx::fail(std::move(cons).error());
-        }
 
         for (std::size_t p = 0; p + 1 < producers_count; ++p) {
             auto cloned = chan->sender.clone();
             if (!cloned) {
                 co_return mx::fail(std::move(cloned).error());
             }
-            auto h = mx::spawn(mpsc_producer_loop(std::move(*cloned), 1, msgs_per_producer));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            producers.push_back(std::move(*h));
+            producers.push_back(mx::spawn(
+                mpsc_producer_loop(std::move(*cloned), 1, msgs_per_producer)));
         }
         {
-            auto h = mx::spawn(mpsc_producer_loop(std::move(chan->sender), 1, msgs_per_producer));
-            if (!h) {
-                co_return mx::fail(std::move(h).error());
-            }
-            producers.push_back(std::move(*h));
+            producers.push_back(mx::spawn(
+                mpsc_producer_loop(std::move(chan->sender), 1, msgs_per_producer)));
         }
 
         for (std::size_t p = 0; p < producers_count; ++p) {
             auto pr = co_await std::move(producers[p]);
-            if (!pr || !*pr) {
-                co_return mx::fail(pr ? std::move(*pr).error() : std::move(pr).error());
+            if (!pr) {
+                co_return mx::fail(std::move(pr).error());
             }
         }
-        auto cr = co_await std::move(*cons);
-        if (!cr || !*cr) {
-            co_return mx::fail(cr ? std::move(*cr).error() : std::move(cr).error());
+        auto cr = co_await std::move(cons);
+        if (!cr) {
+            co_return mx::fail(std::move(cr).error());
         }
         co_return mx::status<mx::error_code>{};
     };
@@ -243,7 +222,7 @@ bool run_mpsc_fan_in_stress(const char* label,
     auto res = runtime.block_on(driver());
     const auto t1 = Clock::now();
 
-    if (!res || !*res || sum != expected_sum) {
+    if (!res || sum != expected_sum) {
         std::printf("  [FAIL] %s mpsc fan-in failed (sum=%llu/%llu)\n",
                     label, static_cast<unsigned long long>(sum),
                     static_cast<unsigned long long>(expected_sum));

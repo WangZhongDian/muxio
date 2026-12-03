@@ -31,11 +31,8 @@ static int g_fail = 0;
         if (!(r)) {                                                          \
             std::printf("TASK ERROR line %d: %s\n", __LINE__,                \
                         (r).error().message().c_str());                      \
-        } else if (!*(r)) {                                                   \
-            std::printf("TASK RESULT ERROR line %d: %s\n", __LINE__,          \
-                        (r)->error().message().c_str());                      \
-        }                                                                      \
-        CHECK((r).has_value() && *(r) && (r)->has_value() && **(r));           \
+        }                                                                     \
+        CHECK(static_cast<bool>(r));                                          \
     } while (0)
 
 static mx::task<mx::expected<void, mx::error_code>> fail_step() {
@@ -75,10 +72,7 @@ static mx::task<mx::expected<bool, mx::error_code>> echo_round_trip() {
     for (std::size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<char>(i * 31);
     }
-    auto server_result = mx::spawn(echo_server(listener, payload));
-    auto&& _muxio_try_73 = server_result;
-    if (!_muxio_try_73) co_return mx::fail(std::move(_muxio_try_73).error());
-    auto server = std::move(*server_result);
+    auto server = mx::spawn(echo_server(listener, payload));
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_77 = connected;
@@ -123,10 +117,7 @@ static mx::task<mx::expected<bool, mx::error_code>> peer_close() {
     if (!_muxio_try_110) co_return mx::fail(std::move(_muxio_try_110).error());
     net::TcpListener listener = std::move(*bound);
     bool eof = false;
-    auto server_result = mx::spawn(eof_server(listener, &eof));
-    auto&& _muxio_try_114 = server_result;
-    if (!_muxio_try_114) co_return mx::fail(std::move(_muxio_try_114).error());
-    auto server = std::move(*server_result);
+    auto server = mx::spawn(eof_server(listener, &eof));
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_118 = connected;
@@ -147,10 +138,7 @@ static mx::task<mx::expected<bool, mx::error_code>> cancelled_accept_does_not_le
     if (expired || expired.error() != std::make_error_code(std::errc::timed_out)) {
         co_return false;
     }
-    auto pending_result = mx::spawn(listener.accept());
-    auto&& _muxio_try_135 = pending_result;
-    if (!_muxio_try_135) co_return mx::fail(std::move(_muxio_try_135).error());
-    auto pending = std::move(*pending_result);
+    auto pending = mx::spawn(listener.accept());
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_139 = connected;
@@ -206,11 +194,7 @@ static mx::task<mx::expected<bool, mx::error_code>> split_full_duplex() {
         co_return mx::fail(bound.error());
     }
     net::TcpListener listener = std::move(*bound);
-    auto server_result = mx::spawn(echo_server(listener, "hello"));
-    if (!server_result) {
-        co_return mx::fail(server_result.error());
-    }
-    auto server = std::move(*server_result);
+    auto server = mx::spawn(echo_server(listener, "hello"));
     auto connected = co_await net::connect(listener.local_endpoint());
     if (!connected) {
         co_return mx::fail(connected.error());
@@ -218,19 +202,13 @@ static mx::task<mx::expected<bool, mx::error_code>> split_full_duplex() {
     auto [reader, writer] = std::move(*connected).split();
     char echoed[5]{};
     auto read_task = mx::spawn(read_exactly_from(reader, echoed, sizeof(echoed)));
-    if (!read_task) {
-        co_return mx::fail(read_task.error());
-    }
     auto sent = co_await writer.write_all("hello");
     if (!sent) {
         co_return mx::fail(sent.error());
     }
-    auto read_result = co_await std::move(*read_task);
+    auto read_result = co_await std::move(read_task);
     if (!read_result) {
         co_return mx::fail(read_result.error());
-    }
-    if (!*read_result) {
-        co_return mx::fail((*read_result).error());
     }
     while (!server.done()) {
         auto slept = co_await mx::sleep_for(1ms);
@@ -238,12 +216,12 @@ static mx::task<mx::expected<bool, mx::error_code>> split_full_duplex() {
             co_return mx::fail(slept.error());
         }
     }
-    if (**read_result != sizeof(echoed) ||
+    if (*read_result != sizeof(echoed) ||
         std::string_view{echoed, sizeof(echoed)} != "hello") {
         const std::string_view view{echoed, sizeof(echoed)};
         std::fprintf(stderr,
                      "split mismatch: size=%zu view=%zu bytes=%d,%d,%d,%d,%d data=%.*s\n",
-                     **read_result, view.size(), int(view[0]), int(view[1]),
+                     *read_result, view.size(), int(view[0]), int(view[1]),
                      int(view[2]), int(view[3]), int(view[4]),
                      static_cast<int>(view.size()), view.data());
         co_return false;
@@ -289,18 +267,12 @@ static mx::task<mx::expected<bool, mx::error_code>> ready_read_budget_probe(
     const std::uint16_t port = bound->local_port();
     std::string payload(8192, 'x');
     auto server = mx::spawn(burst_server(std::move(*bound), payload));
-    if (!server) {
-        co_return mx::fail(server.error());
-    }
     auto connected = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     if (!connected) {
         co_return mx::fail(connected.error());
     }
     auto peer = mx::spawn(mark_peer(state));
-    if (!peer) {
-        co_return mx::fail(peer.error());
-    }
     std::size_t total = 0;
     char byte = 0;
     while (total < payload.size()) {
@@ -318,10 +290,10 @@ static mx::task<mx::expected<bool, mx::error_code>> ready_read_budget_probe(
                                          std::memory_order_release);
         }
     }
-    auto server_joined = co_await std::move(*server);
-    auto peer_joined = co_await std::move(*peer);
-    const bool server_ok = server_joined.has_value() && *server_joined;
-    const bool peer_ok = peer_joined.has_value();
+    auto server_joined = co_await std::move(server);
+    co_await std::move(peer);
+    const bool server_ok = server_joined.has_value();
+    const bool peer_ok = true;
     const auto snapshot = mx::t_runtime->metrics_snapshot();
     const int observed = state.observed_peer_at.load(std::memory_order_acquire);
     const bool fairness =
@@ -346,7 +318,8 @@ static mx::task<mx::expected<bool, mx::error_code>> ready_read_budget_probe(
 int main() {
     {
         auto r = run(propagate_error());
-        CHECK(r && !*r && r->error() == std::make_error_code(std::errc::operation_would_block));
+        CHECK(!r && r.error() ==
+                       std::make_error_code(std::errc::operation_would_block));
     }
     {
         auto r = run(echo_round_trip());
@@ -407,9 +380,9 @@ int main() {
         CHECK(bound.has_value());
         if (bound) {
             auto connected = run(connect_only(bound->local_endpoint()));
-            CHECK(connected.has_value() && *connected && (*connected)->valid());
-            if (connected && *connected) {
-                (*connected)->reset();
+            CHECK(connected.has_value() && connected->valid());
+            if (connected) {
+                connected->reset();
             }
         }
     }

@@ -57,7 +57,7 @@ struct CancellationState {
                mask_depth.load(std::memory_order_acquire) == 0;
     }
     [[nodiscard]] bool arm(CancellationNode& node) noexcept;
-    void cancel_all(bool force = false) noexcept;
+    void cancel_all() noexcept;
 };
 
 struct CancellationNode {
@@ -89,7 +89,6 @@ struct TaskControl : Runnable, CancellationState {
     static constexpr std::uint8_t reclaiming_bit = 16;
     static constexpr std::uint8_t completed_bit = 32;
     static constexpr std::uint8_t resume_bit = 64;
-    static constexpr std::uint8_t abort_bit = 128;
 
     RuntimeContext* runtime = nullptr;
     std::coroutine_handle<> root{};
@@ -97,9 +96,6 @@ struct TaskControl : Runnable, CancellationState {
     void (*completion_fn)(void*) noexcept = nullptr;
     void* completion_ctx = nullptr;
     std::atomic<std::uint8_t> state{0};
-    // An aborted outcome only. A cooperative request preserves the body's
-    // actual result, including success after handling cancellation.
-    std::atomic<bool> cancelled{false};
     std::atomic<bool> root_done{false};
     bool detached = false;
     bool tracked = false;
@@ -143,11 +139,6 @@ struct TaskControl : Runnable, CancellationState {
     void cancel() noexcept {
         terminal.store(true, std::memory_order_release);
         enqueue_reason(cancelling_bit);
-    }
-
-    void abort() noexcept {
-        terminal.store(true, std::memory_order_release);
-        enqueue_reason(abort_bit);
     }
 
     [[nodiscard]] bool cancellation_pending() const noexcept { return pending(); }
@@ -269,20 +260,12 @@ struct TaskControl : Runnable, CancellationState {
         fair_.store(false, std::memory_order_relaxed);
         budget.reset();
         detail::PollBudgetScope budget_scope{budget};
-        if ((state.load(std::memory_order_acquire) & abort_bit) != 0) {
-            finish_aborted();
-            return;
-        }
 
         state.fetch_and(~cancelling_bit, std::memory_order_acq_rel);
         if (pending()) {
             // Worker delivery precedes readiness consumption. A built-in's
             // rollback callback must explicitly wake after unregistering.
             cancel_all();
-        }
-        if ((state.load(std::memory_order_acquire) & abort_bit) != 0) {
-            finish_aborted();
-            return;
         }
         const auto reasons = state.fetch_and(~resume_bit, std::memory_order_acq_rel);
         RuntimeContext* context = runtime;
@@ -295,10 +278,6 @@ struct TaskControl : Runnable, CancellationState {
             fair_.store(true, std::memory_order_relaxed);
         }
         // No frame access after resume: nested awaits transfer symmetrically.
-        if ((state.load(std::memory_order_acquire) & abort_bit) != 0) {
-            finish_aborted();
-            return;
-        }
         if (root_done.load(std::memory_order_acquire)) {
             finish_completed();
             return;
@@ -309,12 +288,6 @@ struct TaskControl : Runnable, CancellationState {
         if ((previous & scheduled_bit) != 0) {
             context->enqueue(this);
         }
-    }
-
-    void finish_aborted() noexcept {
-        cancel_all(true);
-        cancelled.store(true, std::memory_order_release);
-        finish_completed();
     }
 };
 
@@ -401,7 +374,6 @@ struct TaskPromiseBase : TaskResultStorage<T> {
 
     void schedule() noexcept { control().schedule(); }
     void cancel() noexcept { control().cancel(); }
-    void abort() noexcept { control().abort(); }
     [[nodiscard]] bool completed(Handle) const noexcept { return control_->completed(); }
 
     [[nodiscard]] RuntimeContext* runtime() const noexcept { return control_->runtime; }
@@ -469,12 +441,12 @@ inline bool CancellationState::arm(CancellationNode& node) noexcept {
     return true;
 }
 
-inline void CancellationState::cancel_all(bool force) noexcept {
+inline void CancellationState::cancel_all() noexcept {
     terminal.store(true, std::memory_order_release);
     for (;;) {
         CancellationNode* node = nullptr;
         acquire();
-        if ((!force && mask_depth.load(std::memory_order_acquire) != 0) || head == nullptr) {
+        if (mask_depth.load(std::memory_order_acquire) != 0 || head == nullptr) {
             release();
             return;
         }

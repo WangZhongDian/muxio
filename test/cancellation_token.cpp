@@ -86,16 +86,15 @@ mx::task<bool> waiter_probe() {
     auto first = mx::spawn(token_waiter(token, &woken));
     auto second = mx::spawn(token_waiter(token, &woken));
     auto third = mx::spawn(token_waiter(token, &woken));
-    CHECK(first.has_value() && second.has_value() && third.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     source.cancel();
-    auto a = co_await std::move(*first);
-    auto b = co_await std::move(*second);
-    auto c = co_await std::move(*third);
-    CHECK(a.has_value() && a->has_value());
-    CHECK(b.has_value() && b->has_value());
-    CHECK(c.has_value() && c->has_value());
+    auto a = co_await std::move(first);
+    auto b = co_await std::move(second);
+    auto c = co_await std::move(third);
+    CHECK(a.has_value());
+    CHECK(b.has_value());
+    CHECK(c.has_value());
     CHECK(woken.load(std::memory_order_relaxed) == 3);
     co_return true;
 }
@@ -105,14 +104,12 @@ mx::task<bool> task_cancellation_probe() {
     auto token = source.token();
     std::atomic<int> woken{0};
     auto waiter = mx::spawn(token_waiter(token, &woken));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
-    waiter->cancel();
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(joined->error() ==
+    waiter.cancel();
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined);
+    CHECK(joined.error() ==
           std::make_error_code(std::errc::operation_canceled));
     CHECK(woken.load(std::memory_order_relaxed) == 0);
     CHECK(!source.is_cancelled());
@@ -125,18 +122,16 @@ mx::task<bool> select_probe() {
     auto slept = co_await mx::select(
         [&] { return token.cancelled(); },
         [&] { return mx::sleep_for(ms(5)); });
-    CHECK(slept.has_value());
-    CHECK(slept->index() == 1);
-    CHECK(std::get<1>(*slept).has_value());
+    CHECK(slept.index() == 1);
+    CHECK(std::get<1>(slept).has_value());
     CHECK(!source.is_cancelled());
 
     source.cancel();
     auto cancelled = co_await mx::select(
         [&] { return token.cancelled(); },
         [&] { return mx::sleep_for(ms(80)); });
-    CHECK(cancelled.has_value());
-    CHECK(cancelled->index() == 0);
-    CHECK(std::get<0>(*cancelled).has_value());
+    CHECK(cancelled.index() == 0);
+    CHECK(std::get<0>(cancelled).has_value());
     co_return true;
 }
 
@@ -165,7 +160,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result || !*result) {
+        if (!result) {
             std::fprintf(stderr, "cancellation token probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

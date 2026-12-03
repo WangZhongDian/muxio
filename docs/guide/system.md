@@ -183,12 +183,10 @@ auto output = co_await muxio::timeout(
     muxio::process::output(muxio::process::Command{"/usr/bin/slow-tool"}));
 
 if (!output) {
-    // 超时：内层已被取消并 join
-} else if (!*output) {
-    // 启动或读取失败
+    // 超时、取消，或进程启动/读取失败
 } else {
-    std::printf("exit=%d\n", (*output)->status);
+    std::printf("exit=%d\n", output->status);
 }
 ```
 
-注意 `output` 是 `expected<expected<Output, error_code>, error_code>`：外层是超时层，内层是进程层。
+`process::output` 本身已经返回 `expected<Output, error_code>`，`timeout` 在这个域上直接返回同一类型，不再嵌套一层；超时和进程失败共用一个错误出口。

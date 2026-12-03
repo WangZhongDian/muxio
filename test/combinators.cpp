@@ -104,25 +104,22 @@ mx::task<bool> when_all_probe() {
                                         value_after(2, ms(40)),
                                         value_after(3, ms(40)));
     const std::uint64_t elapsed = mx::Clock::now_ns() - start;
-    CHECK(result.has_value());
-    CHECK(std::get<0>(*result) == 1);
-    CHECK(std::get<1>(*result) == 2);
-    CHECK(std::get<2>(*result) == 3);
+    CHECK(std::get<0>(result) == 1);
+    CHECK(std::get<1>(result) == 2);
+    CHECK(std::get<2>(result) == 3);
     CHECK(elapsed < std::uint64_t{100} * 1'000'000);
 
     auto mixed = co_await mx::when_all(void_after(ms(5)), value_after(9, ms(5)));
-    CHECK(mixed.has_value());
-    CHECK(std::get<0>(*mixed) == std::monostate{});
-    CHECK(std::get<1>(*mixed) == 9);
+    CHECK(std::get<0>(mixed) == std::monostate{});
+    CHECK(std::get<1>(mixed) == 9);
 
     auto empty = co_await mx::when_all();
-    CHECK(empty.has_value());
+    CHECK(std::tuple_size_v<decltype(empty)> == 0);
 
     auto immediate = co_await mx::when_all(immediate_value(4),
                                            immediate_value(5));
-    CHECK(immediate.has_value());
-    CHECK(std::get<0>(*immediate) == 4);
-    CHECK(std::get<1>(*immediate) == 5);
+    CHECK(std::get<0>(immediate) == 4);
+    CHECK(std::get<1>(immediate) == 5);
     co_return true;
 }
 
@@ -219,21 +216,18 @@ mx::task<bool> when_any_probe() {
     std::atomic<int> cancelled{0};
     auto raced = co_await mx::when_any(value_after(1, ms(40)),
                                        value_after(2, ms(5)));
-    CHECK(raced.has_value());
-    CHECK(raced->index() == 1);
-    CHECK(std::get<1>(*raced) == 2);
+    CHECK(raced.index() == 1);
+    CHECK(std::get<1>(raced) == 2);
 
     auto void_race =
         co_await mx::when_any(void_after(ms(2)), value_after(9, ms(80)));
-    CHECK(void_race.has_value());
-    CHECK(void_race->index() == 0);
-    CHECK(std::holds_alternative<std::monostate>(*void_race));
+    CHECK(void_race.index() == 0);
+    CHECK(std::holds_alternative<std::monostate>(void_race));
 
     auto cancelled_race =
         co_await mx::when_any(value_after(7, ms(20)), cancellable_child(&cancelled));
-    CHECK(cancelled_race.has_value());
-    CHECK(cancelled_race->index() == 0);
-    CHECK(std::get<0>(*cancelled_race) == 7);
+    CHECK(cancelled_race.index() == 0);
+    CHECK(std::get<0>(cancelled_race) == 7);
     // The barrier joins the loser, so its exit is already observable.
     CHECK(cancelled.load(std::memory_order_relaxed) == 1);
     co_return true;
@@ -243,37 +237,32 @@ mx::task<bool> select_probe() {
     auto slept = co_await mx::select(
         [&] { return mx::sleep_for(ms(5)); },
         [&] { return mx::sleep_for(ms(80)); });
-    CHECK(slept.has_value());
-    CHECK(slept->index() == 0);
+    CHECK(slept.index() == 0);
 
     auto mixed = co_await mx::select(
         [&] { return mx::sleep_for(ms(5)); },
         [&] { return value_after(42, ms(80)); });
-    CHECK(mixed.has_value());
-    CHECK(mixed->index() == 0);
-    CHECK(std::holds_alternative<mx::status<mx::error_code>>(*mixed));
-    CHECK(std::get<0>(*mixed).has_value());
+    CHECK(mixed.index() == 0);
+    CHECK(std::holds_alternative<mx::status<mx::error_code>>(mixed));
+    CHECK(std::get<0>(mixed).has_value());
 
     auto void_branch = co_await mx::select(
         [&] { return VoidAwaitable{}; },
         [&] { return mx::sleep_for(ms(80)); });
-    CHECK(void_branch.has_value());
-    CHECK(void_branch->index() == 0);
-    CHECK(std::holds_alternative<std::monostate>(*void_branch));
+    CHECK(void_branch.index() == 0);
+    CHECK(std::holds_alternative<std::monostate>(void_branch));
 
     auto immediate = co_await mx::select(
         [&] { return immediate_value(11); },
         [&] { return mx::sleep_for(ms(80)); });
-    CHECK(immediate.has_value());
-    CHECK(immediate->index() == 0);
-    CHECK(std::get<0>(*immediate) == 11);
+    CHECK(immediate.index() == 0);
+    CHECK(std::get<0>(immediate) == 11);
 
     auto fast_value = co_await mx::select(
         [&] { return value_after(5, ms(2)); },
         [&] { return mx::sleep_for(ms(80)); });
-    CHECK(fast_value.has_value());
-    CHECK(fast_value->index() == 0);
-    CHECK(std::get<0>(*fast_value) == 5);
+    CHECK(fast_value.index() == 0);
+    CHECK(std::get<0>(fast_value) == 5);
 
     // Cancelling the losing receive branch must roll back its registration so
     // the receiver remains usable for the next value.
@@ -284,8 +273,7 @@ mx::task<bool> select_probe() {
     auto chosen = co_await mx::select(
         [&] { return receiver.recv(); },
         [&] { return mx::sleep_for(ms(5)); });
-    CHECK(chosen.has_value());
-    CHECK(chosen->index() == 1);
+    CHECK(chosen.index() == 1);
     auto sent = co_await sender.send(7);
     CHECK(sent.has_value());
     auto received = co_await receiver.recv();
@@ -319,25 +307,6 @@ mx::task<bool> cancellation_barrier_probe() {
     co_return true;
 }
 
-mx::task<bool> abort_probe() {
-    std::atomic<int> exited{0};
-    auto spawned = mx::spawn(mx::when_all(cancellable_child(&exited),
-                                          cancellable_child(&exited)));
-    CHECK(spawned.has_value());
-    auto handle = std::move(*spawned);
-    auto started = co_await mx::sleep_for(ms(5));
-    CHECK(started.has_value());
-    handle.abort();
-    auto joined = co_await std::move(handle);
-    CHECK(!joined.has_value());
-    CHECK(joined.error() ==
-          std::make_error_code(std::errc::operation_canceled));
-    auto drained = co_await mx::sleep_for(ms(30));
-    CHECK(drained.has_value());
-    CHECK(exited.load(std::memory_order_relaxed) == 2);
-    co_return true;
-}
-
 using Probe = mx::task<bool> (*)();
 
 template <typename Runtime>
@@ -351,12 +320,11 @@ bool run_suite(Runtime& runtime, const char* name) {
         {&when_any_probe, "when_any"},
         {&select_probe, "select"},
         {&cancellation_barrier_probe, "cancellation_barrier"},
-        {&abort_probe, "abort"},
     };
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result || !*result) {
+        if (!result) {
             std::fprintf(stderr, "combinator probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

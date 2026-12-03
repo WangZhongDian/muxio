@@ -59,11 +59,13 @@ if (!yielded) co_return muxio::fail(std::move(yielded).error());
 ## block_on
 
 ```cpp
-auto result = runtime.block_on(task);
+auto result = runtime.block_on(task);   // 直接返回 task<T> 的 T
 ```
 
-- 根任务必须是有效的；无效任务返回 `state_not_recoverable`。
+- 根任务必须是有效的；无效任务、无法启动的运行时或并发调用属于契约误用，会直接终止。
 - 每次调用在**静默（quiescence）**时返回：所有被接纳的任务——包括 detached 工作——以及它们调度的清理都已完成。
+- 任务值原样返回：`task<int>` 得到 `int`，`task<expected<T, E>>` 得到 `expected<T, E>`，不会额外包装运行时错误。
+- 需要显式处理事件后端启动失败时，可在首次 `block_on` 前调用 `runtime.start()`；它返回 `status<error_code>`。`block_on` 自动启动失败则按运行时致命错误处理。
 - Runtime 可被多次 `block_on` 复用，但**不能并发调用**，也不能在 `block_on` 活动期间销毁。
 - 根任务完成不会自动取消子任务；detached 子任务不得引用已经销毁的根作用域状态。
 
@@ -84,7 +86,7 @@ auto handle = runtime.handle();          // copyable, type-erased
 auto child = handle.spawn(work());       // expected<JoinHandle<T>, error_code>
 if (!child) { /* operation_not_permitted / operation_canceled */ }
 
-auto detached = handle.spawn_detached(background_job());
+auto detached = handle.spawn_detached(background_job());   // status<error_code>
 ```
 
 | 情况 | 结果 |

@@ -190,19 +190,13 @@ public:
             }
             return expected<int, error_code>{detail::exit_status(status)};
         });
-        if (!handle) {
-            co_return result_type{fail(handle.error())};
-        }
-        auto result = co_await std::move(*handle);
+        auto result = co_await std::move(handle);
         if (!result) {
             co_return result_type{fail(result.error())};
         }
-        if (!*result) {
-            co_return *result;
-        }
         pid_ = -1;
         pidfd_.reset();
-        co_return std::move(*result);
+        co_return std::move(result);
     }
 
     /// Non-blocking reap. Returns nullopt while the child is running.
@@ -574,35 +568,23 @@ inline auto read_all(io::Fd fd) -> task<expected<std::string, error_code>> {
         co_return fail(std::errc::bad_file_descriptor);
     }
     auto out_task = spawn(detail::read_all(std::move(*out_fd)));
-    if (!out_task) {
-        co_return fail(out_task.error());
-    }
     child.close_stdout();
     auto err_task = spawn(detail::read_all(std::move(*err_fd)));
-    if (!err_task) {
-        co_return fail(err_task.error());
-    }
     child.close_stderr();
 
     auto status = co_await child.wait();
     if (!status) {
         co_return fail(status.error());
     }
-    auto out = co_await std::move(*out_task);
+    auto out = co_await std::move(out_task);
     if (!out) {
         co_return fail(out.error());
     }
-    if (!*out) {
-        co_return fail((*out).error());
-    }
-    auto err = co_await std::move(*err_task);
+    auto err = co_await std::move(err_task);
     if (!err) {
         co_return fail(err.error());
     }
-    if (!*err) {
-        co_return fail((*err).error());
-    }
-    co_return Output{.status = *status, .out = std::move(**out), .err = std::move(**err)};
+    co_return Output{.status = *status, .out = std::move(*out), .err = std::move(*err)};
 }
 
 [[nodiscard]] inline auto status(Command command) -> task<expected<int, error_code>> {

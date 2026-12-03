@@ -202,20 +202,20 @@ int main() {
         {
             mx::LocalRuntime runtime;
             auto result = runtime.block_on(output_probe());
-            CHECK(result && *result && **result);
+            CHECK(result && *result);
         }
         {
             mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 3}};
             auto moved = runtime.block_on(move_semantics_probe());
-            CHECK(moved && *moved && **moved);
+            CHECK(moved && *moved);
             auto reaped = runtime.block_on(cancelled_output_reaps_probe());
-            CHECK(reaped && *reaped && **reaped);
+            CHECK(reaped && *reaped);
             auto dir = runtime.block_on(dir_and_status_probe());
-            CHECK(dir && *dir && **dir);
+            CHECK(dir && *dir);
             auto stdin_result = runtime.block_on(stdin_probe());
-            CHECK(stdin_result && *stdin_result && **stdin_result);
+            CHECK(stdin_result && *stdin_result);
             auto killed = runtime.block_on(kill_and_try_wait_probe());
-            CHECK(killed && *killed && **killed);
+            CHECK(killed && *killed);
         }
     }
     if (g_fail == 0) {

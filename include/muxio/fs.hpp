@@ -90,21 +90,15 @@ public:
             std::lock_guard lock{state->io_mutex};
             return pal::read_file_at(state->native(), offset, storage->data(), size);
         });
-        if (!handle) {
-            co_return fail(handle.error());
-        }
-        auto read = co_await std::move(*handle);
+        auto read = co_await std::move(handle);
         if (!read) {
             co_return fail(read.error());
         }
-        if (!*read) {
-            co_return fail((*read).error());
-        }
-        if (**read > buffer.size()) {
+        if (*read > buffer.size()) {
             co_return fail(std::errc::value_too_large);
         }
-        std::memcpy(buffer.data(), storage->data(), **read);
-        co_return **read;
+        std::memcpy(buffer.data(), storage->data(), *read);
+        co_return *read;
 #endif
     }
 
@@ -143,17 +137,11 @@ public:
             std::lock_guard lock{state->io_mutex};
             return pal::write_file_at(state->native(), offset, storage->data(), size);
         });
-        if (!handle) {
-            co_return fail(handle.error());
-        }
-        auto written = co_await std::move(*handle);
+        auto written = co_await std::move(handle);
         if (!written) {
             co_return fail(written.error());
         }
-        if (!*written) {
-            co_return fail((*written).error());
-        }
-        co_return **written;
+        co_return *written;
 #endif
     }
 
@@ -168,14 +156,11 @@ public:
         auto handle = spawn_blocking([state] {
             return pal::sync_file(state->native());
         });
-        if (!handle) {
-            co_return fail(handle.error());
-        }
-        auto synced = co_await std::move(*handle);
+        auto synced = co_await std::move(handle);
         if (!synced) {
             co_return fail(synced.error());
         }
-        co_return std::move(*synced);
+        co_return std::move(synced);
 #endif
     }
 
@@ -231,17 +216,11 @@ private:
         }
         return std::make_shared<pal::FileState>(*opened);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto opened = co_await std::move(*handle);
+    auto opened = co_await std::move(handle);
     if (!opened) {
         co_return fail(opened.error());
     }
-    if (!*opened) {
-        co_return fail((*opened).error());
-    }
-    co_return File{std::move(**opened)};
+    co_return File{std::move(*opened)};
 #endif
 }
 
@@ -324,10 +303,7 @@ private:
     auto handle = spawn_blocking([path = std::move(path)] {
         return pal::path_metadata(path);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
@@ -338,56 +314,44 @@ private:
     auto handle = spawn_blocking([path = std::move(path)] {
         return pal::create_directory(path);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
-    co_return std::move(*result);
+    co_return {};
 }
 
 [[nodiscard]] inline auto create_dir_all(std::string path) -> task<status<error_code>> {
     auto handle = spawn_blocking([path = std::move(path)] {
         return pal::create_directories(path);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
-    co_return std::move(*result);
+    co_return {};
 }
 
 [[nodiscard]] inline auto remove_file(std::string path) -> task<status<error_code>> {
     auto handle = spawn_blocking([path = std::move(path)] {
         return pal::remove_file(path);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
-    co_return std::move(*result);
+    co_return {};
 }
 
 [[nodiscard]] inline auto remove_dir_all(std::string path) -> task<status<error_code>> {
     auto handle = spawn_blocking([path = std::move(path)] {
         return pal::remove_all(path);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
-    co_return std::move(*result);
+    co_return {};
 }
 
 [[nodiscard]] inline auto rename_file(std::string from, std::string to)
@@ -395,14 +359,11 @@ private:
     auto handle = spawn_blocking([from = std::move(from), to = std::move(to)] {
         return pal::rename_file(from, to);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
-    co_return std::move(*result);
+    co_return {};
 }
 
 [[nodiscard]] inline auto copy_file(std::string from, std::string to)
@@ -410,14 +371,11 @@ private:
     auto handle = spawn_blocking([from = std::move(from), to = std::move(to)] {
         return pal::copy_file(from, to);
     });
-    if (!handle) {
-        co_return fail(handle.error());
-    }
-    auto result = co_await std::move(*handle);
+    auto result = co_await std::move(handle);
     if (!result) {
         co_return fail(result.error());
     }
-    co_return std::move(*result);
+    co_return {};
 }
 
 } // namespace muxio::fs

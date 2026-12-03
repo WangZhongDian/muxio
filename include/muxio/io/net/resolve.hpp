@@ -187,14 +187,11 @@ namespace detail {
     using result_type = std::expected<std::vector<Endpoint>, error_code>;
     auto submitted = spawn_blocking(
         [host = std::move(host), port]() { return detail::resolve_sync(host, port); });
-    if (!submitted) {
-        co_return result_type{fail(submitted.error())};
-    }
-    auto resolved = co_await std::move(*submitted);
+    auto resolved = co_await std::move(submitted);
     if (!resolved) {
         co_return result_type{fail(resolved.error())};
     }
-    co_return std::move(*resolved);
+    co_return std::move(resolved);
 }
 
 namespace detail {
@@ -216,34 +213,25 @@ namespace detail {
     for (;;) {
         auto next = co_await attempts.join_next();
         if (!next) {
-            if (next.error() ==
-                std::make_error_code(std::errc::state_not_recoverable)) {
-                break;
+            // A child failure and a cancelled wait share the flat error layer.
+            // Only a sticky request on this task means the wait itself stopped.
+            auto point = co_await cancellation_point();
+            if (!point) {
+                co_return result_type{fail(point.error())};
             }
-            co_return result_type{fail(next.error())};
-        }
-        // JoinSet<T>::join_next() yields expected<expected<T, error>, error>.
-        // Here T is itself an expected, so one extra layer names the child's
-        // own result before the connection outcome.
-        auto& child = *next;
-        if (!child) {
-            last_error = child.error();
+            last_error = next.error();
             continue;
         }
-        auto& outcome = *child;
-        if (outcome.has_value()) {
-            TcpStream stream = std::move(*outcome);
-            auto cancellation = co_await cancellation_point();
-            if (!cancellation) {
-                co_return result_type{fail(cancellation.error())};
-            }
-            auto stopped = co_await attempts.shutdown();
-            if (!stopped) {
-                co_return result_type{fail(stopped.error())};
-            }
-            co_return result_type{std::move(stream)};
+        if (!next->has_value()) {
+            break;
         }
-        last_error = outcome.error();
+        TcpStream stream = std::move(**next);
+        auto cancellation = co_await cancellation_point();
+        if (!cancellation) {
+            co_return result_type{fail(cancellation.error())};
+        }
+        co_await attempts.shutdown();
+        co_return result_type{std::move(stream)};
     }
     co_return result_type{fail(last_error)};
 }

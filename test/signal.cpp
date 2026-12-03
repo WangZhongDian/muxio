@@ -32,14 +32,12 @@ static mx::task<mx::expected<bool, mx::error_code>> signal_probe() {
     REQUIRE(stream.has_value());
 
     auto pending = mx::spawn(stream->next());
-    REQUIRE(pending.has_value());
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     ::raise(SIGUSR1);
-    auto signum = co_await std::move(*pending);
+    auto signum = co_await std::move(pending);
     REQUIRE(signum.has_value());
-    REQUIRE(*signum);
-    REQUIRE(**signum == SIGUSR1);
+    REQUIRE(*signum == SIGUSR1);
 
     // A raised signal with no awaiting consumer is latched for the next await.
     ::raise(SIGUSR1);
@@ -60,13 +58,11 @@ static mx::task<mx::expected<bool, mx::error_code>> signal_probe() {
 
 static mx::task<mx::expected<bool, mx::error_code>> ctrl_c_probe() {
     auto pending = mx::spawn(mx::signal::ctrl_c());
-    REQUIRE(pending.has_value());
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     ::raise(SIGINT);
-    auto result = co_await std::move(*pending);
+    auto result = co_await std::move(pending);
     REQUIRE(result.has_value());
-    REQUIRE(*result);
     co_return true;
 }
 
@@ -76,14 +72,13 @@ static mx::task<mx::expected<bool, mx::error_code>> broadcast_probe() {
     REQUIRE(first.has_value() && second.has_value());
     auto a = mx::spawn(first->next());
     auto b = mx::spawn(second->next());
-    REQUIRE(a.has_value() && b.has_value());
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     ::raise(SIGUSR2);
-    auto ra = co_await std::move(*a);
-    auto rb = co_await std::move(*b);
-    REQUIRE(ra.has_value() && *ra && **ra == SIGUSR2);
-    REQUIRE(rb.has_value() && *rb && **rb == SIGUSR2);
+    auto ra = co_await std::move(a);
+    auto rb = co_await std::move(b);
+    REQUIRE(ra.has_value() && *ra == SIGUSR2);
+    REQUIRE(rb.has_value() && *rb == SIGUSR2);
     co_return true;
 }
 
@@ -100,13 +95,11 @@ static mx::task<mx::expected<bool, mx::error_code>> per_subscription_probe() {
     REQUIRE(a.has_value() && *a == SIGUSR1);
     auto b = co_await mx::timeout(200ms, second->next());
     REQUIRE(b.has_value());
-    REQUIRE(*b);
-    REQUIRE(**b == SIGUSR1);
+    REQUIRE(*b == SIGUSR1);
 
     // Only one outstanding next() per stream; a second call must not steal the
     // first waiter's occurrence.
     auto pending = mx::spawn(first->next());
-    REQUIRE(pending.has_value());
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     auto busy = co_await first->next();
@@ -114,8 +107,8 @@ static mx::task<mx::expected<bool, mx::error_code>> per_subscription_probe() {
     REQUIRE(busy.error() ==
             std::make_error_code(std::errc::operation_in_progress));
     ::raise(SIGUSR1);
-    auto done = co_await std::move(*pending);
-    REQUIRE(done.has_value() && *done && **done == SIGUSR1);
+    auto done = co_await std::move(pending);
+    REQUIRE(done.has_value() && *done == SIGUSR1);
     co_return true;
 }
 
@@ -124,16 +117,16 @@ int main() {
         {
             mx::LocalRuntime runtime;
             auto result = runtime.block_on(signal_probe());
-            CHECK(result && *result && **result);
+            CHECK(result && *result);
         }
         {
             mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 3}};
             auto result = runtime.block_on(ctrl_c_probe());
-            CHECK(result && *result && **result);
+            CHECK(result && *result);
             auto broadcast = runtime.block_on(broadcast_probe());
-            CHECK(broadcast && *broadcast && **broadcast);
+            CHECK(broadcast && *broadcast);
             auto per_subscription = runtime.block_on(per_subscription_probe());
-            CHECK(per_subscription && *per_subscription && **per_subscription);
+            CHECK(per_subscription && *per_subscription);
         }
     }
     if (g_fail == 0) {

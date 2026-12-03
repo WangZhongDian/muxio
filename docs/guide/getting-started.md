@@ -106,14 +106,10 @@ mx::task<mx::expected<int, mx::error_code>> application() {
 int main() {
     auto result = mx::block_on(application());
     if (!result) {
-        std::printf("runtime failed: %s\n", result.error().message().c_str());
+        std::printf("task failed: %s\n", result.error().message().c_str());
         return 1;
     }
-    if (!*result) {
-        std::printf("task failed: %s\n", result->error().message().c_str());
-        return 2;
-    }
-    std::printf("answer: %d\n", **result);
+    std::printf("answer: %d\n", *result);
     return 0;
 }
 ```
@@ -135,26 +131,22 @@ xmake run example_task_basics
 
 ## 读懂返回类型
 
-这是初学 Muxio 最容易困惑的地方。`block_on` 的声明是：
+`block_on` 直接返回任务值：
 
 ```cpp
 template <TaskValue T>
-auto block_on(task<T> t) -> std::expected<T, error_code>;
+T block_on(task<T> t);
 ```
 
-所以当任务本身返回 `expected<int, error_code>` 时，结果自然是：
+| 任务类型 | 返回值 |
+| --- | --- |
+| `task<int>` | `int` |
+| `task<void>` | `void` |
+| `task<expected<int, error_code>>` | `expected<int, error_code>` |
 
-```text
-block_on 外层  expected<          // 运行时是否正常工作
-                  expected<int,     // 任务业务是否成功
-                           error_code>,
-                error_code>
-```
-
-- **外层失败**：运行时拒绝执行、调度器出错、根任务被取消等。通常意味着程序无法继续。
-- **内层失败**：业务代码通过 `co_return muxio::fail(...)` 返回的错误。
-
-如果任务返回 `int`（没有内层 `expected`），`block_on` 就只有一层：`expected<int, error_code>`。
+任务本身是否使用 `expected` 完全由任务类型决定；运行时不会额外包一层错误。
+无效任务、没有活动运行时、并发调用同一个 Runtime 属于契约误用，会直接终止。
+`timeout` 与 `spawn_blocking` 因为增加了真实的超时/取消失败来源，才会给普通值增加一层 `error_code`。
 
 ## 选择运行时
 

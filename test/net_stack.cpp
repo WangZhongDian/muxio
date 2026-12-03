@@ -125,7 +125,6 @@ static mx::task<mx::expected<bool, mx::error_code>> ipv6_tcp_probe() {
     REQUIRE(listener.local_endpoint().is_ipv6());
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(tcp_echo_once(std::move(listener), "ipv6"));
-    REQUIRE(server.has_value());
     auto client = co_await net::connect(net::Endpoint{net::Ipv6Endpoint::loopback(port)});
     REQUIRE(client.has_value());
     auto sent = co_await client->write_all("ipv6");
@@ -134,8 +133,8 @@ static mx::task<mx::expected<bool, mx::error_code>> ipv6_tcp_probe() {
     auto read = co_await client->read_exactly(buffer.data(), 4);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 4} == "ipv6"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     co_return true;
 }
 
@@ -150,7 +149,6 @@ static mx::task<mx::expected<bool, mx::error_code>> dual_stack_probe() {
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     auto server = mx::spawn(tcp_echo_once(std::move(listener), "dual"));
-    REQUIRE(server.has_value());
     auto client = co_await net::connect(net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     REQUIRE(client.has_value());
     REQUIRE(client->local_endpoint().has_value());
@@ -161,8 +159,8 @@ static mx::task<mx::expected<bool, mx::error_code>> dual_stack_probe() {
     auto read = co_await client->read_exactly(buffer.data(), 4);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 4} == "dual"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     co_return true;
 }
 
@@ -229,7 +227,6 @@ static mx::task<mx::expected<bool, mx::error_code>> udp_pending_recv_probe() {
     std::array<char, 32> buffer{};
     auto pending = mx::spawn(
         udp_recv_once(std::move(*server), buffer.data(), buffer.size()));
-    REQUIRE(pending.has_value());
     // Let the child submit its recv first; this is the EAGAIN path that a
     // completion backend must turn into a pending request rather than an
     // immediate operation_in_progress result.
@@ -237,12 +234,11 @@ static mx::task<mx::expected<bool, mx::error_code>> udp_pending_recv_probe() {
     REQUIRE(yielded.has_value());
     auto sent = co_await client->send_to("pending", server_endpoint);
     REQUIRE(sent.has_value());
-    auto received = co_await std::move(*pending);
+    auto received = co_await std::move(pending);
     REQUIRE(received.has_value());
-    REQUIRE(received->has_value());
-    REQUIRE((*received)->first == 7);
+    REQUIRE(received->first == 7);
     REQUIRE((std::string_view{buffer.data(), 7} == "pending"));
-    REQUIRE((*received)->second.is_ipv4());
+    REQUIRE(received->second.is_ipv4());
     co_return true;
 }
 
@@ -295,7 +291,6 @@ static mx::task<mx::expected<bool, mx::error_code>> unix_stream_probe() {
     REQUIRE(listener.local_endpoint().is_unix());
 
     auto server = mx::spawn(unix_echo_once(std::move(listener), "unix-stream"));
-    REQUIRE(server.has_value());
     auto client = co_await net::connect(*endpoint);
     REQUIRE(client.has_value());
     REQUIRE(client->peer_endpoint().has_value());
@@ -306,8 +301,8 @@ static mx::task<mx::expected<bool, mx::error_code>> unix_stream_probe() {
     auto read = co_await client->read_exactly(buffer.data(), 11);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 11} == "unix-stream"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     REQUIRE(client->shutdown(net::ShutdownMode::both).has_value());
     ::unlink(path.c_str());
     co_return true;
@@ -352,7 +347,6 @@ static mx::task<mx::expected<bool, mx::error_code>> socket_options_probe() {
     REQUIRE(bound.has_value());
     auto listener = std::move(*bound);
     auto server = mx::spawn(tcp_echo_once(std::move(listener), "opts"));
-    REQUIRE(server.has_value());
     auto client = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(listener.local_port())});
     REQUIRE(client.has_value());
@@ -380,8 +374,8 @@ static mx::task<mx::expected<bool, mx::error_code>> socket_options_probe() {
     auto read = co_await client->read_exactly(buffer.data(), 4);
     REQUIRE(read.has_value());
     REQUIRE((std::string_view{buffer.data(), 4} == "opts"));
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
 
     REQUIRE(client->shutdown(net::ShutdownMode::write).has_value());
     auto eof = co_await client->read(buffer.data(), buffer.size());
@@ -490,7 +484,6 @@ static mx::task<mx::expected<bool, mx::error_code>> vectored_probe() {
     std::array<char, 11> received{};
     auto server = mx::spawn(
         vectored_echo_once(std::move(listener), received.data(), received.size()));
-    REQUIRE(server.has_value());
 
     auto client = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});
@@ -519,8 +512,8 @@ static mx::task<mx::expected<bool, mx::error_code>> vectored_probe() {
     REQUIRE(!rejected);
     REQUIRE(rejected.error() == std::make_error_code(std::errc::invalid_argument));
 
-    auto joined = co_await std::move(*server);
-    REQUIRE(joined.has_value() && *joined);
+    auto joined = co_await std::move(server);
+    REQUIRE(joined.has_value());
     co_return true;
 }
 

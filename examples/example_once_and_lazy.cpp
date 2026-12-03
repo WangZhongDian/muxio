@@ -36,27 +36,15 @@ mx::task<mx::status<mx::error_code>> demo() {
     mx::sync::OnceFlag once;
     int value = 0;
     auto first = mx::spawn(initialize(once, value));
-    if (!first) {
-        co_return mx::fail(std::move(first).error());
-    }
     auto second = mx::spawn(initialize(once, value));
-    if (!second) {
-        co_return mx::fail(std::move(second).error());
-    }
 
-    auto first_result = co_await std::move(*first);
+    auto first_result = co_await std::move(first);
     if (!first_result) {
         co_return mx::fail(std::move(first_result).error());
     }
-    if (!*first_result) {
-        co_return mx::fail(std::move(*first_result).error());
-    }
-    auto second_result = co_await std::move(*second);
+    auto second_result = co_await std::move(second);
     if (!second_result) {
         co_return mx::fail(std::move(second_result).error());
-    }
-    if (!*second_result) {
-        co_return mx::fail(std::move(*second_result).error());
     }
     std::printf("once initialized: %d\n", value);
 
@@ -76,5 +64,5 @@ mx::task<mx::status<mx::error_code>> demo() {
 int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo());
-    return result && *result ? 0 : 1;
+    return result.has_value() ? 0 : 1;
 }

@@ -13,9 +13,6 @@ mx::task<int> answer() {
 int main() {
     mx::Runtime<DemoScheduler> runtime;
     auto result = runtime.block_on(answer());
-    if (!result) {
-        return 1;
-    }
-    std::printf("custom scheduler result: %d\n", *result);
+    std::printf("custom scheduler result: %d\n", result);
     return 0;
 }

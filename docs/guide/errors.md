@@ -30,6 +30,28 @@ muxio::task<muxio::status<muxio::error_code>> flush() {
 }
 ```
 
+## 执行边界不制造额外错误层
+
+`block_on`、`spawn`/join 是透明的执行边界：
+
+| 任务类型 | `block_on` / `co_await JoinHandle` |
+| --- | --- |
+| `task<int>` | `int` |
+| `task<void>` | `void` |
+| `task<expected<T, E>>` | `expected<T, E>` |
+
+运行时不会因为调度、准入或取消再包一层 `expected`。没有活动运行时、空任务、并发调用同一个 Runtime 属于契约误用；需要显式观察外部准入失败时使用 `RuntimeHandle`。
+
+`timeout` 和 `spawn_blocking` 会在结果之外增加一个真实失败来源，因此只增加**一层**：
+
+| 输入值 | 结果 |
+| --- | --- |
+| `T` | `expected<T, error_code>` |
+| `expected<T, E>` | `expected<T, E>` |
+| `void` | `status<error_code>` |
+
+使用自定义 `E` 时，`E` 必须能表达超时和取消（可由此处的 `error_code` 构造）；否则在编译期拒绝，而不是偷偷嵌套一层。
+
 ## 两种传播风格
 
 ### 协程体内：显式检查
@@ -143,8 +165,7 @@ muxio::task<std::expected<std::string, AppError>> fetch() {
 | 场景 | 建议 |
 | --- | --- |
 | 循环、状态机、条件分支 | 普通协程体 + 显式检查 |
-| `spawn` 两个任务再 join | 协程体：join 需要内层检查，链没有等价形状 |
-| `co_await JoinHandle<T>` 且 `T` 本身是 `expected` | 协程体：必须显式展平 |
+| `spawn` 两个任务再 join | 协程体：扇出/汇合没有链式等价形状 |
 | 极热路径（每包一次） | 手写协程循环；用 `muxio_bench_chain` 对比每节点开销 |
 
 `flow` 的节点本身不创建协程帧，`run()` 只创建一个执行器帧；但每个异步回调仍会在被调用时创建自己的任务帧。它的定位是**一次性线性管道**，不是通用 monadic 框架。
@@ -160,7 +181,7 @@ muxio::task<std::expected<std::string, AppError>> fetch() {
 | `operation_canceled` | 任何取消感知等待点 |
 | `timed_out` | `timeout` 到期 |
 | `operation_not_permitted` | 没有活动运行时、空 handle、无效 token |
-| `state_not_recoverable` | 无效任务、已取空的 JoinSet、重复消费 |
+| `state_not_recoverable` | 已消费的句柄、内部状态丢失 |
 | `message_size` | 编解码器超过长度上限 |
 | `no_message_available` | 对端关闭 / EOF |
 | `operation_in_progress` | epoll/kqueue 上同一方向已有并发操作 |

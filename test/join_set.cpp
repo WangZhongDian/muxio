@@ -88,9 +88,8 @@ mx::task<bool> completion_order_probe() {
         CHECK(**next == expected);
     }
     auto end = co_await set.join_next();
-    CHECK(!end.has_value());
-    CHECK(end.error() ==
-          std::make_error_code(std::errc::state_not_recoverable));
+    CHECK(end.has_value());
+    CHECK(!end->has_value());
     CHECK(set.is_empty());
 
     // Move-only results preserve their ownership through the set.
@@ -111,8 +110,7 @@ mx::task<bool> shutdown_barrier_probe() {
         auto spawned = set.spawn(cancellable_sleeper(&exited));
         CHECK(spawned.has_value());
     }
-    auto shutdown = co_await set.shutdown();
-    CHECK(shutdown.has_value());
+    co_await set.shutdown();
     CHECK(exited.load(std::memory_order_relaxed) == 8);
     CHECK(set.is_empty());
     CHECK(set.state() == mx::JoinSet<int>::State::drained);
@@ -136,8 +134,7 @@ mx::task<bool> cancel_all_probe() {
     CHECK(next.has_value());
     CHECK(next->has_value());
     CHECK(**next == -1 || **next == 9);
-    auto shutdown = co_await set.shutdown();
-    CHECK(shutdown.has_value());
+    co_await set.shutdown();
     CHECK(exited.load(std::memory_order_relaxed) == 3);
     co_return true;
 }
@@ -155,8 +152,8 @@ mx::task<int> stubborn_child(std::atomic<int>* exited) {
 
 mx::task<int> shutdown_owner(mx::JoinSet<int>& set, std::atomic<bool>& returned,
                             std::atomic<bool>& ok) {
-    auto shutdown = co_await set.shutdown();
-    ok.store(shutdown.has_value(), std::memory_order_release);
+    co_await set.shutdown();
+    ok.store(true, std::memory_order_release);
     returned.store(true, std::memory_order_release);
     co_return 0;
 }
@@ -171,16 +168,13 @@ mx::task<bool> shutdown_cancellation_barrier_probe() {
         CHECK(spawned.has_value());
     }
     auto owner = mx::spawn(shutdown_owner(set, returned, ok));
-    CHECK(owner.has_value());
     auto started = co_await mx::sleep_for(ms(3));
     CHECK(started.has_value());
-    owner->cancel();
-    auto joined = co_await std::move(*owner);
-    // The owner may observe cancellation and still complete successfully after
-    // running its masked cleanup; either outcome is valid here. The barrier
-    // assertion below is what matters.
-    CHECK(joined.has_value() ||
-          joined.error() == std::make_error_code(std::errc::operation_canceled));
+    owner.cancel();
+    auto joined = co_await std::move(owner);
+    // The owner completes its masked cleanup and returns success even though a
+    // cancellation request is pending.
+    CHECK(joined == 0);
     // The parent's cancellation must not short-circuit the drain: when the
     // join returns, shutdown has observed every child exit.
     CHECK(returned.load(std::memory_order_acquire));
@@ -194,17 +188,14 @@ mx::task<bool> cancel_join_next_probe() {    std::atomic<int> exited{0};
     auto child = set.spawn(cancellable_sleeper(&exited));
     CHECK(child.has_value());
     auto waiter = mx::spawn(join_waiter(set));
-    CHECK(waiter.has_value());
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
-    waiter->cancel();
-    auto joined = co_await std::move(*waiter);
-    CHECK(joined.has_value());
-    CHECK(!joined->has_value());
-    CHECK(joined->error() ==
+    waiter.cancel();
+    auto joined = co_await std::move(waiter);
+    CHECK(!joined);
+    CHECK(joined.error() ==
           std::make_error_code(std::errc::operation_canceled));
-    auto shutdown = co_await set.shutdown();
-    CHECK(shutdown.has_value());
+    co_await set.shutdown();
     CHECK(exited.load(std::memory_order_relaxed) == 1);
     co_return true;
 }
@@ -242,7 +233,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result || !*result) {
+        if (!result) {
             std::fprintf(stderr, "join set probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

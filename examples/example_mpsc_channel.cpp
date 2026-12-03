@@ -31,13 +31,7 @@ mx::task<mx::status<mx::error_code>> demo() {
     }
 
     auto first = mx::spawn(produce(std::move(*first_sender), 10));
-    if (!first) {
-        co_return mx::fail(std::move(first).error());
-    }
     auto second = mx::spawn(produce(std::move(*second_sender), 20));
-    if (!second) {
-        co_return mx::fail(std::move(second).error());
-    }
 
     for (int index = 0; index < 4; ++index) {
         auto received = co_await pair.receiver.recv();
@@ -47,19 +41,13 @@ mx::task<mx::status<mx::error_code>> demo() {
         std::printf("received: %d\n", *received);
     }
 
-    auto first_result = co_await std::move(*first);
+    auto first_result = co_await std::move(first);
     if (!first_result) {
         co_return mx::fail(std::move(first_result).error());
     }
-    if (!*first_result) {
-        co_return mx::fail(std::move(*first_result).error());
-    }
-    auto second_result = co_await std::move(*second);
+    auto second_result = co_await std::move(second);
     if (!second_result) {
         co_return mx::fail(std::move(second_result).error());
-    }
-    if (!*second_result) {
-        co_return mx::fail(std::move(*second_result).error());
     }
     auto closed = pair.sender.close();
     if (!closed) {
@@ -72,5 +60,5 @@ mx::task<mx::status<mx::error_code>> demo() {
 int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo());
-    return result && *result ? 0 : 1;
+    return result.has_value() ? 0 : 1;
 }

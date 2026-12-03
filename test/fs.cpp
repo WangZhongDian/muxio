@@ -195,34 +195,23 @@ static mx::task<mx::expected<bool, mx::error_code>> cancelled_open_probe() {
     REQUIRE(baseline >= 0);
 
     auto opened = mx::spawn(fs::open(fifo, fs::OpenOptions{.read = true}));
-    REQUIRE(opened.has_value());
     auto ready = co_await mx::sleep_for(std::chrono::milliseconds{20});
     REQUIRE(ready.has_value());
-    opened->cancel();
+    opened.cancel();
     // Release a blocked open(2)/IORING_OP_OPENAT before joining the cancelled
     // operation: a completion backend cannot retire the request until the
     // kernel returns it.
     const int writer = ::open(fifo.c_str(), O_WRONLY);
     REQUIRE(writer >= 0);
 
-    auto joined = co_await std::move(*opened);
-    const bool opened_before_cancel =
-        joined.has_value() && joined->has_value();
-    if (!opened_before_cancel) {
-        // Cooperative cancellation may be reported by the join or by the
-        // inner open result, depending on which layer observes it first.
-        REQUIRE(joined.has_value() ||
-                joined.error() ==
-                    std::make_error_code(std::errc::operation_canceled));
-        if (joined.has_value()) {
-            REQUIRE(!joined->has_value());
-            REQUIRE(joined->error() ==
-                    std::make_error_code(std::errc::operation_canceled));
-        }
+    auto joined = co_await std::move(opened);
+    if (!joined) {
+        REQUIRE(joined.error() ==
+                std::make_error_code(std::errc::operation_canceled));
     } else {
         // io_uring can complete the FIFO open before cancellation reaches it;
         // release the observed handle and still verify descriptor accounting.
-        joined->value().close();
+        joined->close();
     }
 
     for (int attempt = 0; attempt < 200; ++attempt) {
@@ -290,31 +279,31 @@ int main() {
         {
             mx::LocalRuntime runtime;
             auto result = runtime.block_on(file_probe());
-            CHECK(result && *result && **result);
+            CHECK(result && *result);
         }
         {
             mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 3}};
             auto result = runtime.block_on(large_file_probe());
-            CHECK(result && *result && **result);
+            CHECK(result && *result);
         }
     }
 #if defined(_WIN32)
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(blocking_pal_probe());
-        CHECK(result && *result && **result);
+        CHECK(result && *result);
     }
 #endif
 #if defined(__linux__)
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(cancelled_open_probe());
-        CHECK(result && *result && **result);
+        CHECK(result && *result);
     }
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(partial_write_probe());
-        CHECK(result && *result && **result);
+        CHECK(result && *result);
     }
 #endif
     if (g_fail == 0) {

@@ -6,16 +6,15 @@
 auto work = muxio::spawn_blocking([] {
     return compute_checksum();          // 普通同步代码
 });
-if (!work) co_return muxio::fail(work.error());
 
-auto checksum = co_await std::move(*work);   // expected<R, error_code>
+auto checksum = co_await std::move(work);   // expected<R, error_code>
 if (!checksum) co_return muxio::fail(checksum.error());
 ```
 
-- 工厂返回 `expected<BlockingJoinHandle<R>, error_code>`。
-- `co_await` 句柄得到 `expected<R, error_code>`。
-- 可调用对象返回 `void` 时，等待结果是 `status<error_code>`。
-- 不在活动运行时中提交会返回 `operation_not_permitted`。
+- 工厂直接返回 `BlockingJoinHandle<R>`。
+- `co_await` 句柄得到一层结果：普通值 → `expected<R, error_code>`。
+- 可调用对象返回 `expected<U, E>` 时保留该错误域；返回 `void` 时结果是 `status<error_code>`。
+- 不在活动运行时中提交属于契约误用，会直接终止。
 
 ## 配置
 

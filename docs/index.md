@@ -73,12 +73,12 @@ muxio::task<muxio::expected<int, muxio::error_code>> fetch() {
 }
 
 int main() {
-    auto result = muxio::block_on(fetch());   // expected<expected<int, error_code>, error_code>
-    return result && *result && **result == 42 ? 0 : 1;
+    auto result = muxio::block_on(fetch());   // expected<int, error_code>
+    return result && *result == 42 ? 0 : 1;
 }
 ```
 
-两层 `expected` 是有意为之：外层表示运行时自身是否正常（调度、准入、取消），内层表示任务业务是否成功。详见[错误处理与 flow](/guide/errors)。
+执行边界不会给任务结果再套一层错误：`block_on(task<T>)` 与 `co_await JoinHandle<T>` 都直接返回 `T`。任务自身是否用 `expected` 由任务类型决定。详见[错误处理与 flow](/guide/errors)。
 
 ## 设计约束
 

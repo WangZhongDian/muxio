@@ -238,11 +238,8 @@ mx::task<IntResult> timeout_cancel_root() {
 
 mx::task<IntResult> cancel_flow_root() {
     auto child = mx::spawn(mx::flow(source_one()).and_then(sleep_then_one).run());
-    if (!child) {
-        co_return mx::fail(child.error());
-    }
-    child->cancel();
-    auto joined = co_await std::move(*child);
+    child.cancel();
+    auto joined = co_await std::move(child);
     if (!joined) {
         co_return mx::fail(joined.error());
     }
@@ -250,17 +247,14 @@ mx::task<IntResult> cancel_flow_root() {
 }
 
 mx::task<IntStatus> detach_flow_root(mx::sync::Event& done, int& observed) {
-    auto detached = mx::detach(mx::flow(source_one())
-                                   .and_then([&done, &observed](int value)
-                                                 -> mx::task<IntResult> {
-                                       observed = value + 10;
-                                       done.set();
-                                       co_return value + 10;
-                                   })
-                                   .run());
-    if (!detached) {
-        co_return mx::fail(std::move(detached).error());
-    }
+    mx::detach(mx::flow(source_one())
+                   .and_then([&done, &observed](int value)
+                                 -> mx::task<IntResult> {
+                       observed = value + 10;
+                       done.set();
+                       co_return value + 10;
+                   })
+                   .run());
     auto waited = co_await done.wait();
     if (!waited) {
         co_return mx::fail(std::move(waited).error());
@@ -301,8 +295,7 @@ int main() {
                                            })
                                            .run());
         CHECK(result.has_value());
-        CHECK(result->has_value());
-        CHECK(**result == 222);
+        CHECK(*result == 222);
         CHECK(mapped == 1);
     }
 
@@ -317,9 +310,8 @@ int main() {
                                                return value;
                                            })
                                            .run());
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::invalid_argument);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::invalid_argument);
         CHECK(!later_called);
     }
 
@@ -328,9 +320,8 @@ int main() {
         mx::LocalRuntime runtime;
         auto failed =
             runtime.block_on(mx::flow(fail_invalid()).map_error(to_custom_error).run());
-        CHECK(failed.has_value());
-        CHECK(!failed->has_value());
-        CHECK(failed->error() == CustomError{static_cast<int>(std::errc::invalid_argument)});
+        CHECK(!failed.has_value());
+        CHECK(failed.error() == CustomError{static_cast<int>(std::errc::invalid_argument)});
 
         int mappings = 0;
         auto succeeded = runtime.block_on(mx::flow(source_one())
@@ -340,8 +331,7 @@ int main() {
                                               })
                                               .run());
         CHECK(succeeded.has_value());
-        CHECK(succeeded->has_value());
-        CHECK(**succeeded == 1);
+        CHECK(*succeeded == 1);
         CHECK(mappings == 0);
     }
 
@@ -351,20 +341,17 @@ int main() {
         auto sync_recovered =
             runtime.block_on(mx::flow(fail_invalid()).recover(recover_five_sync).run());
         CHECK(sync_recovered.has_value());
-        CHECK(sync_recovered->has_value());
-        CHECK(**sync_recovered == 5);
+        CHECK(*sync_recovered == 5);
 
         auto async_recovered =
             runtime.block_on(mx::flow(fail_invalid()).recover(recover_five_async).run());
         CHECK(async_recovered.has_value());
-        CHECK(async_recovered->has_value());
-        CHECK(**async_recovered == 5);
+        CHECK(*async_recovered == 5);
 
         auto app_failed =
             runtime.block_on(mx::flow(fail_invalid()).recover(recover_app_async).run());
-        CHECK(app_failed.has_value());
-        CHECK(!app_failed->has_value());
-        CHECK(app_failed->error() == AppError{9});
+        CHECK(!app_failed.has_value());
+        CHECK(app_failed.error() == AppError{9});
 
         int recoveries = 0;
         auto skipped = runtime.block_on(mx::flow(source_one())
@@ -373,8 +360,7 @@ int main() {
                                                 return 0;
                                             })
                                             .run());
-        CHECK(skipped.has_value());
-        CHECK(**skipped == 1);
+        CHECK(*skipped == 1);
         CHECK(recoveries == 0);
     }
 
@@ -386,8 +372,7 @@ int main() {
             runtime.block_on(mx::flow(source_one())
                                  .tap([&inspected](const int& value) { inspected = value; })
                                  .run());
-        CHECK(succeeded.has_value());
-        CHECK(**succeeded == 1);
+        CHECK(*succeeded == 1);
         CHECK(inspected == 1);
 
         bool inspected_on_error = false;
@@ -397,8 +382,7 @@ int main() {
                                      inspected_on_error = true;
                                  })
                                  .run());
-        CHECK(failed.has_value());
-        CHECK(!failed->has_value());
+        CHECK(!failed.has_value());
         CHECK(!inspected_on_error);
 
         bool saw_error = false;
@@ -408,8 +392,7 @@ int main() {
                                      saw_error = error == std::errc::invalid_argument;
                                  })
                                  .run());
-        CHECK(observed_error.has_value());
-        CHECK(!observed_error->has_value());
+        CHECK(!observed_error.has_value());
         CHECK(saw_error);
 
         bool saw_success_as_error = false;
@@ -419,7 +402,6 @@ int main() {
                                      saw_success_as_error = true;
                                  })
                                  .run());
-        CHECK(not_called.has_value());
         CHECK(!saw_success_as_error);
     }
 
@@ -433,23 +415,19 @@ int main() {
                                .run();
         auto result = runtime.block_on(std::move(status_flow));
         CHECK(result.has_value());
-        CHECK(result->has_value());
-        CHECK(**result == 6);
+        CHECK(*result == 6);
 
         auto void_map = runtime.block_on(mx::flow(ok_tick()).map([] {}).run());
         CHECK(void_map.has_value());
-        CHECK(void_map->has_value());
 
         auto failed = runtime.block_on(mx::flow(ok_tick()).and_then(bad_tick).run());
-        CHECK(failed.has_value());
-        CHECK(!failed->has_value());
-        CHECK(failed->error() == std::errc::timed_out);
+        CHECK(!failed.has_value());
+        CHECK(failed.error() == std::errc::timed_out);
 
         auto mapped_status =
             runtime.block_on(mx::flow(bad_tick()).map_error(to_custom_error).run());
-        CHECK(mapped_status.has_value());
-        CHECK(!mapped_status->has_value());
-        CHECK(mapped_status->error() ==
+        CHECK(!mapped_status.has_value());
+        CHECK(mapped_status.error() ==
               CustomError{static_cast<int>(std::errc::timed_out)});
 
         bool inspected_status = false;
@@ -459,7 +437,6 @@ int main() {
                                               })
                                               .run());
         CHECK(inspected.has_value());
-        CHECK(inspected->has_value());
         CHECK(inspected_status);
     }
 
@@ -468,18 +445,15 @@ int main() {
         mx::LocalRuntime runtime;
         auto success = runtime.block_on(mx::flow(custom_source()).and_then(async_custom_next).run());
         CHECK(success.has_value());
-        CHECK(success->has_value());
-        CHECK(**success == 2);
+        CHECK(*success == 2);
 
         auto failure = runtime.block_on(mx::flow(custom_fail()).and_then(async_custom_next).run());
-        CHECK(failure.has_value());
-        CHECK(!failure->has_value());
-        CHECK(failure->error() == CustomError{17});
+        CHECK(!failure.has_value());
+        CHECK(failure.error() == CustomError{17});
 
         auto doubled = runtime.block_on(mx::flow(custom_fail()).map_error(custom_to_app).run());
-        CHECK(doubled.has_value());
-        CHECK(!doubled->has_value());
-        CHECK(doubled->error() == AppError{18});
+        CHECK(!doubled.has_value());
+        CHECK(doubled.error() == AppError{18});
     }
 
     // 8. Move-only payloads and move-only continuation objects.
@@ -488,8 +462,7 @@ int main() {
         CHECK(MoveOnly::live == 0);
         auto moved = runtime.block_on(mx::flow(move_source()).and_then(consume_move).run());
         CHECK(moved.has_value());
-        CHECK(moved->has_value());
-        CHECK(**moved == 6);
+        CHECK(*moved == 6);
         CHECK(MoveOnly::live == 0);
 
         int inspected_move = 0;
@@ -500,8 +473,7 @@ int main() {
                                                   })
                                                   .run());
             CHECK(inspected.has_value());
-            CHECK(inspected->has_value());
-            CHECK((**inspected).value == 3);
+            CHECK((*inspected).value == 3);
             CHECK(inspected_move == 3);
         }
         CHECK(MoveOnly::live == 0);
@@ -513,8 +485,7 @@ int main() {
                                                        })
                                                        .run());
             CHECK(recovered_move.has_value());
-            CHECK(recovered_move->has_value());
-            CHECK((**recovered_move).value == 3);
+            CHECK((*recovered_move).value == 3);
         }
         CHECK(MoveOnly::live == 0);
 
@@ -526,8 +497,7 @@ int main() {
                                              })
                                              .run());
         CHECK(captured.has_value());
-        CHECK(captured->has_value());
-        CHECK(**captured == 6);
+        CHECK(*captured == 6);
     }
 
     // 9. A flow is an ordinary task: awaits inside a coroutine and composes
@@ -536,17 +506,15 @@ int main() {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(await_flow_inside_coroutine());
         CHECK(result.has_value());
-        CHECK(result->has_value());
-        CHECK(**result == 11);
+        CHECK(*result == 11);
     }
 
     // 10. timeout cancels the in-flight flow step and reports timed_out.
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(timeout_cancel_root());
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::timed_out);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::timed_out);
         CHECK(slow_step_observed_cancellation);
         slow_step_observed_cancellation = false;
     }
@@ -555,9 +523,8 @@ int main() {
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(cancel_flow_root());
-        CHECK(result.has_value());
-        CHECK(!result->has_value());
-        CHECK(result->error() == std::errc::operation_canceled);
+        CHECK(!result.has_value());
+        CHECK(result.error() == std::errc::operation_canceled);
         slow_step_observed_cancellation = false;
     }
 
@@ -568,7 +535,6 @@ int main() {
         int observed = 0;
         auto result = runtime.block_on(detach_flow_root(done, observed));
         CHECK(result.has_value());
-        CHECK(result->has_value());
         CHECK(observed == 11);
     }
 
@@ -591,8 +557,7 @@ int main() {
                                            .map([](int value) { return value * 2; })
                                            .run());
         CHECK(result.has_value());
-        CHECK(result->has_value());
-        CHECK(**result == 22);
+        CHECK(*result == 22);
     }
 
     // 15. Return-type probes (compile-time) are also callable.
@@ -600,50 +565,40 @@ int main() {
         mx::LocalRuntime runtime;
         auto async_result = runtime.block_on(flow_async_result_type(1));
         CHECK(async_result.has_value());
-        CHECK(async_result->has_value());
-        CHECK(**async_result == 3L);
+        CHECK(*async_result == 3L);
         auto sync_result = runtime.block_on(flow_sync_result_type(1));
         CHECK(sync_result.has_value());
-        CHECK(sync_result->has_value());
-        CHECK(**sync_result == 3L);
+        CHECK(*sync_result == 3L);
         auto transformed = runtime.block_on(flow_map_result_type(1));
         CHECK(transformed.has_value());
-        CHECK(transformed->has_value());
-        CHECK(**transformed == 2L);
+        CHECK(*transformed == 2L);
         auto inspected = runtime.block_on(flow_tap_result_type(1));
         CHECK(inspected.has_value());
-        CHECK(inspected->has_value());
-        CHECK(**inspected == 2);
+        CHECK(*inspected == 2);
 
         auto flow_result = runtime.block_on(flow_result_type(1));
         CHECK(flow_result.has_value());
-        CHECK(flow_result->has_value());
-        CHECK(**flow_result == 4L);
+        CHECK(*flow_result == 4L);
 
         auto sync_head = runtime.block_on(flow_sync_head(1));
         CHECK(sync_head.has_value());
-        CHECK(sync_head->has_value());
-        CHECK(**sync_head == 2);
+        CHECK(*sync_head == 2);
 
         auto flow_error = runtime.block_on(flow_error_domain(1));
         CHECK(flow_error.has_value());
-        CHECK(flow_error->has_value());
-        CHECK(**flow_error == 2);
+        CHECK(*flow_error == 2);
 
         auto mapped_failure = runtime.block_on(flow_recover_failure());
         CHECK(mapped_failure.has_value());
-        CHECK(mapped_failure->has_value());
-        CHECK(**mapped_failure == 5);
+        CHECK(*mapped_failure == 5);
 
         auto mapped_error = runtime.block_on(flow_map_error_result_type(1));
         CHECK(mapped_error.has_value());
-        CHECK(mapped_error->has_value());
-        CHECK(**mapped_error == 2);
+        CHECK(*mapped_error == 2);
 
         auto recovered = runtime.block_on(flow_recover_result_type(1));
         CHECK(recovered.has_value());
-        CHECK(recovered->has_value());
-        CHECK(**recovered == 2);
+        CHECK(*recovered == 2);
     }
 
     if (failures == 0) {

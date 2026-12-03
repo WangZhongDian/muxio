@@ -49,18 +49,9 @@ mx::task<int> mutex_hog(BudgetState& state) {
 mx::task<mx::expected<bool, mx::error_code>> starve_case(BudgetState& state) {
     auto hog = mx::spawn(mutex_hog(state));
     auto peer = mx::spawn(peer_task(state));
-    if (!hog || !peer) {
-        co_return mx::fail(std::errc::state_not_recoverable);
-    }
-    auto hog_result = co_await std::move(*hog);
-    if (!hog_result) {
-        co_return mx::fail(hog_result.error());
-    }
-    auto peer_result = co_await std::move(*peer);
-    if (!peer_result) {
-        co_return mx::fail(peer_result.error());
-    }
-    if (*hog_result < 0) {
+    auto hog_result = co_await std::move(hog);
+    co_await std::move(peer);
+    if (hog_result < 0) {
         co_return false;
     }
     co_return true;
@@ -98,9 +89,6 @@ mx::task<mx::expected<long long, mx::error_code>> unbounded_case() {
     }
     auto producer_handle =
         mx::spawn(unbounded_producer(std::move(made->sender), 600));
-    if (!producer_handle) {
-        co_return mx::fail(producer_handle.error());
-    }
     long long sum = 0;
     for (int index = 0; index < 600; ++index) {
         auto value = co_await made->receiver.recv();
@@ -109,12 +97,9 @@ mx::task<mx::expected<long long, mx::error_code>> unbounded_case() {
         }
         sum += *value;
     }
-    auto produced = co_await std::move(*producer_handle);
+    auto produced = co_await std::move(producer_handle);
     if (!produced) {
         co_return mx::fail(produced.error());
-    }
-    if (!*produced) {
-        co_return mx::fail(produced->error());
     }
     co_return sum;
 }
@@ -136,8 +121,7 @@ bool run_local_checks() {
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(cancellation_point_hog());
-        CHECK(result.has_value());
-        CHECK(result && *result);
+        CHECK(result);
         auto metrics = runtime.metrics();
         CHECK(metrics.budget_yields > 0);
     }
@@ -145,7 +129,7 @@ bool run_local_checks() {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(unbounded_case());
         CHECK(result.has_value());
-        CHECK(result && *result && **result == 600LL * 599LL / 2LL);
+        CHECK(result && *result == 600LL * 599LL / 2LL);
         auto metrics = runtime.metrics();
         CHECK(metrics.budget_yields > 0);
         CHECK(metrics.tasks_completed == metrics.tasks_spawned);

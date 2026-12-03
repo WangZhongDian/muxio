@@ -111,8 +111,7 @@ static mx::task<void> nested_cleanup(mx::RuntimeHandle handle, std::atomic<int>&
     auto nested = handle.spawn(increment(count));
     CHECK(static_cast<bool>(nested));
     if (nested) {
-        auto joined = co_await std::move(*nested);
-        CHECK(static_cast<bool>(joined));
+        co_await std::move(*nested);
     }
     auto detached = handle.spawn_detached(increment(count));
     CHECK(static_cast<bool>(detached));
@@ -136,8 +135,7 @@ static mx::task<mx::expected<bool, mx::error_code>> cleanup_root(mx::RuntimeHand
     auto nested = handle.spawn(nested_cleanup(handle, count));
     CHECK(static_cast<bool>(nested));
     if (nested) {
-        auto joined = co_await std::move(*nested);
-        CHECK(static_cast<bool>(joined));
+        co_await std::move(*nested);
     }
     co_return true;
 }
@@ -163,24 +161,9 @@ static mx::task<void> quiescence_root(mx::RuntimeHandle handle, RaceState& state
 
 static mx::task<int> immediate() { co_return 7; }
 
-static mx::task<mx::expected<bool, mx::error_code>> null_task_probe() {
-    auto spawned = mx::spawn(mx::task<int>{});
-    if (spawned || spawned.error() != std::make_error_code(std::errc::invalid_argument)) {
-        co_return false;
-    }
-    auto detached = mx::detach(mx::task<void>{});
-    if (detached || detached.error() != std::make_error_code(std::errc::invalid_argument)) {
-        co_return false;
-    }
-    co_return true;
-}
-
 int main() {
-    // A default-constructed task owns no coroutine frame. Every admission
-    // boundary must reject it before dereferencing the handle.
-    auto empty_block = mx::block_on(mx::task<int>{});
-    CHECK(!empty_block &&
-          empty_block.error() == std::make_error_code(std::errc::invalid_argument));
+    // A default-constructed task owns no coroutine frame. The external
+    // RuntimeHandle boundary still reports the rejection explicitly.
     {
         mx::LocalRuntime runtime;
         auto handle = runtime.handle();
@@ -190,8 +173,6 @@ int main() {
         auto detached = handle.spawn_detached(mx::task<void>{});
         CHECK(!detached &&
               detached.error() == std::make_error_code(std::errc::invalid_argument));
-        auto result = runtime.block_on(null_task_probe());
-        CHECK(result && *result && **result);
     }
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
@@ -210,7 +191,7 @@ int main() {
         CHECK(!shutdown && shutdown.error() == std::make_error_code(std::errc::operation_not_permitted));
 
         auto reused = runtime.block_on(immediate());
-        CHECK(reused && *reused == 7);
+        CHECK(reused == 7);
         auto after_reuse = handle.spawn(answer());
         CHECK(!after_reuse && after_reuse.error() == std::make_error_code(std::errc::operation_not_permitted));
     }
@@ -278,18 +259,12 @@ int main() {
                     state.rejected.fetch_add(1, std::memory_order_relaxed);
                 }
             }};
-            auto result = runtime.block_on(quiescence_root(handle, state));
+            runtime.block_on(quiescence_root(handle, state));
             producer.join();
-            CHECK(static_cast<bool>(result));
             CHECK(state.executed.load(std::memory_order_acquire) == 1 + state.accepted.load());
             CHECK(state.accepted.load() + state.rejected.load() == 1);
         }
     }
-    // No TLS runtime: the legacy API keeps its documented invalid-handle fallback.
-    auto tls_rejected = mx::spawn(answer());
-    CHECK(!tls_rejected &&
-          tls_rejected.error() == std::make_error_code(std::errc::operation_not_permitted));
-
     if (failures == 0) {
         std::printf("ALL RUNTIME HANDLE TESTS PASSED\n");
         return 0;

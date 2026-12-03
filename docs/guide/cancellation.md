@@ -26,8 +26,9 @@ if (!slept) {
 如果任务收到取消请求，但在退出前完成了有意义的清理并返回成功，那么 join 的父任务看到的是成功结果。取消是请求，不是强制结果。
 :::
 
-::: danger abort_unsafe() 不是取消
-`JoinHandle::abort_unsafe()`（旧名 `abort()`）会跳过协程体的清理直接回收帧，只用于永远无法响应协作取消的自定义 awaiter。普通任务应使用 `cancel()`；需要保证清理完成时用 `cancellation_shield()`。`abort_unsafe()` 不会运行用户析构逻辑，可能泄漏任务持有的外部资源。
+::: tip 取消不覆盖实际结果
+join 返回子任务真正产生的值：子任务可以处理取消、完成清理后返回成功，也可以把
+`operation_canceled` 作为自己的错误返回。父任务不会替子任务伪造一个额外的取消错误层。
 :::
 
 ## 三个等待点
@@ -71,10 +72,12 @@ if (!cancellation) co_return muxio::fail(std::move(cancellation).error());
 
 ```cpp
 auto timed = co_await muxio::timeout(10ms, slow_task());
-// timed: expected<expected<int, error_code>, error_code>
+// 普通值：expected<T, error_code>
+// 任务值已是 expected<T, E>：expected<T, E>（不再嵌套）
+// void：status<error_code>
 ```
 
-`timeout` 到期时取消并 join 内部任务，**等待它真正退出**后才返回 `timed_out`。父任务自己被取消时，同样先等待清理，再返回 `operation_canceled`。
+`timeout` 到期时取消并 join 内部任务，**等待它真正退出**后才返回 `timed_out`。父任务自己被取消时，同样先等待清理，再返回 `operation_canceled`。内部任务完成后仍按它自己的值类型返回。
 
 ::: warning 超时不能救回不合作的代码
 一个从不到达取消点的 CPU 循环、阻塞调用或自定义 awaiter 会让 `timeout`、join 和 `block_on` 无限期等待。CPU 密集工作应放入 `spawn_blocking` 或显式 `yield_now()`。
@@ -160,7 +163,7 @@ muxio::task<muxio::status<muxio::error_code>> serve() {
 ## 检查清单
 
 - 每个内建等待点的返回值都检查了吗？
-- `timeout` 的内层 `expected` 展平了吗？
+- `timeout` 的结果是否仍保持任务自身的单层错误域？
 - 清理期间需要屏蔽取消吗？屏蔽后补了 `cancellation_point()` 吗？
 - 后台任务是否响应取消，还是会让 `block_on` 永久等待？
 - 跨线程的退出信号是否用 `CancellationSource`，而不是裸 `atomic<bool>` 轮询？

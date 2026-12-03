@@ -26,10 +26,7 @@ mx::task<mx::status<mx::error_code>> submit_from_foreign_thread(mx::RuntimeHandl
     if (!submission.child) {
         co_return mx::fail(std::move(submission.child).error());
     }
-    auto completed = co_await std::move(*submission.child);
-    if (!completed) {
-        co_return mx::fail(std::move(completed).error());
-    }
+    co_await std::move(*submission.child);
     std::puts("foreign thread submitted and joined a task");
     co_return mx::status<mx::error_code>{};
 }
@@ -43,11 +40,7 @@ int main() {
     auto result = runtime.block_on(
         submit_from_foreign_thread(handle, value, submission));
     if (!result) {
-        std::printf("submission runtime failed: %s\n", result.error().message().c_str());
-        return 1;
-    }
-    if (!*result) {
-        std::printf("submission failed: %s\n", result->error().message().c_str());
+        std::printf("submission failed: %s\n", result.error().message().c_str());
         return 1;
     }
 

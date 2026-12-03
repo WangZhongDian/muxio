@@ -25,28 +25,19 @@ mx::task<mx::status<mx::error_code>> detached_task() {
 
 mx::task<mx::expected<int, mx::error_code>> demo() {
     auto child = mx::spawn(child_task());
-    if (!child) {
-        co_return mx::fail(std::move(child).error());
-    }
-    auto result = co_await std::move(*child);
+    auto result = co_await std::move(child);
     if (!result) {
         co_return mx::fail(std::move(result).error());
     }
-    if (!*result) {
-        co_return mx::fail(std::move(*result).error());
-    }
-    std::printf("joined child result: %d\n", **result);
+    std::printf("joined child result: %d\n", *result);
 
-    auto detached = mx::detach(detached_task());
-    if (!detached) {
-        co_return mx::fail(std::move(detached).error());
-    }
+    mx::detach(detached_task());
     std::puts("detached task scheduled");
-    co_return **result;
+    co_return *result;
 }
 
 int main() {
     mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
     auto result = runtime.block_on(demo());
-    return result && *result && **result == 7 ? 0 : 1;
+    return result && *result == 7 ? 0 : 1;
 }

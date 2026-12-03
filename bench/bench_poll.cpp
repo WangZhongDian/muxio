@@ -83,7 +83,7 @@ int main() {
         const auto t0 = std::chrono::steady_clock::now();
         auto result = runtime.block_on(yield_loop(N));
         const auto t1 = std::chrono::steady_clock::now();
-        if (!result || !*result) {
+        if (!result) {
             return 1;
         }
         const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;

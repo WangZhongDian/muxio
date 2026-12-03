@@ -89,7 +89,7 @@ mx::task<mx::status<mx::error_code>> demo() {
 int main() {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo());
-    if (!result || !*result) {
+    if (!result) {
         std::printf("demo failed\n");
         return 1;
     }

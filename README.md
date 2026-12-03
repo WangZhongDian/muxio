@@ -87,8 +87,8 @@ muxio::task<muxio::expected<int, muxio::error_code>> fetch() {
 
 int main() {
     auto result = muxio::block_on(fetch());
-    if (!result || !*result) return 1;
-    return **result == 42 ? 0 : 1;
+    if (!result) return 1;
+    return *result == 42 ? 0 : 1;
 }
 ```
 
@@ -154,30 +154,30 @@ that has already been destroyed.
   `task<std::expected<T, E>>`; system APIs spell their standard error result as
   `task<muxio::expected<T, muxio::error_code>>`, while user APIs may choose any
   error type `E`.
-- `spawn(task)` returns a move-only `JoinHandle<T>`; `detach(task)` relinquishes
-  join ownership without cancelling the task.
-- Both `co_await handle` and `co_await std::move(handle)` consume the handle.
-  Awaiting an already completed handle still returns its stored result or error;
-  `done()` is only a completion query, and `cancel()` after completion is a no-op.
+- `spawn(task)` returns a move-only `JoinHandle<T>` directly; `detach(task)`
+  returns `void` and relinquishes join ownership without cancelling the task.
+- Both `co_await handle` and `co_await std::move(handle)` consume the handle and
+  yield the child's task value unchanged. `done()` is only a completion query,
+  and `cancel()` after completion is a no-op.
 - Dropping a `JoinHandle` or its awaiter requests cooperative cancellation and
   orphans the child. Runtime tracking continues until that child actually exits.
-- `abort()` is the explicit abrupt alternative: it requests frame teardown
-  without resuming the body for cooperative cleanup. Frame destructors still
-  run, but this is unsafe for user state that requires orderly cleanup.
+- `block_on(task<T>)`, `spawn(task<T>)` and joins never wrap the task value in a
+  second runtime `expected`. A task that already has an error channel keeps that
+  one channel; misuse such as an invalid task or no active runtime is a fatal
+  contract violation.
 
 Root tasks allocate one pooled block containing both the coroutine frame and
 its `TaskControl`; nested frames reserve the same layout but reuse the parent's
 control. `detail::FramePool` caches blocks per thread and size class, so a
 steady spawn/finish rate does not call the system allocator.
 
-The free `spawn` and `detach` functions use the active runtime context and
-report admission failures explicitly. Outside an active runtime, or when
-admission is rejected, they return `std::errc::operation_not_permitted` or the
-underlying admission error; the rejected task is destroyed by the API.
+The free `spawn` and `detach` functions use the active runtime context. Calling
+them outside an active runtime, or after admission is no longer possible, is a
+fatal contract violation; the rejected task is destroyed by the API.
 
 `runtime.handle()` returns a copyable, type-erased `RuntimeHandle`. Its
-`spawn(task)` and `spawn_detached(task)` are the fallible external admission
-APIs, usable while an active `block_on` is running. A default/empty handle, an
+`spawn(task)` and `spawn_detached(task)` are the explicitly fallible external
+admission APIs, usable while an active `block_on` is running. A default/empty handle, an
 inactive runtime between runs, or a stopped/destroyed runtime rejects submission
 with `std::errc::operation_not_permitted`. Foreign submissions rejected during
 shutdown/draining return `std::errc::operation_canceled`.
@@ -205,10 +205,10 @@ does not return until every admitted branch has exited.
 
 | Helper | Result |
 | --- | --- |
-| `when_all(tasks...)` | `task<expected<tuple<Ts...>, error_code>>` |
+| `when_all(tasks...)` | `task<tuple<Ts...>>` |
 | `try_join(tasks...)` | `task<expected<tuple<Ts...>, E>>` |
-| `when_any(tasks...)` | `task<expected<variant<Ts...>, error_code>>` |
-| `select(factories...)` | `task<expected<variant<...>, error_code>>` |
+| `when_any(tasks...)` | `task<variant<Ts...>>` |
+| `select(factories...)` | `task<variant<...>>` |
 
 - `when_all` runs every task and reports values in argument order. A `void`
   branch is represented by `std::monostate`, as in `when_any` and `select`;
@@ -216,9 +216,8 @@ does not return until every admitted branch has exited.
   `try_join`.
 - `try_join` requires every task to be `task<expected<Ti, E>>` with the same
   `E`. The first failure in completion order requests cooperative cancellation
-  of every sibling, waits for the full barrier, and returns that error. `E`
-  must be constructible from `muxio::error_code` so parent cancellation and
-  admission failures use the same error layer.
+  of every sibling, waits for the full barrier, and returns that error. It does
+  not invent runtime errors in `E`'s domain.
 - `when_any` and `select` return the winner as a `std::variant`; the
   alternative index identifies the branch. Every loser is cancelled and joined
   before the result is returned.
@@ -230,8 +229,7 @@ does not return until every admitted branch has exited.
 auto raced = co_await muxio::select(
     [&] { return socket.read(buffer); },
     [&] { return muxio::sleep_for(std::chrono::seconds{1}); });
-if (!raced) co_return muxio::fail(std::move(raced).error());
-if (raced->index() == 1) { /* timeout branch */ }
+if (raced.index() == 1) { /* timeout branch */ }
 ```
 
 The factory expression and referenced locals must outlive the `co_await`
@@ -243,10 +241,11 @@ barrier indefinitely, exactly like `JoinHandle` and `timeout`.
 `muxio::JoinSet<T>` is the dynamic counterpart. `spawn(task<T>)` adds a child,
 `join_next()` yields children in completion order, and `cancel_all()` requests
 cancellation while keeping the set open. `join_next()` returns
-`expected<expected<T, error_code>, error_code>`: the inner error is the child's
-runtime outcome, the outer `state_not_recoverable` means no child remains, and
-`operation_canceled` means the consumer was cancelled. `shutdown()` closes the
-set, cancels every remaining child, and waits for all of them to exit.
+`expected<optional<T>, error_code>` for a plain value; a child that already
+carries `expected<U, E>` yields `expected<optional<U>, E>`. `nullopt` means no
+child remains, and an error is a child failure or a cancelled wait.
+`shutdown()` closes the set, cancels every remaining child, waits for all of
+them to exit, and returns `task<void>`.
 
 The set has a single consumer, and it must outlive every outstanding
 `join_next()` awaiter and `shutdown()` call. A `JoinSet` cannot synchronously
@@ -302,10 +301,9 @@ Rules:
   a task or an already-computed `expected`, so synchronous heads such as
   `TcpListener::bind` do not need a lifting coroutine.
 - A chain node threads exactly one value, and the error stays single-layered.
-  Fan-out/join shapes (`spawn` two tasks, join both) and nested results such as
-  `co_await JoinHandle<T>` → `expected<T, error_code>` (where `T` is itself an
-  `expected`) have no chain equivalent: joining needs an explicit inner check,
-  so keep the orchestration in a coroutine and chain the linear steps.
+  Fan-out/join shapes (`spawn` two tasks, join both) have no chain equivalent:
+  keep the orchestration in a coroutine and chain the linear steps. Joining
+  returns the child's own value, so a child `expected` needs no extra layer.
 - `flow(...).run()` returns a normal lazy task. `xmake run muxio_bench_chain`
   reports the current per-step overhead; keep very hot per-packet paths inside
   one coroutine body when a hand-written loop is measurably faster.
@@ -348,12 +346,15 @@ muxio::task<muxio::status<muxio::error_code>> cleanup() {
 ```
 
 Joining is also a cancellation barrier: cancelling a parent requests child
-cancellation and waits for actual child exit before resuming the parent.
-Likewise, `timeout(duration, inner)` cancels and joins `inner` on expiration, and
-only then returns `std::errc::timed_out`. Parent cancellation waits for the same
-cleanup and returns `operation_canceled`. A CPU loop, blocking call, or custom
-awaiter that never observes cancellation is uncooperative: it can delay join,
-timeout, and `block_on` indefinitely.
+cancellation and waits for actual child exit before resuming the parent. The
+join then returns the child's actual value; a handled cancellation can still
+produce success. Likewise, `timeout(duration, inner)` cancels and joins `inner`
+on expiration, and only then returns `std::errc::timed_out`. Parent cancellation
+waits for the same cleanup and returns `operation_canceled`. A plain value
+gains one `expected<T, error_code>` layer, `expected<T, E>` keeps its own
+domain, and `void` becomes `status<error_code>`. A CPU loop, blocking call, or
+custom awaiter that never observes cancellation is uncooperative: it can delay
+join, timeout, and `block_on` indefinitely.
 
 Timers live in sharded indexed heaps: arming and cancelling from any worker is
 a direct O(log n) operation with no reactor round trip or spin wait. A periodic
@@ -461,15 +462,15 @@ copy construction because each consumer receives an independent value.
 ## Blocking pool
 
 `muxio::spawn_blocking(fn)` moves a synchronous callable to the active
-Runtime's `BlockingPool` and returns
-`expected<BlockingJoinHandle<R>, error_code>`. Awaiting the handle yields
-`expected<R, error_code>`, or `status<error_code>` for a callable returning
-`void`. Submitting outside an active runtime reports `operation_not_permitted`.
+Runtime's `BlockingPool` and returns `BlockingJoinHandle<R>` directly. Awaiting
+the handle yields one result layer: a plain value becomes
+`expected<R, error_code>`, a callable returning `expected<U, E>` keeps that
+domain, and `void` becomes `status<error_code>`. Submitting outside an active
+runtime is a fatal contract violation.
 
 ```cpp
 auto work = muxio::spawn_blocking([] { return compute_checksum(); });
-if (!work) co_return muxio::fail(work.error());
-auto checksum = co_await std::move(*work);
+auto checksum = co_await std::move(work);
 if (!checksum) co_return muxio::fail(checksum.error());
 ```
 

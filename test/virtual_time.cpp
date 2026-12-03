@@ -40,15 +40,9 @@ mx::task<mx::expected<bool, mx::error_code>> ordered_sleeps(
     auto a = mx::spawn(sleep_mark(30ms, 30, order, next));
     auto b = mx::spawn(sleep_mark(10ms, 10, order, next));
     auto c = mx::spawn(sleep_mark(20ms, 20, order, next));
-    if (!a || !b || !c) {
-        co_return mx::fail(std::errc::state_not_recoverable);
-    }
-    auto ra = co_await std::move(*a);
-    auto rb = co_await std::move(*b);
-    auto rc = co_await std::move(*c);
-    if (!ra || !rb || !rc) {
-        co_return mx::fail(std::errc::state_not_recoverable);
-    }
+    co_await std::move(a);
+    co_await std::move(b);
+    co_await std::move(c);
     co_return true;
 }
 
@@ -139,8 +133,7 @@ void run_scenarios(Runtime& runtime, mx::ManualClock& clock) {
     clock.set_ns(0);
     {
         auto result = runtime.block_on(retry_backoff());
-        CHECK(result.has_value());
-        CHECK(result && *result);
+        CHECK(result);
         CHECK(clock.now_ns() == ms_ns(50));
     }
 
@@ -155,16 +148,14 @@ void run_scenarios(Runtime& runtime, mx::ManualClock& clock) {
     clock.set_ns(0);
     {
         auto result = runtime.block_on(interval_ticks());
-        CHECK(result.has_value());
-        CHECK(result && *result);
+        CHECK(result);
         CHECK(clock.now_ns() == ms_ns(30));
     }
 
     clock.set_ns(0);
     {
         auto result = runtime.block_on(sleep_until_deadline());
-        CHECK(result.has_value());
-        CHECK(result && *result);
+        CHECK(result);
         // sleep_until is expressed in steady-clock terms, so mapping it into
         // virtual time includes the real microseconds between building the
         // time_point and arming the awaiter.

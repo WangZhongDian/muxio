@@ -27,11 +27,7 @@ mx::task<void> complete_peer() { co_return {}; }
 mx::task<bool> yielding_root_progress() {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     for (int iteration = 0; iteration < 1024; ++iteration) {
-        auto spawned = mx::spawn(complete_peer());
-        if (!spawned) {
-            co_return false;
-        }
-        auto peer = std::move(*spawned);
+        auto peer = mx::spawn(complete_peer());
         unsigned int yields = 0;
         while (!peer.done()) {
             // A LIFO-only owner never runs peer. Bound both work and time so
@@ -54,11 +50,7 @@ mx::task<bool> overflowing_local_queue() {
     std::atomic<int> count{0};
     std::array<mx::JoinHandle<void>, 64> peers;
     for (auto& peer : peers) {
-        auto spawned = mx::spawn(count_peer(count));
-        if (!spawned) {
-            co_return false;
-        }
-        peer = std::move(*spawned);
+        peer = mx::spawn(count_peer(count));
     }
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     unsigned int yields = 0;
@@ -80,15 +72,9 @@ mx::task<void> count_after(std::atomic<int>& count, int delay_ms) {
 
 mx::task<int> many_timers() {
     std::atomic<int> count{0};
-    auto spawned_a = mx::spawn(count_after(count, 3));
-    auto spawned_b = mx::spawn(count_after(count, 6));
-    auto spawned_c = mx::spawn(count_after(count, 9));
-    if (!spawned_a || !spawned_b || !spawned_c) {
-        co_return -1;
-    }
-    auto a = std::move(*spawned_a);
-    auto b = std::move(*spawned_b);
-    auto c = std::move(*spawned_c);
+    auto a = mx::spawn(count_after(count, 3));
+    auto b = mx::spawn(count_after(count, 6));
+    auto c = mx::spawn(count_after(count, 9));
     while (!a.done() || !b.done() || !c.done()) {
         co_await mx::yield_now();
     }
@@ -107,11 +93,7 @@ mx::task<unsigned int> uses_multiple_workers() {
     std::atomic<unsigned int> mask{0};
     std::array<mx::JoinHandle<void>, 32> tasks;
     for (auto& task : tasks) {
-        auto spawned = mx::spawn(record_worker(mask));
-        if (!spawned) {
-            co_return 0U;
-        }
-        task = std::move(*spawned);
+        task = mx::spawn(record_worker(mask));
     }
     for (auto& task : tasks) {
         while (!task.done()) {
@@ -179,11 +161,7 @@ mx::task<void> delayed_external_wakeup(std::atomic<bool>& awakened) {
 
 mx::task<bool> injected_wakeup_while_yielding() {
     std::atomic<bool> awakened{false};
-    auto spawned = mx::spawn(delayed_external_wakeup(awakened));
-    if (!spawned) {
-        co_return false;
-    }
-    auto peer = std::move(*spawned);
+    auto peer = mx::spawn(delayed_external_wakeup(awakened));
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!peer.done()) {
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -200,18 +178,18 @@ int main() {
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(answer());
-        CHECK(result && *result == 42);
+        CHECK(result == 42);
     }
     {
         mx::Runtime<CustomScheduler> runtime;
         auto result = runtime.block_on(answer());
-        CHECK(result && *result == 42);
+        CHECK(result == 42);
     }
     for (std::size_t workers : {1U, 4U}) {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = workers}};
         for (int i = 0; i < 100; ++i) {
             auto result = runtime.block_on(answer());
-            CHECK(result && *result == 42);
+            CHECK(result == 42);
         }
     }
     for (std::size_t capacity : {2U, 7U, 256U}) {
@@ -220,32 +198,32 @@ int main() {
         CHECK(runtime.scheduler().worker_count() == 1);
         for (int repetition = 0; repetition < 4; ++repetition) {
             auto progress = runtime.block_on(yielding_root_progress());
-            CHECK(progress && *progress);
+            CHECK(progress);
             auto overflow = runtime.block_on(overflowing_local_queue());
-            CHECK(overflow && *overflow);
+            CHECK(overflow);
             auto injected = runtime.block_on(injected_wakeup_while_yielding());
-            CHECK(injected && *injected);
+            CHECK(injected);
         }
     }
     for (std::size_t workers : {1U, 4U}) {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = workers}};
         auto result = runtime.block_on(repeated_external_wakeups());
-        CHECK(result && *result);
+        CHECK(result);
     }
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 4}};
         auto result = runtime.block_on(many_timers());
-        CHECK(result && *result == 3);
+        CHECK(result == 3);
     }
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 4}};
         auto result = runtime.block_on(external_wakeup());
-        CHECK(result && *result);
+        CHECK(result);
     }
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 4}};
         auto result = runtime.block_on(uses_multiple_workers());
-        CHECK(result && (*result & 0b1110U) != 0);
+        CHECK((result & 0b1110U) != 0);
     }
     {
         mx::DefaultRuntime runtime;

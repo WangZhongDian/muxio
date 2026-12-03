@@ -132,10 +132,7 @@ mx::task<mx::status<mx::error_code>> serve(net::TcpListener listener, std::size_
         }
         auto accepted = std::move(*accepted_result);
         std::printf("server: connection %zu accepted\n", id);
-        auto detached = mx::detach(handle_connection(id, std::move(accepted)));
-        if (!detached) {
-            co_return mx::fail(std::move(detached).error());
-        }
+        mx::detach(handle_connection(id, std::move(accepted)));
     }
     co_return mx::status<mx::error_code>{};
 }
@@ -242,16 +239,8 @@ mx::task<mx::status<mx::error_code>> demo(net::Endpoint endpoint) {
     print_endpoint(local);
     std::printf("\n");
 
-    auto server_result = mx::spawn(serve(std::move(listener), messages.size()));
-    if (!server_result) {
-        co_return mx::fail(std::move(server_result).error());
-    }
-    auto server = std::move(*server_result);
-    auto client_result = mx::spawn(run_client(local));
-    if (!client_result) {
-        co_return mx::fail(std::move(client_result).error());
-    }
-    auto client = std::move(*client_result);
+    auto server = mx::spawn(serve(std::move(listener), messages.size()));
+    auto client = mx::spawn(run_client(local));
 
     // Both are joined, so a failed session or accept loop is reported here
     // instead of disappearing into the runtime's drain.
@@ -259,15 +248,9 @@ mx::task<mx::status<mx::error_code>> demo(net::Endpoint endpoint) {
     if (!client_status_result) {
         co_return mx::fail(std::move(client_status_result).error());
     }
-    if (!*client_status_result) {
-        co_return mx::fail(std::move(*client_status_result).error());
-    }
     auto server_status_result = co_await server;
     if (!server_status_result) {
         co_return mx::fail(std::move(server_status_result).error());
-    }
-    if (!*server_status_result) {
-        co_return mx::fail(std::move(*server_status_result).error());
     }
 
     // Reserve a loopback port and close it immediately: `recovered_demo` below
@@ -315,11 +298,7 @@ int main(int argc, char** argv) {
     mx::LocalRuntime runtime;
     auto result = runtime.block_on(demo(endpoint));
     if (!result) {
-        std::printf("runtime error: %s\n", result.error().message().c_str());
-        return 1;
-    }
-    if (!*result) {
-        std::printf("echo pipeline failed: %s\n", result->error().message().c_str());
+        std::printf("echo pipeline failed: %s\n", result.error().message().c_str());
         return 1;
     }
     std::printf("chain echo demo finished\n");

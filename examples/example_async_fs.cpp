@@ -152,9 +152,6 @@ mx::task<mx::status<mx::error_code>> join_children(
             co_return mx::fail(result.error());
         }
         if (!*result) {
-            co_return mx::fail((*result).error());
-        }
-        if (!**result) {
             co_return mx::fail(std::errc::io_error);
         }
     }
@@ -184,20 +181,13 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
     std::atomic<bool> stop{false};
     std::atomic<std::size_t> ticks{0};
     auto ticker = mx::spawn(heartbeat(stop, ticks));
-    if (!ticker) {
-        co_return mx::fail(ticker.error());
-    }
 
     std::vector<child_handle> writers;
     writers.reserve(file_count);
     const auto write_start = std::chrono::steady_clock::now();
     for (std::size_t file = 0; file < file_count; ++file) {
-        auto spawned = mx::spawn(
-            write_file(root + "/file_" + std::to_string(file) + ".bin", file));
-        if (!spawned) {
-            co_return mx::fail(spawned.error());
-        }
-        writers.push_back(std::move(*spawned));
+        writers.push_back(mx::spawn(
+            write_file(root + "/file_" + std::to_string(file) + ".bin", file)));
     }
     auto writes = co_await join_children(writers);
     if (!writes) {
@@ -209,12 +199,8 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
     readers.reserve(file_count);
     const auto read_start = std::chrono::steady_clock::now();
     for (std::size_t file = 0; file < file_count; ++file) {
-        auto spawned = mx::spawn(
-            read_file(root + "/file_" + std::to_string(file) + ".bin", file));
-        if (!spawned) {
-            co_return mx::fail(spawned.error());
-        }
-        readers.push_back(std::move(*spawned));
+        readers.push_back(mx::spawn(
+            read_file(root + "/file_" + std::to_string(file) + ".bin", file)));
     }
     auto reads = co_await join_children(readers);
     if (!reads) {
@@ -223,10 +209,7 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
     const auto read_end = std::chrono::steady_clock::now();
 
     stop.store(true, std::memory_order_release);
-    auto heartbeat_result = co_await std::move(*ticker);
-    if (!heartbeat_result) {
-        co_return mx::fail(heartbeat_result.error());
-    }
+    auto heartbeat_result = co_await std::move(ticker);
 
     auto removed = co_await fs::remove_dir_all(root);
     if (!removed) {
@@ -242,7 +225,7 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
     std::printf("\nwrite phase: %lld ms\n", static_cast<long long>(write_ms));
     std::printf("read  phase: %lld ms\n", static_cast<long long>(read_ms));
     std::printf("heartbeat ticks while I/O was in flight: %zu\n",
-                *heartbeat_result);
+                heartbeat_result);
     co_return true;
 }
 
@@ -252,14 +235,10 @@ int main() {
     mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
     auto result = runtime.block_on(demo());
     if (!result) {
-        std::printf("runtime error: %s\n", result.error().message().c_str());
+        std::printf("fs error: %s\n", result.error().message().c_str());
         return 1;
     }
     if (!*result) {
-        std::printf("fs error: %s\n", result->error().message().c_str());
-        return 1;
-    }
-    if (!**result) {
         return 1;
     }
     return 0;

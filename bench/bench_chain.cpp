@@ -64,7 +64,7 @@ long long run_once(Factory make, int iterations, int& sink) {
     auto started = std::chrono::steady_clock::now();
     auto result = runtime.block_on(measure_loop(make, iterations, sink));
     auto finished = std::chrono::steady_clock::now();
-    if (!result || !*result) {
+    if (!result) {
         std::printf("pipeline failed\n");
         return -1;
     }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <concepts>
+#include <cstdio>
+#include <exception>
 #include <expected>
 #include <system_error>
 #include <type_traits>
@@ -47,21 +49,66 @@ template <detail::ExpectedError E>
     return std::unexpected<E>{std::move(error)};
 }
 
+namespace detail {
+
+/// Result shape of an operation that may add one transport failure to a
+/// producer's value. A plain value gains an `error_code` layer; an existing
+/// `expected` keeps its own error domain and is not nested again.
+template <typename T>
+struct ResultTraits {
+    using value_type = T;
+    using error_type = error_code;
+    using result_type = expected<T, error_code>;
+};
+
+template <typename V, typename E>
+struct ResultTraits<std::expected<V, E>> {
+    using value_type = V;
+    using error_type = E;
+    using result_type = std::expected<V, E>;
+};
+
+template <>
+struct ResultTraits<void> {
+    using value_type = void;
+    using error_type = error_code;
+    using result_type = status<error_code>;
+};
+
+template <typename Result>
+[[nodiscard]] auto fail_result(error_code error) noexcept -> Result {
+    using E = typename Result::error_type;
+    if constexpr (std::same_as<E, error_code>) {
+        return Result{std::unexpected<error_code>{error}};
+    } else {
+        return Result{std::unexpected<E>{E{error}}};
+    }
+}
+
+[[noreturn]] inline void fatal(const char* message) noexcept {
+    std::fputs("muxio fatal: ", stderr);
+    std::fputs(message, stderr);
+    std::fputc('\n', stderr);
+    std::terminate();
+}
+
+} // namespace detail
+
 /// Preserve the built-in source error type without exposing an explicit-template
 /// `fail<error_code>(...)` form.
-[[nodiscard]] auto fail(error_code error) noexcept -> std::unexpected<error_code> {
+[[nodiscard]] inline auto fail(error_code error) noexcept -> std::unexpected<error_code> {
     return std::unexpected<error_code>{std::move(error)};
 }
 
 /// Construct an unexpected value with an explicitly selected error type.
 template <detail::ExpectedError E, typename T>
     requires std::constructible_from<E, T>
-[[nodiscard]] auto fail_as(T&& error) noexcept -> std::unexpected<E> {
+[[nodiscard]] inline auto fail_as(T&& error) noexcept -> std::unexpected<E> {
     return std::unexpected<E>{std::forward<T>(error)};
 }
 
 /// Construct an error_code from the standard error-condition enumeration.
-[[nodiscard]] auto fail(std::errc error) noexcept
+[[nodiscard]] inline auto fail(std::errc error) noexcept
     -> std::unexpected<error_code> {
     return std::unexpected<error_code>{std::make_error_code(error)};
 }

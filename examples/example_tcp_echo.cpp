@@ -75,10 +75,7 @@ mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
         const std::size_t id = ++next_id;
         std::printf("connection %zu accepted\n", id);
         std::fflush(stdout);
-        auto detached = mx::detach(echo_connection(id, std::move(accepted)));
-        if (!detached) {
-            co_return mx::fail(std::move(detached).error());
-        }
+        mx::detach(echo_connection(id, std::move(accepted)));
     }
 }
 
@@ -109,11 +106,7 @@ int main(int argc, char** argv) {
     mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
     auto result = runtime.block_on(serve(endpoint));
     if (!result) {
-        std::printf("runtime error: %s\n", result.error().message().c_str());
-        return 1;
-    }
-    if (!*result) {
-        std::printf("echo server error: %s\n", result->error().message().c_str());
+        std::printf("echo server error: %s\n", result.error().message().c_str());
         return 1;
     }
     return 0;

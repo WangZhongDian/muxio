@@ -31,11 +31,7 @@ mx::task<mx::status<mx::error_code>> spawn_join_wave_driver(std::size_t count,
     handles.reserve(count);
 
     for (std::size_t i = 0; i < count; ++i) {
-        auto h = mx::spawn(trivial_child(i));
-        if (!h) {
-            co_return mx::fail(std::move(h).error());
-        }
-        handles.push_back(std::move(*h));
+        handles.push_back(mx::spawn(trivial_child(i)));
     }
 
     std::uint64_t sum = 0;
@@ -44,10 +40,7 @@ mx::task<mx::status<mx::error_code>> spawn_join_wave_driver(std::size_t count,
         if (!outer) {
             co_return mx::fail(std::move(outer).error());
         }
-        if (!*outer) {
-            co_return mx::fail(std::move(*outer).error());
-        }
-        sum += **outer;
+        sum += *outer;
     }
     sum_out = sum;
     co_return mx::status<mx::error_code>{};
@@ -61,7 +54,7 @@ bool run_spawn_join_bench(const char* label, mx::Runtime<S>& runtime, std::size_
     const auto t0 = Clock::now();
     auto res = runtime.block_on(spawn_join_wave_driver(count, sum));
     const auto t1 = Clock::now();
-    if (!res || !*res || sum != expected) {
+    if (!res || sum != expected) {
         std::printf("  [FAIL] %s spawn+join wave failed\n", label);
         return false;
     }
@@ -86,10 +79,7 @@ mx::task<mx::status<mx::error_code>> detached_worker(std::atomic<std::size_t>& c
 mx::task<mx::status<mx::error_code>> detached_storm_driver(std::size_t count,
                                                            std::atomic<std::size_t>& completed) {
     for (std::size_t i = 0; i < count; ++i) {
-        auto d = mx::detach(detached_worker(completed));
-        if (!d) {
-            co_return mx::fail(std::move(d).error());
-        }
+        mx::detach(detached_worker(completed));
     }
     co_return mx::status<mx::error_code>{};
 }
@@ -100,7 +90,7 @@ bool run_detached_storm_bench(const char* label, mx::Runtime<S>& runtime, std::s
     const auto t0 = Clock::now();
     auto res = runtime.block_on(detached_storm_driver(count, completed));
     const auto t1 = Clock::now();
-    if (!res || !*res || completed.load(std::memory_order_acquire) != count) {
+    if (!res || completed.load(std::memory_order_acquire) != count) {
         std::printf("  [FAIL] %s detached storm failed\n", label);
         return false;
     }
@@ -131,19 +121,13 @@ mx::task<mx::status<mx::error_code>> yield_storm_driver(std::size_t coros,
     std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
     handles.reserve(coros);
     for (std::size_t i = 0; i < coros; ++i) {
-        auto h = mx::spawn(yield_storm_worker(yields_per_coro, total_yields));
-        if (!h) {
-            co_return mx::fail(std::move(h).error());
-        }
-        handles.push_back(std::move(*h));
+        handles.push_back(
+            mx::spawn(yield_storm_worker(yields_per_coro, total_yields)));
     }
     for (std::size_t i = 0; i < coros; ++i) {
         auto r = co_await std::move(handles[i]);
         if (!r) {
             co_return mx::fail(std::move(r).error());
-        }
-        if (!*r) {
-            co_return mx::fail(std::move(*r).error());
         }
     }
     co_return mx::status<mx::error_code>{};
@@ -160,7 +144,7 @@ bool run_yield_storm_bench(const char* label,
     const auto t0 = Clock::now();
     auto res = runtime.block_on(yield_storm_driver(coros, yields_per_coro, total_yields));
     const auto t1 = Clock::now();
-    if (!res || !*res || total_yields.load(std::memory_order_acquire) != expected) {
+    if (!res || total_yields.load(std::memory_order_acquire) != expected) {
         std::printf("  [FAIL] %s yield storm failed\n", label);
         return false;
     }
@@ -191,7 +175,7 @@ bool run_deep_chain_bench() {
     const auto t0 = Clock::now();
     for (std::size_t r = 0; r < rounds; ++r) {
         auto res = runtime.block_on(deep_symmetric_chain(depth));
-        if (!res || *res != depth) {
+        if (res != depth) {
             std::printf("  [FAIL] deep symmetric transfer chain failed\n");
             return false;
         }
@@ -264,7 +248,7 @@ bool run_foreign_injection_bench(const char* label,
         }
     }
 
-    if (!res || !*res || completed.load(std::memory_order_acquire) != total_tasks) {
+    if (!res || completed.load(std::memory_order_acquire) != total_tasks) {
         std::printf("  [FAIL] %s foreign injection failed\n", label);
         return false;
     }

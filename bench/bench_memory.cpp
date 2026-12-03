@@ -223,19 +223,12 @@ mx::task<mx::status<mx::error_code>> pool_reuse_wave(
     std::vector<mx::JoinHandle<mx::status<mx::error_code>>>& handles,
     std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
-        auto spawned = mx::spawn(minimal_status_coro());
-        if (!spawned) {
-            co_return mx::fail(std::move(spawned).error());
-        }
-        handles.push_back(std::move(*spawned));
+        handles.push_back(mx::spawn(minimal_status_coro()));
     }
     for (auto& handle : handles) {
         auto joined = co_await std::move(handle);
         if (!joined) {
             co_return mx::fail(std::move(joined).error());
-        }
-        if (!*joined) {
-            co_return mx::fail(std::move(*joined).error());
         }
     }
     handles.clear();
@@ -409,11 +402,7 @@ mx::task<mx::status<mx::error_code>> run_spawned_event_wave(
     const auto t0 = Clock::now();
 
     for (std::size_t i = 0; i < count; ++i) {
-        auto h = mx::spawn(event_waiter_coro(gate, completed));
-        if (!h) {
-            co_return mx::fail(std::move(h).error());
-        }
-        handles.push_back(std::move(*h));
+        handles.push_back(mx::spawn(event_waiter_coro(gate, completed)));
     }
 
     // Yield once so every spawned coroutine runs to its suspension point on `gate.wait()`.
@@ -440,9 +429,6 @@ mx::task<mx::status<mx::error_code>> run_spawned_event_wave(
         auto joined = co_await std::move(handles[i]);
         if (!joined) {
             co_return mx::fail(std::move(joined).error());
-        }
-        if (!*joined) {
-            co_return mx::fail(std::move(*joined).error());
         }
     }
     const auto t3 = Clock::now();
@@ -474,7 +460,7 @@ bool report_10k_concurrent_active() {
         ConcurrentRunMetrics m{};
 
         auto res = runtime.block_on(run_spawned_event_wave(N, handles, gate, completed, m));
-        if (!res || !*res || completed.load() != N || m.leaked) {
+        if (!res || completed.load() != N || m.leaked) {
             std::printf("  [FAIL] 3A 10k spawned event wave failed\n");
             return false;
         }
@@ -522,11 +508,8 @@ bool report_10k_concurrent_active() {
             before = snapshot_heap();
             const auto t0 = Clock::now();
             for (std::size_t i = 0; i < N; ++i) {
-                auto d = mx::detach(
+                mx::detach(
                     detached_event_waiter_coro(gate, suspended, all_suspended, N, completed));
-                if (!d) {
-                    co_return mx::fail(std::move(d).error());
-                }
             }
             auto waited = co_await all_suspended.wait();
             if (!waited) {
@@ -550,7 +533,7 @@ bool report_10k_concurrent_active() {
         };
 
         auto res = runtime.block_on(driver());
-        if (!res || !*res || completed.load() != N) {
+        if (!res || completed.load() != N) {
             std::printf("  [FAIL] 3B 10k detached tasks failed\n");
             return false;
         }
@@ -591,11 +574,7 @@ bool report_10k_concurrent_active() {
         auto driver = [&]() -> mx::task<mx::status<mx::error_code>> {
             before = snapshot_heap();
             for (std::size_t i = 0; i < N; ++i) {
-                auto h = mx::spawn(timer_sleeper_coro(2ms, completed));
-                if (!h) {
-                    co_return mx::fail(std::move(h).error());
-                }
-                handles.push_back(std::move(*h));
+                handles.push_back(mx::spawn(timer_sleeper_coro(2ms, completed)));
             }
             // Yield once so all 10,000 tasks arm their SleepAwaitable in TimerQueue.
             auto y = co_await mx::yield_now();
@@ -609,15 +588,12 @@ bool report_10k_concurrent_active() {
                 if (!joined) {
                     co_return mx::fail(std::move(joined).error());
                 }
-                if (!*joined) {
-                    co_return mx::fail(std::move(*joined).error());
-                }
             }
             co_return mx::status<mx::error_code>{};
         };
 
         auto res = runtime.block_on(driver());
-        if (!res || !*res || completed.load() != N) {
+        if (!res || completed.load() != N) {
             std::printf("  [FAIL] 3C 10k sleeping coroutines failed\n");
             return false;
         }
@@ -658,11 +634,7 @@ bool report_10k_concurrent_active() {
 
             before = snapshot_heap();
             for (std::size_t i = 0; i < N; ++i) {
-                auto h = mx::spawn(mutex_waiter_coro(mtx, counter));
-                if (!h) {
-                    co_return mx::fail(std::move(h).error());
-                }
-                handles.push_back(std::move(*h));
+                handles.push_back(mx::spawn(mutex_waiter_coro(mtx, counter)));
             }
             auto y = co_await mx::yield_now();
             if (!y) {
@@ -677,15 +649,12 @@ bool report_10k_concurrent_active() {
                 if (!joined) {
                     co_return mx::fail(std::move(joined).error());
                 }
-                if (!*joined) {
-                    co_return mx::fail(std::move(*joined).error());
-                }
             }
             co_return mx::status<mx::error_code>{};
         };
 
         auto res = runtime.block_on(driver());
-        if (!res || !*res || counter != N) {
+        if (!res || counter != N) {
             std::printf("  [FAIL] 3D 10k mutex waiters failed\n");
             return false;
         }
@@ -728,7 +697,7 @@ bool report_scaling_table() {
         ConcurrentRunMetrics m{};
 
         auto res = runtime.block_on(run_spawned_event_wave(count, handles, gate, completed, m));
-        if (!res || !*res || completed.load() != count || m.leaked) {
+        if (!res || completed.load() != count || m.leaked) {
             std::printf("  [FAIL] scaling wave N=%zu failed\n", count);
             return false;
         }
@@ -834,14 +803,14 @@ int main() {
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(1024);
         auto warm = runtime.block_on(pool_reuse_wave(handles, 1024));
-        if (!warm || !*warm) {
+        if (!warm) {
             std::printf("  [FAIL] warm-up wave failed\n");
             return 1;
         }
         const HeapSnapshot before = snapshot_heap();
         auto reused = runtime.block_on(pool_reuse_wave(handles, 1024));
         const HeapSnapshot after = snapshot_heap();
-        if (!reused || !*reused) {
+        if (!reused) {
             std::printf("  [FAIL] reuse wave failed\n");
             return 1;
         }

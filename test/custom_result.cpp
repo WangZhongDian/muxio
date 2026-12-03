@@ -31,8 +31,6 @@ struct Box {
 
 using CustomResult = std::expected<int, CustomError>;
 using CustomStatus = mx::status<CustomError>;
-using OuterResult = std::expected<CustomResult, mx::error_code>;
-using OuterStatus = std::expected<CustomStatus, mx::error_code>;
 
 template <typename E, typename Source>
 concept CanExplicitFail = requires(Source&& source) {
@@ -72,10 +70,10 @@ static_assert(!std::constructible_from<Box, std::unexpected<CustomError>> ||
 
 static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
                                std::declval<mx::task<CustomResult>>())),
-                           OuterResult>);
+                           CustomResult>);
 static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
                                std::declval<mx::task<CustomStatus>>())),
-                           OuterStatus>);
+                           CustomStatus>);
 
 // Negative compile-only contracts.  These remain in the normal test source as
 // requires-based assertions so an invalid form cannot enter an xmake binary.
@@ -196,63 +194,53 @@ int main() {
     {
         mx::LocalRuntime runtime;
         auto propagated = runtime.block_on(propagate());
-        CHECK(propagated.has_value());
-        CHECK(!propagated->has_value());
-        CHECK(propagated->error() == CustomError{17});
+        CHECK(!propagated.has_value());
+        CHECK(propagated.error() == CustomError{17});
     }
     {
         mx::LocalRuntime runtime;
         auto propagated = runtime.block_on(propagate_status());
-        CHECK(propagated.has_value());
-        CHECK(!propagated->has_value());
-        CHECK(propagated->error() == CustomError{23});
+        CHECK(!propagated.has_value());
+        CHECK(propagated.error() == CustomError{23});
     }
     {
         mx::LocalRuntime runtime;
         auto succeeded = runtime.block_on(status_task(false));
         CHECK(succeeded.has_value());
-        CHECK(succeeded->has_value());
 
         auto failed = runtime.block_on(status_task(true));
-        CHECK(failed.has_value());
-        CHECK(!failed->has_value());
-        CHECK(failed->error() == CustomError{23});
+        CHECK(!failed.has_value());
+        CHECK(failed.error() == CustomError{23});
     }
     {
         mx::LocalRuntime runtime;
         auto value = runtime.block_on(await_answer());
-        CHECK(value.has_value());
-        CHECK(*value == 42);
+        CHECK(value == 42);
     }
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(successful_producer());
         CHECK(result.has_value());
-        CHECK(result->has_value());
-        CHECK(**result == 42);
+        CHECK(*result == 42);
 
         auto failed = runtime.block_on(producer());
-        CHECK(failed.has_value());
-        CHECK(!failed->has_value());
-        CHECK(failed->error() == CustomError{17});
+        CHECK(!failed.has_value());
+        CHECK(failed.error() == CustomError{17});
     }
 
     {
         mx::LocalRuntime runtime;
         auto awaited = runtime.block_on(bind_awaited_success());
         CHECK(awaited.has_value());
-        CHECK(awaited->has_value());
-        CHECK(**awaited == 43);
+        CHECK(*awaited == 43);
 
         auto sync = runtime.block_on(bind_sync_success());
         CHECK(sync.has_value());
-        CHECK(sync->has_value());
-        CHECK(**sync == 43);
+        CHECK(*sync == 43);
 
         auto propagated = runtime.block_on(bind_propagates());
-        CHECK(propagated.has_value());
-        CHECK(!propagated->has_value());
-        CHECK(propagated->error() == CustomError{17});
+        CHECK(!propagated.has_value());
+        CHECK(propagated.error() == CustomError{17});
     }
 
     {
@@ -260,21 +248,18 @@ int main() {
         mx::sync::Lazy<int, LazyAppError> lazy;
         auto ok = runtime.block_on(lazy.get_or_init([] { return lazy_custom_ok(); }));
         CHECK(ok.has_value());
-        CHECK(ok->has_value());
-        CHECK(**ok == 9);
+        CHECK(*ok == 9);
         auto cached = lazy.get();
         CHECK(cached.has_value());
         CHECK(cached->get() == 9);
 
         mx::sync::Lazy<int, LazyAppError> retry;
         auto failed = runtime.block_on(retry.get_or_init([] { return lazy_custom_fail(); }));
-        CHECK(failed.has_value());
-        CHECK(!failed->has_value());
-        CHECK(failed->error() == LazyAppError{31});
+        CHECK(!failed.has_value());
+        CHECK(failed.error() == LazyAppError{31});
         auto recovered = runtime.block_on(retry.get_or_init([] { return lazy_custom_ok(); }));
         CHECK(recovered.has_value());
-        CHECK(recovered->has_value());
-        CHECK(**recovered == 9);
+        CHECK(*recovered == 9);
     }
 
     if (failures == 0) {

@@ -62,14 +62,13 @@ muxio::task<muxio::status<muxio::error_code>> run_bounded() {
     for (;;) {
         auto next = co_await set.join_next();
         if (!next) {
-            if (next.error() == std::make_error_code(std::errc::state_not_recoverable)) {
-                break;                     // 没有剩余子任务
-            }
+            // 子任务失败或等待者被取消
             co_return muxio::fail(next.error());
         }
-        if (!*next) continue;              // 子任务的运行时错误（取消等）
-        if (!**next) continue;             // 业务错误
-        total += ***next;                  // 三层：集合 -> 子任务结果 -> expected
+        if (!next->has_value()) {
+            break;                         // 没有剩余子任务
+        }
+        total += **next;                   // 值 -> 子任务成功值
     }
 
     std::printf("total=%d\n", total);
@@ -77,7 +76,9 @@ muxio::task<muxio::status<muxio::error_code>> run_bounded() {
 }
 ```
 
-三层解引用看起来笨拙，但每一层含义不同：集合状态、子任务运行时结果、业务值。需要短路错误时，在 `!*next` / `!**next` 分支里 `co_return fail(...)`，而不是 `continue`。
+`join_next()` 对子任务值 `expected<int, error_code>` 返回
+`expected<optional<int>, error_code>`：`nullopt` 表示集合结束，错误表示子任务失败或
+等待被取消，值本身直接就是业务成功值。
 
 ## 3. 超时 + 重试
 
@@ -94,23 +95,20 @@ muxio::task<muxio::expected<std::string, muxio::error_code>> fetch_with_retry(
     for (int attempt = 0; attempt < 3; ++attempt) {
         auto result = co_await muxio::timeout(2s, request(endpoint));
 
-        if (!result) {                     // 超时层
+        if (!result) {                     // 超时或业务失败
             last = result.error();
             if (last == std::errc::operation_canceled) {
                 co_return muxio::fail(last);   // 父任务被取消，不再重试
             }
             continue;
         }
-        if (*result) {
-            co_return **result;            // 业务成功
-        }
-        last = (*result).error();          // 业务失败
+        co_return *result;                 // 业务成功
     }
     co_return muxio::fail(last);
 }
 ```
 
-关键点：`timeout` 返回 `expected<expected<T, error_code>, error_code>`；**取消不重试**，只有超时或业务失败才重试。
+关键点：`timeout` 对已经是 `expected<T, E>` 的任务只保留一层错误；**取消不重试**，超时或业务失败按同一错误域处理。
 
 ## 4. 长度前缀协议
 

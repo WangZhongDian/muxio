@@ -44,6 +44,6 @@ mx::task<void> demo() {
 
 int main() {
     mx::LocalRuntime runtime;
-    auto result = runtime.block_on(demo());
-    return result ? 0 : 1;
+    runtime.block_on(demo());
+    return 0;
 }

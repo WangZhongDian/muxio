@@ -42,9 +42,6 @@ mx::task<mx::expected<int, mx::error_code>> slow_task() {
 mx::task<mx::status<mx::error_code>> demo() {
     CancellationState state;
     auto child = mx::spawn(cancellable_task(state));
-    if (!child) {
-        co_return mx::fail(std::move(child).error());
-    }
     while (!state.started.load(std::memory_order_acquire)) {
         auto yielded = co_await mx::yield_now();
         if (!yielded) {
@@ -52,20 +49,17 @@ mx::task<mx::status<mx::error_code>> demo() {
         }
     }
 
-    child->cancel();
-    auto cancelled = co_await std::move(*child);
+    child.cancel();
+    auto cancelled = co_await std::move(child);
     if (!cancelled) {
-        co_return mx::fail(std::move(cancelled).error());
-    }
-    if (!*cancelled) {
-        std::printf("joined cancellation: %s\n", cancelled->error().message().c_str());
+        std::printf("joined cancellation: %s\n", cancelled.error().message().c_str());
     }
 
     auto timed = co_await mx::timeout(10ms, slow_task());
     if (!timed) {
         std::printf("timeout result: %s\n", timed.error().message().c_str());
-    } else if (!*timed) {
-        std::printf("timed task result: %s\n", timed->error().message().c_str());
+    } else {
+        std::printf("timed task result: %d\n", *timed);
     }
     co_return mx::status<mx::error_code>{};
 }
@@ -73,5 +67,5 @@ mx::task<mx::status<mx::error_code>> demo() {
 int main() {
     mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
     auto result = runtime.block_on(demo());
-    return result && *result ? 0 : 1;
+    return result.has_value() ? 0 : 1;
 }

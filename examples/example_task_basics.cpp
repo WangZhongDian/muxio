@@ -30,22 +30,14 @@ mx::task<mx::expected<int, mx::error_code>> failing_operation() {
 int main() {
     auto result = mx::block_on(application());
     if (!result) {
-        std::printf("application runtime failed: %s\n", result.error().message().c_str());
+        std::printf("application failed: %s\n", result.error().message().c_str());
         return 1;
     }
-    if (!*result) {
-        std::printf("application failed: %s\n", result->error().message().c_str());
-        return 1;
-    }
-    std::printf("task result: %d\n", **result);
+    std::printf("task result: %d\n", *result);
 
     auto failed = mx::block_on(failing_operation());
     if (!failed) {
-        std::printf("failing operation runtime failed: %s\n", failed.error().message().c_str());
-        return 1;
-    }
-    if (!*failed) {
-        std::printf("expected error: %s\n", failed->error().message().c_str());
+        std::printf("expected error: %s\n", failed.error().message().c_str());
     }
     return 0;
 }
