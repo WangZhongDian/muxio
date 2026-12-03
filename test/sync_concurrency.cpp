@@ -817,8 +817,8 @@ mx::task<mx::expected<bool, mx::error_code>> event_set_reset_and_cancel() {
             if (!_muxio_try_730) co_return mx::fail(std::move(_muxio_try_730).error());
         }
         // Only WorkStealing is asked to accept cross-thread producer wakeups.
-        // jthread also joins on an error return, preserving Event lifetime.
-        std::jthread producer{[&external]() noexcept { external.set(); }};
+        // std::thread joined on every path preserves Event lifetime.
+        std::thread producer{[&external]() noexcept { external.set(); }};
         auto&& _muxio_try_735 = co_await join_all(waiting);
         if (!_muxio_try_735) co_return mx::fail(std::move(_muxio_try_735).error());
         producer.join();

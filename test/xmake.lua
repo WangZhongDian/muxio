@@ -438,6 +438,29 @@ if is_plat("linux") then
         add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
 end
 
+-- Direct kqueue driver contract. Native on macOS/BSD; on Linux the driver
+-- needs a libkqueue provider and is built manually (see test/kqueue_driver.cpp).
+if is_plat("macosx") or is_plat("bsd") then
+    target("kqueue_driver_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("kqueue_driver.cpp")
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions)
+        add_tests("default", {group = "system", run_timeout = 120000})
+
+    target("kqueue_driver_sanitize_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("kqueue_driver.cpp")
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions, muxio_sanitize_cxflags())
+        add_ldflags(muxio_sanitize_ldflags())
+        add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+        add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        add_tests("sanitize", {group = "sanitize", run_timeout = 120000})
+end
+
 -- Cooperative budget, runtime metrics, diagnostics and virtual time.
 local observability_tests = {
     {"budget", "budget.cpp"},

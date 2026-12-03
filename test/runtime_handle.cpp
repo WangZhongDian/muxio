@@ -163,7 +163,36 @@ static mx::task<void> quiescence_root(mx::RuntimeHandle handle, RaceState& state
 
 static mx::task<int> immediate() { co_return 7; }
 
+static mx::task<mx::expected<bool, mx::error_code>> null_task_probe() {
+    auto spawned = mx::spawn(mx::task<int>{});
+    if (spawned || spawned.error() != std::make_error_code(std::errc::invalid_argument)) {
+        co_return false;
+    }
+    auto detached = mx::detach(mx::task<void>{});
+    if (detached || detached.error() != std::make_error_code(std::errc::invalid_argument)) {
+        co_return false;
+    }
+    co_return true;
+}
+
 int main() {
+    // A default-constructed task owns no coroutine frame. Every admission
+    // boundary must reject it before dereferencing the handle.
+    auto empty_block = mx::block_on(mx::task<int>{});
+    CHECK(!empty_block &&
+          empty_block.error() == std::make_error_code(std::errc::invalid_argument));
+    {
+        mx::LocalRuntime runtime;
+        auto handle = runtime.handle();
+        auto spawned = handle.spawn(mx::task<int>{});
+        CHECK(!spawned &&
+              spawned.error() == std::make_error_code(std::errc::invalid_argument));
+        auto detached = handle.spawn_detached(mx::task<void>{});
+        CHECK(!detached &&
+              detached.error() == std::make_error_code(std::errc::invalid_argument));
+        auto result = runtime.block_on(null_task_probe());
+        CHECK(result && *result && **result);
+    }
     {
         mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 2}};
         auto handle = runtime.handle();

@@ -136,10 +136,10 @@ public:
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(0);
         process_commands();
-        timers_.fire_expired(clock_->now_ns());
+        fire_timers();
         return record_result(result);
 #else
-        timers_.fire_expired(clock_->now_ns());
+        fire_timers();
         return {};
 #endif
     }
@@ -156,7 +156,7 @@ public:
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(0);
         process_commands();
-        timers_.fire_expired(clock_->now_ns());
+        fire_timers();
         if (!result) {
             return record_result(result);
         }
@@ -167,19 +167,30 @@ public:
         return {};
     }
 
+    using IdlePredicate = bool (*)(void*) noexcept;
+
     /// Advance a virtual clock to its earliest pending deadline and fire every
-    /// timer that became due. Returns false when no timer is pending. Called by
-    /// the executor only when it has no runnable work left, which is what keeps
-    /// the simulation deterministic.
-    bool advance_virtual_time() noexcept {
+    /// timer that became due. Returns false when no timer is pending or when
+    /// `idle` reports that the executor still has work to run. Called by the
+    /// executor only when it has no runnable work left, which is what keeps the
+    /// simulation deterministic.
+    bool advance_virtual_time(IdlePredicate idle = nullptr,
+                              void* context = nullptr) noexcept {
         if (!clock_->virtual_time()) {
             return false;
         }
-        const std::uint64_t next = timers_.next_deadline_ns();
-        if (next == UINT64_MAX) {
+        if (timers_.next_deadline_ns() == UINT64_MAX) {
             return false;
         }
         std::lock_guard lock{virtual_mutex_};
+        // The reactor takes this same mutex while firing timer callbacks, so a
+        // callback that detaches a timer and wakes its task has finished
+        // publishing that wake before we can read the deadline. Re-checking
+        // idleness here (not only before the lock) closes the window where a
+        // cancel's cleanup poll was queued after the caller's first check.
+        if (idle != nullptr && !idle(context)) {
+            return false;
+        }
         const std::uint64_t deadline = timers_.next_deadline_ns();
         if (deadline == UINT64_MAX) {
             return false;
@@ -223,6 +234,18 @@ private:
     }
 
 #endif
+
+    /// Timer callbacks may enqueue work (especially cancellation cleanup).
+    /// Taking the virtual-time mutex makes the whole fire visible to an
+    /// advancing executor before it can read the next deadline.
+    void fire_timers() noexcept {
+        if (!clock_->virtual_time()) {
+            timers_.fire_expired(clock_->now_ns());
+            return;
+        }
+        std::lock_guard lock{virtual_mutex_};
+        timers_.fire_expired(clock_->now_ns());
+    }
 
     void notify() noexcept {
 #if defined(MUXIO_HAS_IO_DRIVER)
@@ -274,7 +297,7 @@ private:
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(timeout_ms);
         process_commands();
-        timers_.fire_expired(clock_->now_ns());
+        fire_timers();
         return record_result(result);
 #else
         if (timeout_ms < 0) {

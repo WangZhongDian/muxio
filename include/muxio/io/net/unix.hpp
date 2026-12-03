@@ -138,7 +138,9 @@ private:
     Socket socket_{};
 };
 
-[[nodiscard]] inline auto connect(const UnixEndpoint& endpoint)
+/// Connect to a Unix endpoint. By-value capture keeps a lazy coroutine safe
+/// when the caller passes a temporary endpoint.
+[[nodiscard]] inline auto connect(UnixEndpoint endpoint)
     -> task<std::expected<UnixStream, error_code>> {
     using result_type = std::expected<UnixStream, error_code>;
     auto native = pal::open_socket(AF_UNIX, SOCK_STREAM);
@@ -150,12 +152,18 @@ private:
     if (!cancellation) {
         co_return result_type{fail(cancellation.error())};
     }
-    auto started = pal::start_connect(socket.native_handle(), Endpoint{endpoint});
+    const Endpoint target{std::move(endpoint)};
+    auto started = pal::start_connect(socket.native_handle(), target);
     if (!started) {
         co_return result_type{fail(started.error())};
     }
-    if (!*started) {
-        auto completed = co_await muxio::io::detail::submit_connect(socket, Endpoint{endpoint});
+    if (*started) {
+        auto point = co_await cancellation_point();
+        if (!point) {
+            co_return result_type{fail(point.error())};
+        }
+    } else {
+        auto completed = co_await muxio::io::detail::submit_connect(socket, target);
         if (!completed) {
             co_return result_type{fail(completed.error())};
         }
@@ -269,15 +277,15 @@ public:
     }
 
     [[nodiscard]] auto send_to(const void* buffer, std::size_t size,
-                               const UnixEndpoint& peer) const
+                               UnixEndpoint peer) const
         -> task<std::expected<std::size_t, error_code>> {
         co_return co_await muxio::io::detail::submit_send_to(
-            socket_, buffer, size, Endpoint{peer});
+            socket_, buffer, size, Endpoint{std::move(peer)});
     }
 
-    [[nodiscard]] auto send_to(std::string_view data, const UnixEndpoint& peer) const
+    [[nodiscard]] auto send_to(std::string_view data, UnixEndpoint peer) const
         -> task<std::expected<std::size_t, error_code>> {
-        return send_to(data.data(), data.size(), peer);
+        return send_to(data.data(), data.size(), std::move(peer));
     }
 
     [[nodiscard]] auto recv_from(void* buffer, std::size_t size) const

@@ -410,6 +410,11 @@ private:
 /// Submit `fn` to the current runtime's blocking pool. The returned handle is
 /// awaitable from any runtime task; without an active runtime the submission is
 /// rejected explicitly. `fn` must be invocable without arguments.
+///
+/// Cancellation or dropping the handle abandons only the wait: the worker still
+/// runs `fn` and destroys its result. Any descriptor, handle or other resource
+/// in that result must therefore be owned by an RAII type; a bare integer fd
+/// would leak when nobody observes it.
 template <typename F>
     requires std::invocable<F&>
 [[nodiscard]] auto spawn_blocking(F&& fn)

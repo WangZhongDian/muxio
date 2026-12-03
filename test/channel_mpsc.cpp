@@ -668,7 +668,7 @@ mx::task<mx::expected<bool, mx::error_code>> foreign_thread_try_send_active_loca
     if (!_muxio_try_587) co_return mx::fail(std::move(_muxio_try_587).error());
 
     mx::status<mx::error_code> foreign_result;
-    std::jthread producer{[&]() noexcept { foreign_result = pair.sender.try_send(71); }};
+    std::thread producer{[&]() noexcept { foreign_result = pair.sender.try_send(71); }};
     producer.join();
     auto&& _muxio_try_592 = foreign_result;
     if (!_muxio_try_592) co_return mx::fail(std::move(_muxio_try_592).error());

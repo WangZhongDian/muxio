@@ -118,6 +118,15 @@ private:
         Runnable* lifo_slot = nullptr;
     };
 
+    /// Re-checked by the event loop under its virtual-time mutex, after any
+    /// reactor timer callback has finished publishing its wakes.
+    [[nodiscard]] static bool virtual_idle(void* context) noexcept {
+        auto* self = static_cast<WorkStealingScheduler*>(context);
+        return self->ready_.load(std::memory_order_acquire) == 0 &&
+               self->running_.load(std::memory_order_acquire) == 0 &&
+               self->runtime_->ready_runnables() == 0;
+    }
+
     [[nodiscard]] static std::size_t normalize_worker_count(std::size_t requested) noexcept {
         if (requested != 0) {
             return requested;
@@ -208,19 +217,20 @@ private:
                 continue;
             }
             // Virtual time advances only while the whole executor is idle: no
-            // queued runnable and no poll in flight anywhere. The try-lock keeps
-            // exactly one worker as clock driver while the others park; the
-            // re-check under the lock prevents a driver that lost the race from
-            // skipping past tasks woken by an earlier deadline.
+            // queued runnable, no external-lane publication, and no poll in
+            // flight anywhere. ready_ alone misses runnables that were just
+            // handed to RuntimeContext's external lane by a reactor callback.
+            // The try-lock keeps exactly one worker as clock driver while the
+            // others park; the re-check under the lock prevents a driver that
+            // lost the race from skipping past tasks woken by an earlier
+            // deadline.
             if (runtime_->virtual_time() &&
                 ready_.load(std::memory_order_acquire) == 0 &&
                 running_.load(std::memory_order_acquire) == 0 &&
+                runtime_->ready_runnables() == 0 &&
                 !virtual_lock_.test_and_set(std::memory_order_acquire)) {
-                bool advanced = false;
-                if (ready_.load(std::memory_order_acquire) == 0 &&
-                    running_.load(std::memory_order_acquire) == 0) {
-                    advanced = runtime_->events().advance_virtual_time();
-                }
+                const bool advanced = runtime_->events().advance_virtual_time(
+                    &WorkStealingScheduler::virtual_idle, this);
                 virtual_lock_.clear(std::memory_order_release);
                 if (advanced) {
                     continue;

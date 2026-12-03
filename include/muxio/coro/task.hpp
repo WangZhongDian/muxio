@@ -114,15 +114,25 @@ struct TaskControl : Runnable, CancellationState {
 
     void enqueue_reason(std::uint8_t reason) noexcept {
         auto previous = state.load(std::memory_order_acquire);
-        do {
+        for (;;) {
             if ((previous & (completed_bit | reclaiming_bit)) != 0) {
                 return;
             }
-        } while (!state.compare_exchange_weak(previous, previous | scheduled_bit | reason,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_acquire));
-        if ((previous & (scheduled_bit | running_bit)) == 0) {
-            runtime->enqueue(this);
+            // A running body observes scheduled_bit at the end of execute() and
+            // re-enqueues itself; a queued control already retains its entry.
+            // The reason and scheduled_bit share one CAS so a cancellation
+            // delivered while the body is running cannot be lost between its
+            // final running-bit clear and the next poll.
+            const auto next =
+                static_cast<std::uint8_t>(previous | scheduled_bit | reason);
+            if (state.compare_exchange_weak(previous, next,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+                if ((previous & (scheduled_bit | running_bit)) == 0) {
+                    runtime->enqueue(this);
+                }
+                return;
+            }
         }
     }
 
@@ -230,10 +240,22 @@ struct TaskControl : Runnable, CancellationState {
         acquire();
         finish_task();
         diagnostics.unregister_task();
-        state.fetch_or(completed_bit, std::memory_order_release);
+        // Publish completion and retire running/scheduled in one transition.
+        // A wake that won scheduled_bit before this CAS had already decided not
+        // to publish (it observed running), and its request is discarded with
+        // the terminal outcome. A wake after this CAS observes completed_bit.
+        auto previous = state.load(std::memory_order_acquire);
+        for (;;) {
+            const auto next = static_cast<std::uint8_t>(
+                (previous | completed_bit) & ~(running_bit | scheduled_bit));
+            if (state.compare_exchange_weak(previous, next,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+                break;
+            }
+        }
         notify_completion();
-        reclaim = detached || (state.load(std::memory_order_relaxed) & orphaned_bit) != 0;
-        state.fetch_and(~(running_bit | scheduled_bit), std::memory_order_acq_rel);
+        reclaim = detached || (previous & orphaned_bit) != 0;
         // For an owned task, unlocking is the worker's LAST access to the
         // control or frame. An awakened owner cannot reclaim before this.
         release();

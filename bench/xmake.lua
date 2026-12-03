@@ -15,6 +15,9 @@ for _, item in ipairs(benches) do
         add_deps("libmuxio")
         set_optimize("fastest")
         add_cxflags(muxio_no_exceptions)
+        if item[1] == "muxio_bench_memory" and is_plat("windows") then
+            add_syslinks("psapi")
+        end
 end
 
 if is_plat("linux") then

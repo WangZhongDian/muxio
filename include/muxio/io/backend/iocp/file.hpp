@@ -112,11 +112,18 @@ public:
 
     [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
         (void)cancellation_.disarm();
+        if (!submitted_) {
+            if (cancelled_ ||
+                (control_ != nullptr && control_->cancellation_pending())) {
+                return fail(std::errc::operation_canceled);
+            }
+            return std::move(sync_result_);
+        }
+        if (request_.done.load(std::memory_order_acquire)) {
+            return take_completed_result();
+        }
         if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
             return fail(std::errc::operation_canceled);
-        }
-        if (!submitted_) {
-            return std::move(sync_result_);
         }
         while (!request_.done.load(std::memory_order_acquire)) {
             if (events_ != nullptr && events_->driver().stopped()) {
@@ -124,9 +131,18 @@ public:
             }
             std::this_thread::yield();
         }
+        return take_completed_result();
+    }
+
+private:
+    [[nodiscard]] auto take_completed_result() noexcept
+        -> expected<std::size_t, error_code> {
         const int result = request_.result;
         request_.result = -1;
         if (result < 0) {
+            if (cancelled_ && -result == ERROR_OPERATION_ABORTED) {
+                return fail(std::errc::operation_canceled);
+            }
             // Overlapped ReadFile reports end-of-file as ERROR_HANDLE_EOF,
             // while the POSIX-style contract used by fs::read expects a
             // successful zero-byte read.
@@ -138,7 +154,6 @@ public:
         return static_cast<std::size_t>(result);
     }
 
-private:
     void release() noexcept {
         (void)cancellation_.disarm();
         if (!submitted_) {

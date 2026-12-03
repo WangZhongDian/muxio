@@ -1,6 +1,7 @@
 #include <muxio/muxio.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -254,6 +255,94 @@ static mx::task<mx::expected<net::TcpStream, mx::error_code>> connect_only(net::
     co_return co_await net::connect(endpoint);
 }
 
+struct ReadyReadState {
+    std::atomic<bool> peer_started{false};
+    std::atomic<int> observed_peer_at{-1};
+};
+
+static mx::task<void> mark_peer(ReadyReadState& state) {
+    state.peer_started.store(true, std::memory_order_release);
+    co_return {};
+}
+
+static mx::task<mx::status<mx::error_code>> burst_server(net::TcpListener listener,
+                                                         std::string payload) {
+    auto accepted = co_await listener.accept();
+    if (!accepted) {
+        co_return mx::fail(accepted.error());
+    }
+    auto sent = co_await accepted->write_all(payload);
+    if (!sent) {
+        co_return mx::fail(sent.error());
+    }
+    co_return {};
+}
+
+// Consecutive immediately-ready reads must feed the cooperative budget. Without
+// it, a socket with buffered data can monopolize its worker and starve peers.
+static mx::task<mx::expected<bool, mx::error_code>> ready_read_budget_probe(
+    ReadyReadState& state) {
+    auto bound = net::TcpListener::bind(0);
+    if (!bound) {
+        co_return mx::fail(bound.error());
+    }
+    const std::uint16_t port = bound->local_port();
+    std::string payload(8192, 'x');
+    auto server = mx::spawn(burst_server(std::move(*bound), payload));
+    if (!server) {
+        co_return mx::fail(server.error());
+    }
+    auto connected = co_await net::connect(
+        net::Endpoint{net::Ipv4Endpoint::loopback(port)});
+    if (!connected) {
+        co_return mx::fail(connected.error());
+    }
+    auto peer = mx::spawn(mark_peer(state));
+    if (!peer) {
+        co_return mx::fail(peer.error());
+    }
+    std::size_t total = 0;
+    char byte = 0;
+    while (total < payload.size()) {
+        auto n = co_await connected->read(&byte, 1);
+        if (!n) {
+            co_return mx::fail(n.error());
+        }
+        if (*n == 0) {
+            break;
+        }
+        ++total;
+        if (state.observed_peer_at.load(std::memory_order_acquire) < 0 &&
+            state.peer_started.load(std::memory_order_acquire)) {
+            state.observed_peer_at.store(static_cast<int>(total),
+                                         std::memory_order_release);
+        }
+    }
+    auto server_joined = co_await std::move(*server);
+    auto peer_joined = co_await std::move(*peer);
+    const bool server_ok = server_joined.has_value() && *server_joined;
+    const bool peer_ok = peer_joined.has_value();
+    const auto snapshot = mx::t_runtime->metrics_snapshot();
+    const int observed = state.observed_peer_at.load(std::memory_order_acquire);
+    const bool fairness =
+        observed >= 0 && observed < static_cast<int>(payload.size());
+#if defined(_WIN32)
+    // IOCP always submits an overlapped operation, even when data is already
+    // buffered, so every read is a scheduler suspension and there is no
+    // always-ready syscall fast path to charge against the budget.
+    const bool budget_ok = true;
+#else
+    const bool budget_ok = snapshot.budget_yields > 0;
+#endif
+    if (!fairness || !budget_ok) {
+        std::printf("ready-read budget: yields=%llu observed=%d total=%zu\n",
+                    static_cast<unsigned long long>(snapshot.budget_yields),
+                    observed, total);
+    }
+    co_return total == payload.size() && server_ok && peer_ok && fairness &&
+              budget_ok;
+}
+
 int main() {
     {
         auto r = run(propagate_error());
@@ -261,6 +350,18 @@ int main() {
     }
     {
         auto r = run(echo_round_trip());
+        CHECK_TASK(r);
+    }
+    {
+        // Budget fairness for always-ready reads on both scheduler policies.
+        ReadyReadState state;
+        mx::LocalRuntime runtime;
+        auto r = runtime.block_on(ready_read_budget_probe(state));
+        CHECK_TASK(r);
+    }
+    {
+        ReadyReadState state;
+        auto r = run(ready_read_budget_probe(state));
         CHECK_TASK(r);
     }
     {

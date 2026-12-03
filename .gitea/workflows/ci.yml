@@ -1,0 +1,162 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure (epoll, debug)
+        run: xmake f -m debug --io_driver=epoll -y
+
+      - name: Build every test target
+        run: xmake build -a -y
+
+      - name: Unit, integration, sanitizer and system suites
+        run: xmake test -y
+
+      - name: Verify installed header layout
+        run: |
+          xmake install -o "$RUNNER_TEMP/muxio-install"
+          cat > "$RUNNER_TEMP/smoke.cpp" <<'EOF'
+          #include <muxio/muxio.hpp>
+          int main() {
+              muxio::LocalRuntime runtime;
+              auto result = runtime.block_on([]() -> muxio::task<int> {
+                  co_return 42;
+              }());
+              return result && *result == 42 ? 0 : 1;
+          }
+          EOF
+          g++ -std=c++23 -fno-exceptions -pthread \
+              -I"$RUNNER_TEMP/muxio-install/include" \
+              "$RUNNER_TEMP/smoke.cpp" -o "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke"
+
+  linux-uring:
+    # Self-hosted runner with a kernel that permits io_uring. The dedicated
+    # MUXIO_REQUIRE_URING flag turns a backend "SKIP" into a failure so a green
+    # job proves the completion backend actually executed.
+    runs-on: [self-hosted, linux, uring]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (io_uring)
+        run: xmake f -m debug --io_driver=uring -y
+
+      - name: Build io_uring targets
+        run: xmake build -a -y
+
+      - name: Require real io_uring execution
+        run: MUXIO_REQUIRE_URING=1 xmake run io_uring_test
+
+      - name: Full suite on the completion backend
+        run: xmake test -y
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure (IOCP, debug)
+        run: xmake f -m debug -y
+
+      - name: Build every test target
+        run: xmake build -a -y
+
+      - name: Full suite (IOCP)
+        run: xmake test -y
+
+  linux-clang-libcxx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Install Clang and libc++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libc++-dev libc++abi-dev
+
+      - name: Configure (Clang + libc++)
+        run: |
+          xmake f -m debug --io_driver=epoll \
+            --toolchain=clang --cc=clang --cxx=clang++ \
+            --cxflags="-stdlib=libc++" --ldflags="-stdlib=libc++" -y
+
+      - name: Build and test
+        run: |
+          xmake build -a -y
+          xmake test -y
+
+  linux-tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure (GCC + TSan)
+        run: xmake f -m debug --io_driver=epoll --sync_tsan=y -y
+
+      - name: Build TSan synchronization matrix
+        run: xmake build sync_concurrency_tsan_test -y
+
+      - name: Run TSan matrix with ASLR disabled
+        run: |
+          setarch "$(uname -m)" -R \
+            env TSAN_OPTIONS=halt_on_error=1:exitcode=66 \
+            ./build/linux/x86_64/debug/sync_concurrency_tsan_test
+
+  linux-kqueue-emulation:
+    # libkqueue validates the driver contract on Linux. It does not emulate
+    # macOS kqueue filters faithfully enough for the socket suite (notably
+    # separate read/write filters on one fd), so the native macOS job below
+    # remains the authority for the networking backend.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libkqueue
+        run: sudo apt-get update && sudo apt-get install -y libkqueue-dev
+
+      - name: Build and run kqueue driver contract
+        run: |
+          g++ -std=c++23 -fno-exceptions -DMUXIO_IO_BACKEND_KQUEUE=1 \
+              -Iinclude -I/usr/include/kqueue \
+              test/kqueue_driver.cpp -lkqueue -lpthread -o kqueue_driver_test
+          ./kqueue_driver_test
+
+  macos-kqueue:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure (kqueue)
+        run: xmake f -m debug -y
+
+      - name: Build and test (includes kqueue_driver_test)
+        run: |
+          xmake build -a -y
+          xmake test -y

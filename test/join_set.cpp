@@ -75,6 +75,7 @@ mx::task<bool> wait_for_counter(std::atomic<int>& counter, int target) {
 mx::task<bool> completion_order_probe() {
     mx::JoinSet<int> set;
     CHECK(set.is_empty());
+    CHECK(set.state() == mx::JoinSet<int>::State::open);
     for (const int delay : {300, 100, 200}) {
         auto spawned = set.spawn(delayed_value(delay, ms(delay)));
         CHECK(spawned.has_value());
@@ -114,6 +115,7 @@ mx::task<bool> shutdown_barrier_probe() {
     CHECK(shutdown.has_value());
     CHECK(exited.load(std::memory_order_relaxed) == 8);
     CHECK(set.is_empty());
+    CHECK(set.state() == mx::JoinSet<int>::State::drained);
     auto rejected = set.spawn(delayed_value(1, ms(1)));
     CHECK(!rejected.has_value());
     co_return true;
@@ -140,8 +142,54 @@ mx::task<bool> cancel_all_probe() {
     co_return true;
 }
 
-mx::task<bool> cancel_join_next_probe() {
+// Ignores cancellation for a bounded CPU interval, then exits. This gives the
+// shutdown barrier a real drain window after the parent has been cancelled.
+mx::task<int> stubborn_child(std::atomic<int>* exited) {
+    const std::uint64_t until = mx::Clock::now_ns() + 2'000'000; // 2 ms
+    while (mx::Clock::now_ns() < until) {
+        (void)co_await mx::yield_now();
+    }
+    exited->fetch_add(1, std::memory_order_relaxed);
+    co_return 0;
+}
+
+mx::task<int> shutdown_owner(mx::JoinSet<int>& set, std::atomic<bool>& returned,
+                            std::atomic<bool>& ok) {
+    auto shutdown = co_await set.shutdown();
+    ok.store(shutdown.has_value(), std::memory_order_release);
+    returned.store(true, std::memory_order_release);
+    co_return 0;
+}
+
+mx::task<bool> shutdown_cancellation_barrier_probe() {
     std::atomic<int> exited{0};
+    std::atomic<bool> returned{false};
+    std::atomic<bool> ok{false};
+    mx::JoinSet<int> set;
+    for (int index = 0; index < 32; ++index) {
+        auto spawned = set.spawn(stubborn_child(&exited));
+        CHECK(spawned.has_value());
+    }
+    auto owner = mx::spawn(shutdown_owner(set, returned, ok));
+    CHECK(owner.has_value());
+    auto started = co_await mx::sleep_for(ms(3));
+    CHECK(started.has_value());
+    owner->cancel();
+    auto joined = co_await std::move(*owner);
+    // The owner may observe cancellation and still complete successfully after
+    // running its masked cleanup; either outcome is valid here. The barrier
+    // assertion below is what matters.
+    CHECK(joined.has_value() ||
+          joined.error() == std::make_error_code(std::errc::operation_canceled));
+    // The parent's cancellation must not short-circuit the drain: when the
+    // join returns, shutdown has observed every child exit.
+    CHECK(returned.load(std::memory_order_acquire));
+    CHECK(ok.load(std::memory_order_acquire));
+    CHECK(exited.load(std::memory_order_relaxed) == 32);
+    co_return true;
+}
+
+mx::task<bool> cancel_join_next_probe() {    std::atomic<int> exited{0};
     mx::JoinSet<int> set;
     auto child = set.spawn(cancellable_sleeper(&exited));
     CHECK(child.has_value());
@@ -187,6 +235,7 @@ bool run_suite(Runtime& runtime, const char* name) {
         {&completion_order_probe, "completion_order"},
         {&shutdown_barrier_probe, "shutdown_barrier"},
         {&cancel_all_probe, "cancel_all"},
+        {&shutdown_cancellation_barrier_probe, "shutdown_cancellation_barrier"},
         {&cancel_join_next_probe, "cancel_join_next"},
         {&destructor_detach_probe, "destructor_detach"},
     };

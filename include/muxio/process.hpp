@@ -107,18 +107,31 @@ public:
           stdout_(std::move(stdout_pipe)),
           stderr_(std::move(stderr_pipe)) {}
 
-    Child(Child&&) noexcept = default;
-    Child& operator=(Child&&) noexcept = default;
+    // Child owns the pid by value; the implicit move would copy the integer
+    // and leave the source looking valid, so both objects could waitpid() the
+    // same child. Move must transfer and invalidate the source.
+    Child(Child&& other) noexcept
+        : pid_(std::exchange(other.pid_, -1)),
+          pidfd_(std::move(other.pidfd_)),
+          stdin_(std::move(other.stdin_)),
+          stdout_(std::move(other.stdout_)),
+          stderr_(std::move(other.stderr_)) {}
+
+    Child& operator=(Child&& other) noexcept {
+        if (this != &other) {
+            reap_opportunistic();
+            pid_ = std::exchange(other.pid_, -1);
+            pidfd_ = std::move(other.pidfd_);
+            stdin_ = std::move(other.stdin_);
+            stdout_ = std::move(other.stdout_);
+            stderr_ = std::move(other.stderr_);
+        }
+        return *this;
+    }
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
 
-    ~Child() {
-        if (pid_ > 0) {
-            // Opportunistic reap; a still-running child is deliberately left
-            // to its parent process (the caller must wait() to avoid a zombie).
-            (void)::waitpid(pid_, nullptr, WNOHANG);
-        }
-    }
+    ~Child() { reap_opportunistic(); }
 
     [[nodiscard]] bool valid() const noexcept { return pid_ > 0; }
     [[nodiscard]] pid_t id() const noexcept { return pid_; }
@@ -230,17 +243,66 @@ public:
                    : fail(error_code{errno, std::generic_category()});
     }
 
+    /// Kill and synchronously reap. Intended for scope cleanup when an
+    /// operation is abandoned before wait() (for example process::output()
+    /// cancelled by a timeout). This blocks until the child exits; call it only
+    /// from teardown code that must not leave a running child behind.
+    void terminate(int signum = SIGKILL) noexcept {
+        if (pid_ <= 0) {
+            return;
+        }
+        (void)kill(signum);
+        int status = 0;
+        pid_t reaped;
+        do {
+            reaped = ::waitpid(pid_, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
+        pid_ = -1;
+        pidfd_.reset();
+    }
+
     void close_stdin() noexcept { stdin_.reset(); }
     void close_stdout() noexcept { stdout_.reset(); }
     void close_stderr() noexcept { stderr_.reset(); }
 
 private:
+    void reap_opportunistic() noexcept {
+        if (pid_ > 0) {
+            // A still-running child is deliberately left to its parent process
+            // (the caller must wait() to avoid a zombie).
+            (void)::waitpid(pid_, nullptr, WNOHANG);
+            pid_ = -1;
+            pidfd_.reset();
+        }
+    }
+
     pid_t pid_ = -1;
     io::Fd pidfd_{};
     std::optional<io::Fd> stdin_{};
     std::optional<io::Fd> stdout_{};
     std::optional<io::Fd> stderr_{};
 };
+
+namespace detail {
+
+/// Scope guard for helper coroutines: an operation cancelled between spawn and
+/// wait must not leave a running child (and its pipe readers) behind.
+class ChildTerminator {
+public:
+    explicit ChildTerminator(Child& child) noexcept : child_(&child) {}
+    ChildTerminator(const ChildTerminator&) = delete;
+    ChildTerminator& operator=(const ChildTerminator&) = delete;
+    ~ChildTerminator() {
+        if (child_ != nullptr) {
+            child_->terminate();
+        }
+    }
+
+private:
+    Child* child_;
+};
+
+} // namespace detail
 
 class Command {
 public:
@@ -413,6 +475,13 @@ public:
                 return fail(std::errc::invalid_argument);
             }
         }
+#  else
+        // Do not silently ignore a requested working directory on platforms
+        // whose spawn API cannot express it.
+        if (current_dir_.has_value()) {
+            cleanup();
+            return fail(std::errc::operation_not_supported);
+        }
 #  endif
 
         pid_t pid = -1;
@@ -498,6 +567,7 @@ inline auto read_all(io::Fd fd) -> task<expected<std::string, error_code>> {
         co_return fail(spawned.error());
     }
     Child child = std::move(*spawned);
+    detail::ChildTerminator terminator{child};
     auto out_fd = child.stdout_pipe();
     auto err_fd = child.stderr_pipe();
     if (out_fd == nullptr || err_fd == nullptr) {
@@ -542,6 +612,7 @@ inline auto read_all(io::Fd fd) -> task<expected<std::string, error_code>> {
         co_return fail(spawned.error());
     }
     Child child = std::move(*spawned);
+    detail::ChildTerminator terminator{child};
     co_return co_await child.wait();
 }
 

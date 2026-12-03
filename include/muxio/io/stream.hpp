@@ -66,6 +66,14 @@ public:
         if (buffer_.empty()) {
             co_return co_await stream_.read(buffer, size);
         }
+        // Serving buffered bytes is an always-ready path and must still
+        // participate in the cooperative budget; otherwise a caller that keeps
+        // reading buffered data can monopolize its worker. Check the sticky
+        // request before consuming so a cancelled reader does not lose bytes.
+        auto point = co_await cancellation_point();
+        if (!point) {
+            co_return result_type{fail(point.error())};
+        }
         const std::size_t copied = std::min(size, buffer_.size());
         std::memcpy(buffer, buffer_.data(), copied);
         buffer_.erase(0, copied);
@@ -202,22 +210,24 @@ public:
 
     [[nodiscard]] auto flush() -> task<status<error_code>> {
         using result_type = status<error_code>;
-        if (buffer_.empty()) {
-            co_return result_type{};
-        }
-        std::string pending = std::move(buffer_);
-        buffer_.clear();
+        // Keep the buffer intact until it has been fully written. A failed or
+        // partial flush leaves the unsent suffix for an explicit retry instead
+        // of silently dropping user data.
         std::size_t sent = 0;
-        while (sent < pending.size()) {
-            auto written = co_await stream_.write(pending.data() + sent, pending.size() - sent);
+        while (sent < buffer_.size()) {
+            auto written =
+                co_await stream_.write(buffer_.data() + sent, buffer_.size() - sent);
             if (!written) {
+                buffer_.erase(0, sent);
                 co_return result_type{fail(written.error())};
             }
             if (*written == 0) {
+                buffer_.erase(0, sent);
                 co_return result_type{fail(std::errc::broken_pipe)};
             }
             sent += *written;
         }
+        buffer_.clear();
         co_return result_type{};
     }
 

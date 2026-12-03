@@ -150,6 +150,25 @@ TcpStream / UdpSocket / UnixStream
 | 定时器删除 O(log n) | `TimerEntry::index` |
 | detached 任务自行回收 | 完成路径的 orphan/detached 分支 |
 | 外部线程只走 MPSC lane | Local 队列 owner-only |
-| 虚拟时间只在空闲时前进 | `wait_inline` 的门控 |
+| 虚拟时间只在空闲时前进 | `advance_virtual_time` 的 idle 谓词 + 定时器回调互斥 |
 
 这些不变量比具体数据结构更重要：修改实现时先确认它们仍然成立。
+
+## 内存不足（OOM）策略
+
+Muxio 的公开失败通道是 `expected`/`status`，但**内存不足不是可恢复错误**：
+
+- 构建固定为 `-fno-exceptions`，`new`/`std::vector::push_back`/`std::make_shared` 失败会直接终止进程。
+- 协程帧与 `TaskControl` 经 `FramePool` 分配；池化块耗尽后回退到 `operator new`，失败同样终止。
+- 若干边界（channel factory、`CancellationSource::child()`、`SignalHub` 首次创建、Unix 地址字符串）声明为 `noexcept`，这是有意的进程级 OOM 策略，不是“所有失败都走 `expected`”的承诺。
+- `fail(E)` / `fail_as<E>()` 也声明为 `noexcept`；自定义错误类型必须保证 `E(error_code)`/移动构造不抛异常，否则同样终止。
+
+需要在 OOM 下优雅降级的宿主应在外层预留内存或使用自定义分配器；库内不提供 `bad_alloc` 返回值。
+
+## 性能边界的已知限制
+
+- `FramePool` 每线程每个 size class 最多缓存 128 块，并且总缓存上限为 8 MiB；超过上限的块立即归还系统分配器。高 worker 数时每线程仍保有独立缓存，总驻留内存随 worker 数线性增长。
+- `FramePool` 只保证默认 new 对齐（`__STDCPP_DEFAULT_NEW_ALIGNMENT__`）。超过该对齐的协程帧需要 aligned-new/delete 支持；当前版本不池化这类帧，用户代码应避免在协程帧中放 over-aligned 局部对象。
+- `TimerQueue::push()` 的 `noexcept` 只描述“不抛异常”：堆 vector 扩容失败仍会按 OOM 策略终止。稳态容量足够时插入/删除才是无分配的。
+- `MpscQueue::pop()` 在多消费者下使用自旋；`completion` 的 `await_resume()` 用 `this_thread::yield()` 等待外部完成源。两者都假设生产者在有限时间内推进，不应把外部完成源永远挂起。
+- `BlockingPool` 的 worker 是 detach 线程，生命周期由 `live_` 计数和 `shutdown()` 的等待保证：`shutdown()` 在 `live_ == 0` 前不会返回，因此池对象不会先于 worker 消失。自定义分配器或长生命周期宿主应显式调用 `Runtime::blocking_pool().shutdown()`（Runtime 析构也会做）。

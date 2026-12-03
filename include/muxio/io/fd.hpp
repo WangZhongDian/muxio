@@ -42,11 +42,16 @@ public:
                                  : pal::invalid_socket;
     }
 
-    void reset() noexcept {
+    /// Atomically take ownership of the descriptor and close it. Once this
+    /// returns, no other operation can observe or reuse the descriptor through
+    /// this handle; concurrent waiters holding the shared state see it closed.
+    void close() noexcept {
         if (state_ != nullptr) {
             std::exchange(state_, nullptr)->close();
         }
     }
+
+    void reset() noexcept { close(); }
 
     [[nodiscard]] auto read(void* buffer, std::size_t size) const noexcept {
         return detail::submit_read(state_, buffer, size);

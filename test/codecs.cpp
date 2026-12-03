@@ -1,8 +1,11 @@
 #include <muxio/muxio.hpp>
 
+#include <algorithm>
 #include <array>
+#include <coroutine>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -269,6 +272,134 @@ static mx::task<mx::expected<bool, mx::error_code>> oversized_framed_probe() {
     co_return true;
 }
 
+// In-memory stream for framing edge cases. Reads copy the available prefix,
+// then report a clean EOF.
+struct MemoryStream {
+    std::string data;
+    std::size_t position = 0;
+
+    struct ReadAwaiter {
+        MemoryStream* self;
+        void* buffer;
+        std::size_t size;
+
+        [[nodiscard]] bool await_ready() const noexcept { return true; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        [[nodiscard]] mx::expected<std::size_t, mx::error_code> await_resume() noexcept {
+            const std::size_t available = self->data.size() - self->position;
+            const std::size_t copied = std::min(size, available);
+            if (copied != 0) {
+                std::memcpy(buffer, self->data.data() + self->position, copied);
+                self->position += copied;
+            }
+            return copied;
+        }
+    };
+
+    [[nodiscard]] ReadAwaiter read(void* buffer, std::size_t size) {
+        return ReadAwaiter{this, buffer, size};
+    }
+};
+
+// Reports a complete value without consuming anything, violating the codec
+// progress contract that Framed must detect.
+struct NonProgressCodec {
+    using value_type = int;
+
+    [[nodiscard]] mx::expected<std::optional<value_type>, mx::error_code>
+    decode(std::string&) const {
+        return std::optional<value_type>{1};
+    }
+    [[nodiscard]] mx::status<mx::error_code> encode(const value_type&,
+                                                    std::string&) const {
+        return {};
+    }
+};
+
+// Fails the second write and succeeds afterwards. Used to prove BufWriter keeps
+// the unsent suffix instead of dropping data on a failed flush.
+struct FlakyWriter {
+    std::string written;
+    int calls = 0;
+
+    struct WriteAwaiter {
+        FlakyWriter* self;
+        const char* data;
+        std::size_t size;
+
+        [[nodiscard]] bool await_ready() const noexcept { return true; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        [[nodiscard]] mx::expected<std::size_t, mx::error_code> await_resume() noexcept {
+            ++self->calls;
+            if (self->calls == 2) {
+                return mx::fail(std::errc::io_error);
+            }
+            const std::size_t n = std::min<std::size_t>(size, 2);
+            self->written.append(data, n);
+            return n;
+        }
+    };
+
+    [[nodiscard]] WriteAwaiter write(const void* buffer, std::size_t size) {
+        return WriteAwaiter{this, static_cast<const char*>(buffer), size};
+    }
+};
+
+static mx::task<mx::expected<bool, mx::error_code>> framing_edges_probe() {
+    {
+        mx::io::Framed<MemoryStream, mx::io::LinesCodec> clean{MemoryStream{}};
+        auto frame = co_await clean.next();
+        REQUIRE(!frame);
+        REQUIRE(frame.error() == std::make_error_code(std::errc::no_message_available));
+    }
+    {
+        // EOF in the middle of a frame must be distinguishable from clean EOF.
+        mx::io::Framed<MemoryStream, mx::io::LinesCodec> truncated{
+            MemoryStream{.data = "half", .position = 0}};
+        auto frame = co_await truncated.next();
+        REQUIRE(!frame);
+        REQUIRE(frame.error() == std::make_error_code(std::errc::bad_message));
+        auto again = co_await truncated.next();
+        REQUIRE(!again);
+        REQUIRE(again.error() == std::make_error_code(std::errc::bad_message));
+    }
+    {
+        // A peer that withholds a terminator cannot grow the buffer past the
+        // configured bound.
+        mx::io::Framed<MemoryStream, mx::io::LinesCodec> bounded{
+            MemoryStream{.data = "abcdef", .position = 0}, mx::io::LinesCodec{}, 4};
+        auto frame = co_await bounded.next();
+        REQUIRE(!frame);
+        REQUIRE(frame.error() == std::make_error_code(std::errc::message_size));
+    }
+    {
+        mx::io::Framed<MemoryStream, NonProgressCodec> stuck{
+            MemoryStream{.data = "xxxx", .position = 0}};
+        auto frame = co_await stuck.next();
+        REQUIRE(!frame);
+        REQUIRE(frame.error() == std::make_error_code(std::errc::bad_message));
+    }
+    co_return true;
+}
+
+static mx::task<mx::expected<bool, mx::error_code>> buf_writer_flush_probe() {
+    mx::io::BufWriter<FlakyWriter> writer{FlakyWriter{}};
+    auto buffered = co_await writer.write("abcd", 4);
+    REQUIRE(buffered.has_value());
+    REQUIRE(*buffered == 4);
+    REQUIRE(writer.buffered() == 4);
+
+    auto failed = co_await writer.flush();
+    REQUIRE(!failed);
+    REQUIRE(writer.buffered() == 2); // the unsent suffix survives the failure
+
+    auto retried = co_await writer.flush();
+    REQUIRE(retried.has_value());
+    REQUIRE(writer.buffered() == 0);
+    REQUIRE(writer.stream().written == "abcd");
+    co_return true;
+}
+
 int main() {
     const Probe probes[] = {
         &codec_unit_probe,
@@ -276,6 +407,8 @@ int main() {
         &length_framed_probe,
         &eof_probe,
         &oversized_framed_probe,
+        &framing_edges_probe,
+        &buf_writer_flush_probe,
     };
     for (const Probe probe : probes) {
         mx::LocalRuntime local;

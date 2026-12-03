@@ -442,7 +442,19 @@ inline void close_socket(NativeSocket fd) noexcept {
 [[nodiscard]] inline auto writev_socket(NativeSocket fd, const iovec* buffers, int count) noexcept
     -> expected<std::size_t, error_code> {
     for (;;) {
+#if defined(MSG_NOSIGNAL)
+        // MSG_NOSIGNAL keeps a closed peer from raising SIGPIPE. Pipes wrapped
+        // by io::Fd fall back to writev on ENOTSOCK.
+        msghdr message{};
+        message.msg_iov = const_cast<iovec*>(buffers);
+        message.msg_iovlen = static_cast<decltype(message.msg_iovlen)>(count);
+        ssize_t n = ::sendmsg(fd, &message, MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = ::writev(fd, buffers, count);
+        }
+#else
         const ssize_t n = ::writev(fd, buffers, count);
+#endif
         if (n >= 0) {
             return static_cast<std::size_t>(n);
         }

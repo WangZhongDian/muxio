@@ -87,6 +87,38 @@ static mx::task<mx::expected<bool, mx::error_code>> broadcast_probe() {
     co_return true;
 }
 
+static mx::task<mx::expected<bool, mx::error_code>> per_subscription_probe() {
+    auto first = mx::signal::SignalStream::subscribe(SIGUSR1);
+    auto second = mx::signal::SignalStream::subscribe(SIGUSR1);
+    REQUIRE(first.has_value() && second.has_value());
+
+    // One raised occurrence is latched independently on every subscription.
+    // A global pending slot would let the first stream consume it and starve
+    // the second.
+    ::raise(SIGUSR1);
+    auto a = co_await first->next();
+    REQUIRE(a.has_value() && *a == SIGUSR1);
+    auto b = co_await mx::timeout(200ms, second->next());
+    REQUIRE(b.has_value());
+    REQUIRE(*b);
+    REQUIRE(**b == SIGUSR1);
+
+    // Only one outstanding next() per stream; a second call must not steal the
+    // first waiter's occurrence.
+    auto pending = mx::spawn(first->next());
+    REQUIRE(pending.has_value());
+    auto tick = co_await mx::sleep_for(10ms);
+    REQUIRE(tick.has_value());
+    auto busy = co_await first->next();
+    REQUIRE(!busy);
+    REQUIRE(busy.error() ==
+            std::make_error_code(std::errc::operation_in_progress));
+    ::raise(SIGUSR1);
+    auto done = co_await std::move(*pending);
+    REQUIRE(done.has_value() && *done && **done == SIGUSR1);
+    co_return true;
+}
+
 int main() {
     for (int iteration = 0; iteration < 4; ++iteration) {
         {
@@ -100,6 +132,8 @@ int main() {
             CHECK(result && *result && **result);
             auto broadcast = runtime.block_on(broadcast_probe());
             CHECK(broadcast && *broadcast && **broadcast);
+            auto per_subscription = runtime.block_on(per_subscription_probe());
+            CHECK(per_subscription && *per_subscription && **per_subscription);
         }
     }
     if (g_fail == 0) {

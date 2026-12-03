@@ -104,7 +104,9 @@ if (signum) std::printf("signal %d\n", *signum);
 auto interrupted = co_await muxio::signal::ctrl_c();   // status<error_code>
 ```
 
-- 没有消费者等待时，同一信号会被合并（符合信号语义）。
+- 每个 `SignalStream` 拥有自己的待处理槽：一次 `raise` 会向该信号的所有订阅各投递一次，某个流未消费的事件不会被另一个流取走。
+- 同一流同时只允许一个未完成的 `next()`；第二个并发 `next()` 返回 `operation_in_progress`，不会偷走第一个等待者的信号。
+- 每个流内部的多次信号会合并（符合信号语义）。
 - `next()` 是取消感知的。
 - POSIX 上用 self-pipe 从 `sigaction` 处理器写出（async-signal-safe），因此不需要在创建线程前屏蔽信号。
 - Windows 使用 `SetConsoleCtrlHandler`，`ctrl_c()` 对应 `CTRL_C_EVENT`。

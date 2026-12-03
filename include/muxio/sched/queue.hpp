@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +71,7 @@ public:
 
     [[nodiscard]] Node* pop() noexcept {
         while (consumer_.test_and_set(std::memory_order_acquire)) {
+            std::this_thread::yield();
         }
         Node* result = pop_locked();
         consumer_.clear(std::memory_order_release);

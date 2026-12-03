@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -208,11 +209,22 @@ protected:
 
     [[nodiscard]] auto completion_result() noexcept -> expected<std::size_t, error_code> {
         (void)cancellation_.disarm();
+        if (!submitted_) {
+            if (cancelled_ ||
+                (control_ != nullptr && control_->cancellation_pending())) {
+                return fail(std::errc::operation_canceled);
+            }
+            return std::move(sync_result_);
+        }
+        // A completion already published by the port wins a cancellation that
+        // raced it: read/write bytes are in the caller's buffer and an accepted
+        // socket is already owned. Cancelling after the kernel finished must
+        // not discard either.
+        if (request_.done.load(std::memory_order_acquire)) {
+            return take_completed_result();
+        }
         if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
             return fail(std::errc::operation_canceled);
-        }
-        if (!submitted_) {
-            return std::move(sync_result_);
         }
         while (!request_.done.load(std::memory_order_acquire)) {
             if (events_ != nullptr && events_->driver().stopped()) {
@@ -220,9 +232,17 @@ protected:
             }
             std::this_thread::yield();
         }
+        return take_completed_result();
+    }
+
+    [[nodiscard]] auto take_completed_result() noexcept
+        -> expected<std::size_t, error_code> {
         const int result = request_.result;
         request_.result = -1;
         if (result < 0) {
+            if (cancelled_ && -result == ERROR_OPERATION_ABORTED) {
+                return fail(std::errc::operation_canceled);
+            }
             return fail(pal::wsa_error(-result));
         }
         return static_cast<std::size_t>(result);
@@ -329,13 +349,19 @@ public:
             return false;
         }
         for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t length =
+                read_ ? read_buffers_[i].size : write_buffers_[i].size;
+            if (length > std::numeric_limits<ULONG>::max()) {
+                sync_result_ = fail(std::errc::message_size);
+                return false;
+            }
             if (read_) {
                 native_[i].buf = static_cast<char*>(read_buffers_[i].data);
-                native_[i].len = static_cast<ULONG>(read_buffers_[i].size);
+                native_[i].len = static_cast<ULONG>(length);
             } else {
                 native_[i].buf = const_cast<char*>(
                     static_cast<const char*>(write_buffers_[i].data));
-                native_[i].len = static_cast<ULONG>(write_buffers_[i].size);
+                native_[i].len = static_cast<ULONG>(length);
             }
         }
         count_ = static_cast<DWORD>(count);

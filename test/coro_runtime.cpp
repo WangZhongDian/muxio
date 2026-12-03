@@ -664,6 +664,83 @@ mx::task<mx::expected<int, mx::error_code>> test_interval() {
     co_return ticks;
 }
 
+// An awaiter that parks without arming a timer. It is the sharpest test for a
+// cancellation delivered while the task is still running its poll: the cancel
+// reason must schedule a follow-up poll that delivers cancel_all().
+struct GateAwaiter {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    mx::Waker waker{};
+    mx::detail::CancellationNode node{};
+    bool cancelled = false;
+
+    GateAwaiter() noexcept {
+        node.ctx = this;
+        node.fn = [](mx::detail::CancellationNode* n) noexcept {
+            auto* self = static_cast<GateAwaiter*>(n->ctx);
+            self->cancelled = true;
+            self->waker.wake();
+        };
+    }
+
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+
+    template <typename Promise>
+        requires mx::PromiseWithWaker<Promise> && mx::PromiseWithCancellation<Promise>
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        waker = h.promise().waker();
+        if (!h.promise().cancellation_root().arm(node)) {
+            cancelled = true;
+            return false;
+        }
+        // Tell the canceller we are inside the poll, then keep the running bit
+        // set until the request has been published.
+        entered.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        return true;
+    }
+
+    [[nodiscard]] mx::status<mx::error_code> await_resume() noexcept {
+        (void)node.disarm();
+        return cancelled ? mx::status<mx::error_code>{
+                               mx::fail(std::errc::operation_canceled)}
+                         : mx::status<mx::error_code>{};
+    }
+};
+
+mx::task<int> gated_child(GateAwaiter& gate) {
+    auto point = co_await gate;
+    co_return point ? 1 : -1;
+}
+
+mx::task<mx::expected<bool, mx::error_code>> test_cancel_while_running() {
+    GateAwaiter gate;
+    auto child = mx::spawn(gated_child(gate));
+    if (!child) {
+        co_return mx::fail(child.error());
+    }
+    while (!gate.entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    child->cancel();
+    gate.release.store(true, std::memory_order_release);
+    for (int attempt = 0; attempt < 200 && !child->done(); ++attempt) {
+        auto slept = co_await mx::sleep_for(5ms);
+        if (!slept) {
+            co_return mx::fail(slept.error());
+        }
+    }
+    if (!child->done()) {
+        // The cancellation was lost: the child is parked with no pending poll.
+        child->abort();
+        co_return false;
+    }
+    auto joined = co_await std::move(*child);
+    co_return joined.has_value() && *joined == -1;
+}
+
 int main(int argc, char** argv) {
     const bool cancellation_only = argc == 2 && std::string_view{argv[1]} == "--cancellation-only";
     for (std::size_t workers : {1U, 4U}) {

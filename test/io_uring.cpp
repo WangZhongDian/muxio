@@ -3,6 +3,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -11,6 +12,12 @@
 #include <unistd.h>
 
 namespace uring = muxio::io::uring;
+
+/// A plain `0` exit hides "never executed" behind a green test. Strict CI runs
+/// set MUXIO_REQUIRE_URING=1 so an unavailable backend fails instead.
+[[nodiscard]] static bool require_uring() noexcept {
+    return std::getenv("MUXIO_REQUIRE_URING") != nullptr;
+}
 
 static int g_fail = 0;
 
@@ -38,13 +45,13 @@ static auto wait_until(uring::UringDriver& driver, const uring::Request& request
 int main() {
     if (!uring::Ring::supported()) {
         std::printf("SKIP io_uring is unavailable in this kernel/sandbox\n");
-        return 0;
+        return require_uring() ? 1 : 0;
     }
     uring::UringDriver driver;
     auto opened = driver.open();
     if (!opened) {
         std::printf("SKIP io_uring setup failed: %s\n", opened.error().message().c_str());
-        return 0;
+        return require_uring() ? 1 : 0;
     }
 
     // One enter for eight SQEs: every request completes with a NOP result and

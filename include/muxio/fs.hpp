@@ -179,9 +179,15 @@ public:
 #endif
     }
 
-    /// Close now. The handle stays alive until an already-running operation
-    /// releases its shared state.
-    void close() noexcept { state_.reset(); }
+    /// Close the native descriptor now. An operation that still holds the
+    /// shared state observes the closed descriptor instead of a descriptor
+    /// number that the process may already have recycled.
+    void close() noexcept {
+        if (state_ != nullptr) {
+            state_->close();
+        }
+        state_.reset();
+    }
 
     [[nodiscard]] auto metadata() const -> expected<Metadata, error_code> {
         if (!valid()) {
@@ -213,10 +219,17 @@ private:
     co_return File{std::make_shared<pal::FileState>(*opened)};
 #else
     // Windows has no overlapped open and readiness backends have no native
-    // file completion, so opening stays on the blocking pool. The resulting
-    // handle is used for overlapped ReadFile/WriteFile on Windows.
-    auto handle = spawn_blocking([path = std::move(path), options] {
-        return pal::open_file(path, options);
+    // file completion, so opening stays on the blocking pool. The worker wraps
+    // the descriptor in its owning FileState: if the awaiting coroutine is
+    // cancelled before it observes the result, destroying the abandoned result
+    // closes the descriptor instead of leaking a bare integer.
+    auto handle = spawn_blocking([path = std::move(path), options]()
+        -> expected<std::shared_ptr<pal::FileState>, error_code> {
+        auto opened = pal::open_file(path, options);
+        if (!opened) {
+            return fail(opened.error());
+        }
+        return std::make_shared<pal::FileState>(*opened);
     });
     if (!handle) {
         co_return fail(handle.error());
@@ -228,7 +241,7 @@ private:
     if (!*opened) {
         co_return fail((*opened).error());
     }
-    co_return File{std::make_shared<pal::FileState>(**opened)};
+    co_return File{std::move(**opened)};
 #endif
 }
 
@@ -266,9 +279,19 @@ private:
     if (!opened) {
         co_return fail(opened.error());
     }
-    auto written = co_await opened->write(contents);
-    if (!written) {
-        co_return fail(written.error());
+    // `File::write_at` deliberately permits short writes. The one-shot façade
+    // must either persist the whole buffer or report the error; otherwise a
+    // partially written file is silently reported as success.
+    std::size_t total = 0;
+    while (total < contents.size()) {
+        auto written = co_await opened->write(contents.subspan(total));
+        if (!written) {
+            co_return fail(written.error());
+        }
+        if (*written == 0) {
+            co_return fail(std::errc::io_error);
+        }
+        total += *written;
     }
     co_return status<error_code>{};
 }

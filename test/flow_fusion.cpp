@@ -83,10 +83,10 @@ void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
-void* operator new(std::size_t size, std::align_val_t alignment) noexcept {
+void* operator new(std::size_t size, std::align_val_t alignment) {
     return allocation_probe::allocate_aligned(size, static_cast<std::size_t>(alignment));
 }
-void* operator new[](std::size_t size, std::align_val_t alignment) noexcept {
+void* operator new[](std::size_t size, std::align_val_t alignment) {
     return allocation_probe::allocate_aligned(size, static_cast<std::size_t>(alignment));
 }
 void operator delete(void* p, std::align_val_t) noexcept { allocation_probe::free_aligned(p); }

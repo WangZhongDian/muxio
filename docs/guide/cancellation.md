@@ -18,8 +18,16 @@ if (!slept) {
 
 所有内建等待点——定时器、yield、同步原语、通道、socket——都遵循这一约定。用户自己实现的 awaiter 如果从不检查取消，就无法被打断。
 
+等待一个子 `task<T>` **本身不是取消检查点**。`co_await child_task()` 会把父任务的取消根交给子任务，但不会替子任务执行一次检查；取消只有在子任务到达它自己的内建等待点（或显式 `cancellation_point()`）时才生效。没有等待点的纯计算子任务链不会响应取消，需要可中断时请在循环中加入 `cancellation_point()`/`yield_now()`，或改为 `spawn` + `cancel()` + join。
+
+`flow` 的同步 `map`、`and_then`、`recover`、`tap` 阶段同理：阶段边界只消耗协作预算并让出，不会伪造取消错误（flow 的错误类型不要求能由 `error_code` 构造）。取消应通过 source task 或异步阶段返回的错误传播。
+
 ::: tip 取消不覆盖成功
 如果任务收到取消请求，但在退出前完成了有意义的清理并返回成功，那么 join 的父任务看到的是成功结果。取消是请求，不是强制结果。
+:::
+
+::: danger abort_unsafe() 不是取消
+`JoinHandle::abort_unsafe()`（旧名 `abort()`）会跳过协程体的清理直接回收帧，只用于永远无法响应协作取消的自定义 awaiter。普通任务应使用 `cancel()`；需要保证清理完成时用 `cancellation_shield()`。`abort_unsafe()` 不会运行用户析构逻辑，可能泄漏任务持有的外部资源。
 :::
 
 ## 三个等待点

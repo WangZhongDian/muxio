@@ -827,3 +827,41 @@ A TSan runtime or environment startup failure is not a passing test; use a
 supported TSan toolchain/runtime or leave `sync_tsan` disabled. Benchmarks run
 bounded workloads, and the TCP benchmark keeps its listener alive until the
 server child has completed.
+
+Verification status is explicit rather than implied by portability claims:
+
+- Linux GCC 13 with both `--io_driver=epoll` and `--io_driver=uring`: all 276
+  registered tests, including the ASan/UBSan variants, pass on this tree.
+- Linux Clang 18 with libc++ 18: the same 276 tests pass. This configuration
+  required removing non-portable `constexpr` from `fail()` helpers and
+  `Endpoint` factories (libc++ treats `std::unexpected` and the endpoint
+  variant as non-literal) and replacing `std::jthread` in tests with explicitly
+  joined `std::thread`.
+- TSan: `sync_concurrency_tsan_test` runs 39 cases with 5 repeats and reports
+  `failed=0`. On kernels that place the executable outside the TSan shadow
+  mapping range, run it under `setarch "$(uname -m)" -R` (or lower
+  `vm.mmap_rnd_bits`); without that the runtime aborts with
+  `FATAL: ThreadSanitizer: unexpected memory mapping`, which is a runtime
+  environment limitation rather than a test failure.
+- Windows MSVC 2022 via the xmake remote build service: `xmake build -a`
+  succeeds and all 270 applicable tests pass (the Linux-only signal, process
+  and io_uring cases are excluded). `muxio_bench_memory` also completes its
+  100,000-coroutine scaling run on Windows with zero measured leaks.
+- `MUXIO_REQUIRE_URING=1 xmake run io_uring_test` makes a missing/unusable
+  io_uring turn a `SKIP` into a failure; CI uses it on a dedicated runner.
+- The kqueue driver is registered as a native test on macOS/BSD. On Linux the
+  same harness runs against libkqueue (`test/kqueue_driver.cpp`); this verifies
+  the driver contract but not the macOS socket filter behavior.
+- **macOS/kqueue is an accepted external blocker.** This development
+  environment has no macOS runner or remote macOS build host, so the
+  `macos-kqueue` CI job cannot be executed here. Close this gate by running
+  that job on a real Mac and appending its result to this list; until then
+  macOS is not advertised as equal to the verified Linux/Windows
+  configurations.
+- `xmake install -o <prefix>` installs the complete `include/muxio` header
+  tree and the MIT license; the CI smoke test compiles a standalone consumer
+  against the installed prefix without xmake.
+
+## License
+
+Muxio is distributed under the MIT License. See [LICENSE](LICENSE).

@@ -123,6 +123,18 @@ protected:
         has_sync_result_ = true;
     }
 
+    /// A ready syscall result was already produced. Keep it, but feed the
+    /// cooperative budget; when exhausted, wake the task and suspend so the
+    /// next poll returns the stored result from behind other runnable work.
+    template <SocketPromise Promise>
+    [[nodiscard]] bool defer_ready(std::coroutine_handle<Promise> h) noexcept {
+        if (muxio::detail::poll_budget_consume()) {
+            return false;
+        }
+        h.promise().waker().wake();
+        return true;
+    }
+
     [[nodiscard]] bool would_block() const noexcept {
         return !sync_result_ && io::detail::would_block(sync_result_.error());
     }
@@ -143,11 +155,14 @@ protected:
 
     [[nodiscard]] auto completion_result() noexcept -> expected<std::size_t, error_code> {
         (void)cancellation_.disarm();
-        if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
-            return fail(std::errc::operation_canceled);
-        }
+        // A synchronous probe that already succeeded (or failed with a real
+        // error) survives a cancellation racing it. For reads the bytes are
+        // already in the caller's buffer; for accept the descriptor is owned.
         if (has_sync_result_) {
             return std::move(sync_result_);
+        }
+        if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
+            return fail(std::errc::operation_canceled);
         }
         if (!submitted_) {
             return std::move(sync_result_);
@@ -228,10 +243,14 @@ public:
         if (!bind(h)) {
             return false;
         }
+        if (size_ > static_cast<std::size_t>(UINT32_MAX)) {
+            set_result(fail(std::errc::message_size));
+            return false;
+        }
         set_result(read_ ? read_socket(fd_, buffer_, size_)
                          : write_socket(fd_, buffer_, size_));
         if (!would_block()) {
-            return false;
+            return defer_ready(h);
         }
         return submit([this](io_uring_sqe& sqe) noexcept {
             sqe.opcode = read_ ? IORING_OP_READ : IORING_OP_WRITE;
@@ -291,7 +310,7 @@ public:
         set_result(read_ ? pal::readv_socket(fd_, native_, count_)
                          : pal::writev_socket(fd_, native_, count_));
         if (!would_block()) {
-            return false;
+            return defer_ready(h);
         }
         return submit([this](io_uring_sqe& sqe) noexcept {
             sqe.opcode = read_ ? IORING_OP_READV : IORING_OP_WRITEV;
@@ -326,7 +345,7 @@ public:
         }
         set_result(accept_socket(fd_));
         if (!would_block()) {
-            return false;
+            return defer_ready(h);
         }
         return submit([this](io_uring_sqe& sqe) noexcept {
             sqe.opcode = IORING_OP_ACCEPT;
@@ -402,7 +421,7 @@ public:
         }
         set_result(std::move(received));
         if (!would_block()) {
-            return false;
+            return defer_ready(h);
         }
         return submit([this](io_uring_sqe& sqe) noexcept {
             message_ = msghdr{};
@@ -466,7 +485,7 @@ public:
         }
         set_result(pal::send_to_socket(fd_, buffer_, size_, *native_));
         if (!would_block()) {
-            return false;
+            return defer_ready(h);
         }
         return submit([this](io_uring_sqe& sqe) noexcept {
             message_ = msghdr{};

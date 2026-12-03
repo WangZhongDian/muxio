@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -22,12 +23,19 @@ struct TimerEntry {
     std::uint64_t deadline_ns = 0;
     std::size_t index = npos;
     Waker waker{};
+    /// True between detaching the node from the heap and the completion of
+    /// waker.wake(). Guarded by the owning shard mutex; remove() waits on it so
+    /// a cancelled awaiter cannot reclaim the callback's context mid-wake.
+    bool firing = false;
 };
 
 /// Indexed binary min-heap over `TimerEntry*`.
 ///
 /// `index` is maintained on every sift so that removal is O(log n) instead of
-/// O(n); this is what makes cancellation cheap.
+/// O(n); this is what makes cancellation cheap. The heap vector itself grows on
+/// push, so arming a timer is not unconditionally allocation-free; only
+/// steady-state insertion/removal after capacity is reserved is. Allocation
+/// failure terminates under the process-wide OOM policy.
 class TimerQueue {
 public:
     static constexpr std::size_t npos = TimerEntry::npos;
@@ -131,9 +139,18 @@ public:
         }
         // The shard is derived from the node address, so removal never depends
         // on a cross-thread publication field.
-        const std::size_t index = shard_for(e);
-        std::lock_guard lock{shards_[index].mutex};
-        shards_[index].queue.remove(e);
+        Shard& shard = shards_[shard_for(e)];
+        std::unique_lock lock{shard.mutex};
+        if (e->index != TimerEntry::npos) {
+            shard.queue.remove(e);
+            return;
+        }
+        // The reactor already popped this node and may be inside wake(). The
+        // callback context lives in the awaiting frame, so retirement must wait
+        // until wake() returns rather than letting the frame be reclaimed.
+        if (e->firing) {
+            shard.retired.wait(lock, [e] { return !e->firing; });
+        }
     }
 
     [[nodiscard]] std::uint64_t next_deadline_ns() const noexcept {
@@ -150,6 +167,8 @@ public:
 
     /// Fire every timer whose deadline is `<= now_ns`. Wakers run without any
     /// shard lock held, so a wake may arm or cancel another timer immediately.
+    /// `firing` is published before the lock is released and cleared only after
+    /// wake() returns; remove() uses it as a callback-retirement fence.
     void fire_expired(std::uint64_t now_ns) noexcept {
         for (auto& shard : shards_) {
             for (;;) {
@@ -157,11 +176,19 @@ public:
                 {
                     std::lock_guard lock{shard.mutex};
                     entry = shard.queue.pop_expired(now_ns);
+                    if (entry != nullptr) {
+                        entry->firing = true;
+                    }
                 }
                 if (entry == nullptr) {
                     break;
                 }
                 entry->waker.wake();
+                {
+                    std::lock_guard lock{shard.mutex};
+                    entry->firing = false;
+                }
+                shard.retired.notify_all();
             }
         }
     }
@@ -169,6 +196,7 @@ public:
 private:
     struct Shard {
         mutable std::mutex mutex;
+        std::condition_variable retired;
         TimerQueue queue;
     };
 

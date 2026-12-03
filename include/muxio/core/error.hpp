@@ -26,7 +26,7 @@ concept ExpectedValue = requires {
 /// use `fail(std::errc)` to map it to the runtime `error_code` type.
 template <typename E>
 concept ExpectedError =
-    (!std::same_as<std::remove_cvref_t<E>, std::errc>) && requires {
+    (!std::is_same_v<std::remove_cvref_t<E>, std::errc>) && requires {
         typename std::expected<void, E>;
     };
 
@@ -43,25 +43,25 @@ using status = std::expected<void, E>;
 /// Construct an unexpected value while preserving the source error type.
 template <detail::ExpectedError E>
     requires (!std::same_as<E, std::errc> && !std::same_as<E, error_code>)
-[[nodiscard]] constexpr auto fail(E error) noexcept -> std::unexpected<E> {
+[[nodiscard]] auto fail(E error) noexcept -> std::unexpected<E> {
     return std::unexpected<E>{std::move(error)};
 }
 
 /// Preserve the built-in source error type without exposing an explicit-template
 /// `fail<error_code>(...)` form.
-[[nodiscard]] constexpr auto fail(error_code error) noexcept -> std::unexpected<error_code> {
+[[nodiscard]] auto fail(error_code error) noexcept -> std::unexpected<error_code> {
     return std::unexpected<error_code>{std::move(error)};
 }
 
 /// Construct an unexpected value with an explicitly selected error type.
 template <detail::ExpectedError E, typename T>
     requires std::constructible_from<E, T>
-[[nodiscard]] constexpr auto fail_as(T&& error) noexcept -> std::unexpected<E> {
+[[nodiscard]] auto fail_as(T&& error) noexcept -> std::unexpected<E> {
     return std::unexpected<E>{std::forward<T>(error)};
 }
 
 /// Construct an error_code from the standard error-condition enumeration.
-[[nodiscard]] constexpr auto fail(std::errc error) noexcept
+[[nodiscard]] auto fail(std::errc error) noexcept
     -> std::unexpected<error_code> {
     return std::unexpected<error_code>{std::make_error_code(error)};
 }

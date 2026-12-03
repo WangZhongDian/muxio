@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <system_error>
+#include <thread>
 
 namespace mx = muxio;
 using namespace std::chrono_literals;
@@ -54,6 +55,24 @@ mx::task<mx::expected<bool, mx::error_code>> ordered_sleeps(
 mx::task<int> long_sleeper() {
     auto slept = co_await mx::sleep_for(100ms);
     co_return slept ? 7 : -1;
+}
+
+mx::task<mx::expected<bool, mx::error_code>> negative_timeout_case(mx::ManualClock& clock) {
+    // A non-positive timeout must expire at the current instant, not become a
+    // multi-century unsigned delay.
+    auto result = co_await mx::timeout(-1ns, long_sleeper());
+    if (result.has_value()) {
+        co_return false;
+    }
+    if (result.error() != std::make_error_code(std::errc::timed_out)) {
+        std::printf("negative timeout: %s\n", result.error().message().c_str());
+        co_return false;
+    }
+    if (clock.now_ns() != 0) {
+        std::printf("negative timeout advanced clock to %llu\n",
+                    static_cast<unsigned long long>(clock.now_ns()));
+    }
+    co_return clock.now_ns() == 0;
 }
 
 mx::task<mx::expected<bool, mx::error_code>> timeout_case(mx::ManualClock& clock) {
@@ -127,6 +146,14 @@ void run_scenarios(Runtime& runtime, mx::ManualClock& clock) {
 
     clock.set_ns(0);
     {
+        auto result = runtime.block_on(negative_timeout_case(clock));
+        CHECK(result.has_value());
+        CHECK(result && *result);
+        CHECK(clock.now_ns() == 0);
+    }
+
+    clock.set_ns(0);
+    {
         auto result = runtime.block_on(interval_ticks());
         CHECK(result.has_value());
         CHECK(result && *result);
@@ -157,9 +184,37 @@ void run_scenarios(Runtime& runtime, mx::ManualClock& clock) {
     CHECK(mx::Clock::now_ns() >= real_start);
 }
 
+// A timer node may be popped and have its waker running while the awaiting
+// frame is cancelled and destroyed. remove() must wait for that callback to
+// retire before it lets the caller release the node's context.
+void timer_callback_retirement() {
+    struct FenceState {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> finished{false};
+    } state;
+    mx::TimerEntry entry{};
+    entry.deadline_ns = 0;
+    entry.waker = mx::Waker{&state, [](void* context) noexcept {
+        auto* self = static_cast<FenceState*>(context);
+        self->entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        self->finished.store(true, std::memory_order_release);
+    }};
+    mx::TimerShards shards;
+    shards.push(&entry);
+    std::thread reactor{[&shards] { shards.fire_expired(1); }};
+    while (!state.entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    shards.remove(&entry);
+    CHECK(state.finished.load(std::memory_order_acquire));
+    reactor.join();
+}
+
 } // namespace
 
 int main() {
+    timer_callback_retirement();
     {
         mx::ManualClock clock;
         mx::LocalRuntime runtime;

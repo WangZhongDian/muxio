@@ -490,7 +490,7 @@ mx::task<mx::expected<bool, mx::error_code>> foreign_thread_try_send_to_active_L
     auto&& _muxio_try_438 = co_await observation.registered.wait();
     if (!_muxio_try_438) co_return mx::fail(std::move(_muxio_try_438).error());
     mx::status<mx::error_code> foreign_result;
-    std::jthread producer{[&]() noexcept {
+    std::thread producer{[&]() noexcept {
         foreign_result = pair.sender.try_send(47);
     }};
     producer.join();

@@ -1,12 +1,19 @@
 #include <muxio/muxio.hpp>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+
+#if defined(__linux__)
+#  include <unistd.h>
+#endif
 
 namespace mx = muxio;
 namespace process = muxio::process;
@@ -133,6 +140,63 @@ static mx::task<mx::expected<bool, mx::error_code>> kill_and_try_wait_probe() {
     co_return false;
 }
 
+static mx::task<mx::expected<bool, mx::error_code>> move_semantics_probe() {
+    auto spawned = process::Command{"/bin/true"}.spawn();
+    REQUIRE(spawned.has_value());
+    process::Child original = std::move(*spawned);
+    REQUIRE(original.valid());
+
+    process::Child moved = std::move(original);
+    REQUIRE(moved.valid());
+    REQUIRE(!original.valid()); // moved-from must not waitpid() a second time
+    REQUIRE(original.waited());
+    REQUIRE(original.id() <= 0);
+
+    auto first = co_await moved.wait();
+    REQUIRE(first.has_value());
+    REQUIRE(*first == 0);
+    REQUIRE(moved.waited());
+
+    auto assigned_source = process::Command{"/bin/true"}.spawn();
+    REQUIRE(assigned_source.has_value());
+    moved = std::move(*assigned_source);
+    REQUIRE(moved.valid());
+    REQUIRE(!assigned_source->valid());
+    auto status = co_await moved.wait();
+    REQUIRE(status.has_value());
+    REQUIRE(*status == 0);
+    REQUIRE(moved.waited());
+    co_return true;
+}
+
+static mx::task<mx::expected<bool, mx::error_code>> cancelled_output_reaps_probe() {
+    const std::filesystem::path pidfile =
+        std::filesystem::temp_directory_path() /
+        ("muxio_process_" + std::to_string(mx::Clock::now_ns()) + ".pid");
+    const std::string script =
+        "echo $$ > " + pidfile.string() + "; exec sleep 5";
+    auto timed = co_await mx::timeout(
+        200ms, process::output(process::Command{"/bin/sh"}.args({"-c", script})));
+    REQUIRE(!timed.has_value());
+    REQUIRE(timed.error() == std::make_error_code(std::errc::timed_out) ||
+            timed.error() == std::make_error_code(std::errc::operation_canceled));
+
+    std::ifstream input{pidfile};
+    REQUIRE(input.good());
+    pid_t pid = -1;
+    input >> pid;
+    REQUIRE(pid > 0);
+    input.close();
+    std::error_code ignored;
+    std::filesystem::remove(pidfile, ignored);
+
+    // timeout() joins the cancelled operation, whose scope guard kills and
+    // reaps the child before the cancellation is reported.
+    REQUIRE(::kill(pid, 0) == -1);
+    REQUIRE(errno == ESRCH);
+    co_return true;
+}
+
 int main() {
     for (int iteration = 0; iteration < 3; ++iteration) {
         {
@@ -142,6 +206,10 @@ int main() {
         }
         {
             mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 3}};
+            auto moved = runtime.block_on(move_semantics_probe());
+            CHECK(moved && *moved && **moved);
+            auto reaped = runtime.block_on(cancelled_output_reaps_probe());
+            CHECK(reaped && *reaped && **reaped);
             auto dir = runtime.block_on(dir_and_status_probe());
             CHECK(dir && *dir && **dir);
             auto stdin_result = runtime.block_on(stdin_probe());

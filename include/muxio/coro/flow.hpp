@@ -441,6 +441,13 @@ auto run_flow(Source source, std::tuple<Steps...> stages)
 
     FlowTaskAwaiter<Results> pending{state};
     for (std::size_t index = 0; index < sizeof...(Steps); ++index) {
+        // Synchronous stages do not suspend, so a long chain could monopolize
+        // the worker. This is a cooperative-budget checkpoint and yields on
+        // exhaustion. It is deliberately not treated as an abort here: the
+        // pipeline's error type is not required to be constructible from
+        // error_code, and async stages surface cancellation through their own
+        // awaiters.
+        (void)co_await cancellation_point();
         if (dispatch_flow_stage<0, State, std::tuple<Steps...>, FlowTaskAwaiter<Results>,
                                 Initial, Steps...>(index, state, stages, pending)) {
             co_await pending;

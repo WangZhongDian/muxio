@@ -176,7 +176,14 @@ public:
             }
             if (armed == IoArm::retry) {
                 // A readiness edge is already latched; the caller's next
-                // operation will consume it.
+                // operation will consume it. This path is always ready, so it
+                // must still respect the cooperative budget.
+                completed_ = true;
+                result_ = std::size_t{0};
+                if (!muxio::detail::poll_budget_consume()) {
+                    h.promise().waker().wake();
+                    return true;
+                }
                 return false;
             }
             if (armed == IoArm::busy) {
@@ -201,6 +208,12 @@ public:
                 return false;
             }
             retry_ = true;
+            // Readiness is already latched, so this connect can finish
+            // inline. Still charge the cooperative budget before the retry.
+            if (!muxio::detail::poll_budget_consume()) {
+                h.promise().waker().wake();
+                return true;
+            }
             return false;
         }
         // Probe the syscall before suspending. A latched readiness bit is
@@ -210,7 +223,7 @@ public:
             result_ = attempt_(native);
             if (!would_block()) {
                 state->registration.clear_ready(read_direction());
-                return false;
+                return immediate_success(h);
             }
             const IoArm armed = state->registration.arm(read_direction(), waker_);
             if (armed == IoArm::suspended) {
@@ -234,6 +247,12 @@ public:
     [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
         (void)cancellation_.disarm();
         submitted_ = false;
+        if (completed_) {
+            // A syscall that already succeeded survives a cancellation request
+            // racing it: the bytes are in the caller's buffer (or an accepted
+            // descriptor is owned) and reporting cancellation would lose them.
+            return std::move(result_);
+        }
         if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
             return fail(std::errc::operation_canceled);
         }
@@ -279,6 +298,18 @@ public:
     }
 
 private:
+    template <SocketPromise Promise>
+    bool immediate_success(std::coroutine_handle<Promise> h) noexcept {
+        // The syscall already produced its outcome. Keep it, but do not let a
+        // stream of immediately-ready operations bypass the poll budget.
+        completed_ = true;
+        if (!muxio::detail::poll_budget_consume()) {
+            h.promise().waker().wake();
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] SocketState* socket_state() const noexcept {
         return static_cast<SocketState*>(state_.get());
     }
@@ -304,6 +335,7 @@ private:
     muxio::detail::CancellationNode cancellation_{};
     bool submitted_ = false;
     bool cancelled_ = false;
+    bool completed_ = false;
     bool retry_ = false;
 };
 

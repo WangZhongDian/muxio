@@ -11,13 +11,22 @@ namespace muxio::detail {
 /// The steady state reuses blocks from the owning thread's free lists, so
 /// repeated spawn/finish cycles do not touch the system allocator. Blocks above
 /// the largest class fall back to the ordinary heap.
+///
+/// The cache is bounded twice: at most `per_class_limit` blocks per size class
+/// and `cache_budget` bytes in total for the thread. Over-aligned coroutine
+/// frames are not supported by the pool: `operator new` only guarantees the
+/// default-new alignment used by the coroutine ABI here.
 class FramePool {
 public:
     static constexpr std::size_t min_class = 128;
     static constexpr std::size_t max_class = 8192;
     static constexpr std::size_t class_step = 128;
     static constexpr std::size_t class_count = max_class / class_step;
-    static constexpr std::size_t per_class_limit = 1024;
+    static constexpr std::size_t per_class_limit = 128;
+    /// Hard bound on bytes cached by one thread. The per-class limit alone
+    /// would allow class_count * per_class_limit * max_class (~64 MiB) to stay
+    /// resident; with many workers that compounds across the process.
+    static constexpr std::size_t cache_budget = 8 * 1024 * 1024;
 
     [[nodiscard]] static void* allocate(std::size_t size) noexcept {
         if (size > max_class) {
@@ -28,6 +37,7 @@ public:
         if (node != nullptr) {
             cache().free[index] = node->next;
             --cache().count[index];
+            cache().bytes -= class_size(index);
             return node;
         }
         return ::operator new(class_size(index), std::nothrow);
@@ -42,11 +52,14 @@ public:
             return;
         }
         const std::size_t index = class_index(size);
-        if (cache().count[index] < per_class_limit) {
+        const std::size_t block_size = class_size(index);
+        if (cache().count[index] < per_class_limit &&
+            cache().bytes + block_size <= cache_budget) {
             auto* node = static_cast<FreeNode*>(block);
             node->next = cache().free[index];
             cache().free[index] = node;
             ++cache().count[index];
+            cache().bytes += block_size;
             return;
         }
         ::operator delete(block);
@@ -71,6 +84,7 @@ public:
             cached.free[i] = nullptr;
             cached.count[i] = 0;
         }
+        cached.bytes = 0;
     }
 
 private:
@@ -88,6 +102,7 @@ private:
     struct Cache {
         FreeNode* free[class_count] = {};
         std::size_t count[class_count] = {};
+        std::size_t bytes = 0;
 
         ~Cache() {
             for (std::size_t i = 0; i < class_count; ++i) {

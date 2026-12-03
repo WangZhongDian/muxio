@@ -3,6 +3,7 @@ add_rules("plugin.compile_commands.autoupdate", { outputdir = "build"})
 
 set_languages("c++23")
 set_warnings("all", "extra")
+set_version("0.1.0")
 
 -- MSVC spells exception disablement differently and has no GCC sanitizers.
 muxio_no_exceptions = is_plat("windows") and "/EHs-c-" or "-fno-exceptions"
@@ -45,6 +46,7 @@ option_end()
 target("libmuxio")
     set_kind("headeronly")
     add_headerfiles("include/(muxio/**.hpp)")
+    add_installfiles("LICENSE", {prefixdir = "share/licenses/muxio"})
     add_includedirs("include", {public = true})
     add_cxflags(muxio_no_exceptions)
     if get_config("io_driver") == "uring" then

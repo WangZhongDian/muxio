@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -34,11 +35,25 @@ constexpr int max_signal = 64;
     return signum > 0 && signum < max_signal;
 }
 
+struct SignalSubscription;
+
+/// One in-flight `next()` on a subscription. At most one waiter is registered
+/// per subscription, matching the documented single-consumer contract.
 struct SignalWaiter {
-    int signum = 0;
+    SignalSubscription* subscription = nullptr;
     Waker waker{};
-    SignalWaiter* next = nullptr;
+};
+
+/// Per-subscription delivery state. Signals are process-wide, so delivery is a
+/// broadcast: every subscription for the signal records one pending occurrence
+/// and wakes its own waiter. The hub never hands one subscription's occurrence
+/// to another one, and a latched occurrence survives only for that stream.
+struct SignalSubscription {
+    int signum = 0;
+    bool pending = false;
     bool linked = false;
+    SignalWaiter* waiter = nullptr;
+    SignalSubscription* next = nullptr;
 };
 
 class SignalHub {
@@ -50,68 +65,87 @@ public:
         return *hub;
     }
 
-    [[nodiscard]] auto subscribe(int signum) noexcept -> status<error_code> {
-        if (!valid_signal(signum)) {
+    enum class ArmResult : std::uint8_t {
+        ready,
+        suspended,
+        busy,
+        closed,
+    };
+
+    /// Link one stream-owned subscription and install the handler on the first
+    /// subscriber for the signal.
+    [[nodiscard]] auto attach(SignalSubscription& subscription) noexcept
+        -> status<error_code> {
+        if (!valid_signal(subscription.signum)) {
             return fail(std::errc::invalid_argument);
         }
         std::lock_guard lock{mutex_};
-        if (refcount_[static_cast<std::size_t>(signum)]++ == 0) {
-            if (auto installed = install(signum); !installed) {
-                --refcount_[static_cast<std::size_t>(signum)];
+        auto& count = refcount_[static_cast<std::size_t>(subscription.signum)];
+        if (count++ == 0) {
+            if (auto installed = install(subscription.signum); !installed) {
+                --count;
                 return installed;
             }
         }
+        subscription.next = subscriptions_;
+        subscriptions_ = &subscription;
+        subscription.linked = true;
         return {};
     }
 
-    void unsubscribe(int signum) noexcept {
-        if (!valid_signal(signum)) {
+    /// Unlink a subscription when its last owner (stream or awaiter) is gone.
+    void detach(SignalSubscription& subscription) noexcept {
+        if (!valid_signal(subscription.signum)) {
             return;
         }
         std::lock_guard lock{mutex_};
-        auto& count = refcount_[static_cast<std::size_t>(signum)];
-        if (count == 0) {
-            return;
-        }
-        if (--count == 0) {
-            pending_[static_cast<std::size_t>(signum)] = false;
-        }
-    }
-
-    /// Register a waiter. Returns false when a signal is already pending; the
-    /// caller then resumes without suspending.
-    [[nodiscard]] auto add_waiter(SignalWaiter& waiter) noexcept -> bool {
-        std::lock_guard lock{mutex_};
-        auto& pending = pending_[static_cast<std::size_t>(waiter.signum)];
-        if (pending) {
-            pending = false;
-            return false;
-        }
-        waiter.next = waiters_;
-        waiters_ = &waiter;
-        waiter.linked = true;
-        return true;
-    }
-
-    void remove_waiter(SignalWaiter& waiter) noexcept {
-        std::lock_guard lock{mutex_};
-        if (!waiter.linked) {
-            return;
-        }
-        SignalWaiter** link = &waiters_;
-        while (*link != nullptr && *link != &waiter) {
+        SignalSubscription** link = &subscriptions_;
+        while (*link != nullptr && *link != &subscription) {
             link = &(*link)->next;
         }
-        if (*link == &waiter) {
-            *link = waiter.next;
+        if (*link == &subscription) {
+            *link = subscription.next;
         }
-        waiter.next = nullptr;
-        waiter.linked = false;
+        subscription.next = nullptr;
+        subscription.linked = false;
+        subscription.pending = false;
+        subscription.waiter = nullptr;
+        auto& count = refcount_[static_cast<std::size_t>(subscription.signum)];
+        if (count > 0) {
+            --count;
+        }
     }
 
-    /// Wake every current waiter for one signal. Called from the dispatcher
-    /// thread (POSIX) or the console-control thread (Windows), never from an
-    /// async signal context on POSIX.
+    /// Consume the subscription's latched occurrence or register its waiter.
+    [[nodiscard]] auto arm(SignalWaiter& waiter) noexcept -> ArmResult {
+        std::lock_guard lock{mutex_};
+        auto* subscription = waiter.subscription;
+        if (subscription == nullptr || !subscription->linked) {
+            return ArmResult::closed;
+        }
+        if (subscription->pending) {
+            subscription->pending = false;
+            return ArmResult::ready;
+        }
+        if (subscription->waiter != nullptr) {
+            return ArmResult::busy;
+        }
+        subscription->waiter = &waiter;
+        return ArmResult::suspended;
+    }
+
+    void disarm(SignalWaiter& waiter) noexcept {
+        std::lock_guard lock{mutex_};
+        auto* subscription = waiter.subscription;
+        if (subscription != nullptr && subscription->waiter == &waiter) {
+            subscription->waiter = nullptr;
+        }
+    }
+
+    /// Mark one occurrence on every subscription for `signum`, waking each
+    /// registered waiter. Called from the dispatcher thread (POSIX) or the
+    /// console-control thread (Windows), never from an async signal context on
+    /// POSIX.
     void raise(int signum) noexcept {
         if (!valid_signal(signum)) {
             return;
@@ -119,21 +153,20 @@ public:
         std::vector<Waker> wakes;
         {
             std::lock_guard lock{mutex_};
-            SignalWaiter** link = &waiters_;
-            while (*link != nullptr) {
-                SignalWaiter* waiter = *link;
-                if (waiter->signum != signum) {
-                    link = &waiter->next;
+            for (SignalSubscription* subscription = subscriptions_;
+                 subscription != nullptr; subscription = subscription->next) {
+                if (subscription->signum != signum) {
                     continue;
                 }
-                *link = waiter->next;
-                waiter->next = nullptr;
-                waiter->linked = false;
-                wakes.push_back(std::exchange(waiter->waker, Waker{}));
+                // A subscribed stream always has its own latched slot, even
+                // when nobody is currently awaiting it.
+                subscription->pending = true;
+                if (subscription->waiter != nullptr) {
+                    subscription->pending = false;
+                    SignalWaiter* waiter = std::exchange(subscription->waiter, nullptr);
+                    wakes.push_back(std::exchange(waiter->waker, Waker{}));
+                }
             }
-            // No consumer was listening: latch the signal for the next await
-            // instead of dropping it.
-            pending_[static_cast<std::size_t>(signum)] = wakes.empty();
         }
         for (const Waker& wake : wakes) {
             wake.wake();
@@ -226,8 +259,7 @@ private:
 
     std::mutex mutex_{};
     std::array<std::uint32_t, max_signal> refcount_{};
-    std::array<bool, max_signal> pending_{};
-    SignalWaiter* waiters_ = nullptr;
+    SignalSubscription* subscriptions_ = nullptr;
 #if !defined(_WIN32)
     int pipe_[2] = {-1, -1};
     static inline std::atomic<int> write_fd_{-1};
@@ -237,15 +269,15 @@ private:
 
 class SignalAwaiter {
 public:
-    explicit SignalAwaiter(int signum) noexcept
-        : hub_(SignalHub::instance()), signum_(signum) {
-        waiter_.signum = signum;
+    explicit SignalAwaiter(std::shared_ptr<SignalSubscription> subscription) noexcept
+        : hub_(SignalHub::instance()), subscription_(std::move(subscription)) {
+        waiter_.subscription = subscription_.get();
         cancellation_.ctx = this;
         cancellation_.fn = [](muxio::detail::CancellationNode* node) noexcept {
             auto* self = static_cast<SignalAwaiter*>(node->ctx);
             const Waker wake = self->waker_;
             self->cancelled_ = true;
-            self->hub_.remove_waiter(self->waiter_);
+            self->hub_.disarm(self->waiter_);
             wake.wake();
         };
     }
@@ -255,7 +287,7 @@ public:
 
     ~SignalAwaiter() {
         (void)cancellation_.disarm();
-        hub_.remove_waiter(waiter_);
+        hub_.disarm(waiter_);
     }
 
     [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -274,79 +306,111 @@ public:
             return false;
         }
         waiter_.waker = waker_;
-        return hub_.add_waiter(waiter_);
+        switch (hub_.arm(waiter_)) {
+        case SignalHub::ArmResult::ready:
+            return false;
+        case SignalHub::ArmResult::suspended:
+            return true;
+        case SignalHub::ArmResult::busy:
+            busy_ = true;
+            return false;
+        case SignalHub::ArmResult::closed:
+            closed_ = true;
+            return false;
+        }
+        return false;
     }
 
     [[nodiscard]] auto await_resume() noexcept -> expected<int, error_code> {
         (void)cancellation_.disarm();
+        hub_.disarm(waiter_);
+        if (closed_) {
+            return fail(std::errc::bad_file_descriptor);
+        }
+        if (busy_) {
+            return fail(std::errc::operation_in_progress);
+        }
         if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
             return fail(std::errc::operation_canceled);
         }
-        return signum_;
+        return subscription_->signum;
     }
 
 private:
     SignalHub& hub_;
-    int signum_ = 0;
+    std::shared_ptr<SignalSubscription> subscription_;
     SignalWaiter waiter_{};
     muxio::detail::TaskControl* control_ = nullptr;
     Waker waker_{};
     muxio::detail::CancellationNode cancellation_{};
     bool cancelled_ = false;
+    bool busy_ = false;
+    bool closed_ = false;
 };
 
 } // namespace detail
 
-/// A per-signal subscription. Multiple signals are coalesced when the consumer
-/// has not awaited them yet, matching signal semantics.
+/// A per-signal subscription. Delivery is process-wide broadcast, but each
+/// stream owns its own latched slot: one stream's unconsumed occurrence cannot
+/// be consumed by another stream. A stream supports one outstanding `next()` at
+/// a time; multiple occurrences are coalesced per stream, matching signal
+/// semantics.
 class SignalStream {
 public:
     SignalStream() noexcept = default;
 
-    explicit SignalStream(int signum) noexcept : signum_(signum) {}
+    explicit SignalStream(std::shared_ptr<detail::SignalSubscription> subscription) noexcept
+        : subscription_(std::move(subscription)) {}
 
     SignalStream(SignalStream&& other) noexcept
-        : signum_(std::exchange(other.signum_, -1)) {}
+        : subscription_(std::move(other.subscription_)) {}
     SignalStream& operator=(SignalStream&& other) noexcept {
         if (this != &other) {
-            close();
-            signum_ = std::exchange(other.signum_, -1);
+            subscription_ = std::move(other.subscription_);
         }
         return *this;
     }
     SignalStream(const SignalStream&) = delete;
     SignalStream& operator=(const SignalStream&) = delete;
 
-    ~SignalStream() { close(); }
+    ~SignalStream() = default;
 
     [[nodiscard]] static auto subscribe(int signum)
         -> expected<SignalStream, error_code> {
         auto& hub = detail::SignalHub::instance();
-        if (auto subscribed = hub.subscribe(signum); !subscribed) {
-            return fail(subscribed.error());
+        auto subscription = std::shared_ptr<detail::SignalSubscription>(
+            new detail::SignalSubscription{},
+            [&hub](detail::SignalSubscription* value) {
+                hub.detach(*value);
+                delete value;
+            });
+        subscription->signum = signum;
+        if (auto attached = hub.attach(*subscription); !attached) {
+            return fail(attached.error());
         }
-        return SignalStream{signum};
+        return SignalStream{std::move(subscription)};
     }
 
-    [[nodiscard]] bool valid() const noexcept { return signum_ > 0; }
-    [[nodiscard]] int signum() const noexcept { return signum_; }
+    [[nodiscard]] bool valid() const noexcept {
+        return subscription_ != nullptr && subscription_->signum > 0;
+    }
+    [[nodiscard]] int signum() const noexcept {
+        return subscription_ != nullptr ? subscription_->signum : -1;
+    }
 
     [[nodiscard]] auto next() -> task<expected<int, error_code>> {
-        if (signum_ <= 0) {
+        if (!valid()) {
             co_return fail(std::errc::bad_file_descriptor);
         }
-        co_return co_await detail::SignalAwaiter{signum_};
+        co_return co_await detail::SignalAwaiter{subscription_};
     }
+
+    /// Stop delivering to this stream. An already-awaited `next()` keeps its
+    /// subscription alive until it completes or is cancelled.
+    void close() noexcept { subscription_.reset(); }
 
 private:
-    void close() noexcept {
-        if (signum_ > 0) {
-            detail::SignalHub::instance().unsubscribe(signum_);
-            signum_ = -1;
-        }
-    }
-
-    int signum_ = -1;
+    std::shared_ptr<detail::SignalSubscription> subscription_{};
 };
 
 /// Wait for the first SIGINT. On Windows this is CTRL_C_EVENT.

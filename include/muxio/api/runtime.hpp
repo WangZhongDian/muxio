@@ -136,7 +136,7 @@ public:
         std::source_location created = std::source_location::current())
         -> std::expected<T, error_code> {
         if (!t.valid()) {
-            return fail(std::errc::state_not_recoverable);
+            return fail(std::errc::invalid_argument);
         }
         if (auto started = events_.start(S::background_events); !started) {
             return fail(started.error());
@@ -261,11 +261,16 @@ public:
     /// Explicit unsafe-to-user-state abrupt termination, distinct from cancel.
     /// The worker first joins cancellation callbacks; frame/control reclamation
     /// still follows the owner handoff. No cooperative cleanup body is run.
-    void abort() noexcept {
+    /// Prefer `cancel()` (or `cancellation_shield()` around cleanup); this is
+    /// only for awaiters that can never observe a cooperative request.
+    void abort_unsafe() noexcept {
         if (h_ && !done()) {
             h_.promise().abort();
         }
     }
+
+    /// Source-compatible alias for `abort_unsafe()`.
+    void abort() noexcept { abort_unsafe(); }
 
     [[nodiscard]] bool done() const noexcept {
         return h_ && h_.promise().completed(h_);
@@ -387,6 +392,11 @@ public:
         task<T> t,
         std::source_location created = std::source_location::current())
         -> expected<JoinHandle<T>, error_code> {
+        if (!t.valid()) {
+            // A default-constructed task has no coroutine frame; admitting it
+            // would dereference a null handle.
+            return fail(std::errc::invalid_argument);
+        }
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -413,6 +423,9 @@ public:
         task<T> t,
         std::source_location created = std::source_location::current())
         -> status<error_code> {
+        if (!t.valid()) {
+            return fail(std::errc::invalid_argument);
+        }
         if (!service_) {
             return fail(std::errc::operation_not_permitted);
         }
@@ -458,6 +471,9 @@ template <TaskValue T>
 [[nodiscard]] auto spawn(
     task<T> t, std::source_location created = std::source_location::current())
     -> expected<JoinHandle<T>, error_code> {
+    if (!t.valid()) {
+        return fail(std::errc::invalid_argument);
+    }
     if (!t_runtime) {
         return fail(std::errc::operation_not_permitted);
     }
@@ -476,6 +492,9 @@ template <TaskValue T>
 [[nodiscard]] auto detach(
     task<T> t, std::source_location created = std::source_location::current())
     -> status<error_code> {
+    if (!t.valid()) {
+        return fail(std::errc::invalid_argument);
+    }
     if (!t_runtime) {
         return fail(std::errc::operation_not_permitted);
     }
@@ -553,11 +572,15 @@ public:
         if (absolute_) {
             entry_.deadline_ns = delay_ns_;
         } else if (system_absolute_) {
+            const std::uint64_t now = runtime_->now_ns();
             entry_.deadline_ns = runtime_->virtual_time()
-                                     ? runtime_->now_ns() + delay_ns_
+                                     ? (delay_ns_ > UINT64_MAX - now ? UINT64_MAX
+                                                                     : now + delay_ns_)
                                      : system_deadline_ns_;
         } else {
-            entry_.deadline_ns = runtime_->now_ns() + delay_ns_;
+            const std::uint64_t now = runtime_->now_ns();
+            entry_.deadline_ns =
+                delay_ns_ > UINT64_MAX - now ? UINT64_MAX : now + delay_ns_;
         }
         entry_.waker = h.promise().waker();
         control_ = &h.promise().control();
@@ -715,7 +738,13 @@ auto timeout(std::chrono::nanoseconds d, task<T> inner)
     auto handle = std::move(*spawned);
     st.child = &handle.handle().promise().control();
     st.runtime = t_runtime;
-    st.timer.deadline_ns = st.runtime->now_ns() + static_cast<std::uint64_t>(d.count());
+    // A non-positive timeout expires immediately. Casting a negative count
+    // straight to uint64_t would instead produce a multi-century delay.
+    const std::uint64_t delay_ns =
+        d.count() > 0 ? static_cast<std::uint64_t>(d.count()) : std::uint64_t{0};
+    const std::uint64_t now_ns = st.runtime->now_ns();
+    st.timer.deadline_ns = delay_ns > UINT64_MAX - now_ns ? UINT64_MAX
+                                                         : now_ns + delay_ns;
     st.timer.waker = Waker{&st, &detail::timeout_on_timer<T>};
     st.runtime->add_timer(&st.timer);
 

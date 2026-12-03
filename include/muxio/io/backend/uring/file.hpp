@@ -56,6 +56,10 @@ public:
             return false;
         }
         request_.waker = waker_;
+        if (size_ > static_cast<std::size_t>(UINT32_MAX)) {
+            result_ = fail(std::errc::message_size);
+            return false;
+        }
         auto submitted = events_->driver().submit(&request_, [this](io_uring_sqe& sqe) {
             switch (kind_) {
             case Kind::open:
@@ -99,6 +103,7 @@ public:
             return fail(std::errc::operation_canceled);
         }
         if (!submitted_) {
+            claimed_ = true;
             return std::move(result_);
         }
         while (!request_.done.load(std::memory_order_acquire)) {
@@ -107,6 +112,7 @@ public:
             }
             std::this_thread::yield();
         }
+        claimed_ = true;
         const int result = request_.result;
         request_.result = -EINPROGRESS;
         if (result < 0) {
@@ -139,6 +145,7 @@ private:
         }
         submitted_ = false;
         if (events_ == nullptr || request_.done.load(std::memory_order_acquire)) {
+            close_unclaimed_open();
             return;
         }
         auto& driver = events_->driver();
@@ -156,6 +163,16 @@ private:
             } else {
                 std::this_thread::yield();
             }
+        }
+        close_unclaimed_open();
+    }
+
+    /// A cancelled open still installs a descriptor in the kernel. If the
+    /// coroutine never observed the result, close it before the frame dies.
+    void close_unclaimed_open() noexcept {
+        if (kind_ == Kind::open && !claimed_ && request_.result >= 0) {
+            pal::close_file(static_cast<pal::NativeFile>(request_.result));
+            request_.result = -EINPROGRESS;
         }
     }
 
@@ -175,6 +192,7 @@ private:
     std::string path_;
     bool submitted_ = false;
     bool cancelled_ = false;
+    bool claimed_ = false;
 };
 
 inline auto uring_file_open(std::string path, int flags) noexcept

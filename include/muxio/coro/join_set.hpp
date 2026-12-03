@@ -34,7 +34,16 @@ class JoinSet {
 public:
     using result_type = expected<T, error_code>;
 
-    JoinSet() : state_(std::make_unique<State>()) {}
+    /// Explicit lifecycle state. `join_next()` still reports an empty set as
+    /// `state_not_recoverable` for source compatibility, but internal control
+    /// flow uses this state instead of treating that error as success.
+    enum class State : std::uint8_t {
+        open,
+        closing,
+        drained,
+    };
+
+    JoinSet() : state_(std::make_unique<StateData>()) {}
     JoinSet(const JoinSet&) = delete;
     JoinSet& operator=(const JoinSet&) = delete;
     JoinSet(JoinSet&&) = delete;
@@ -78,7 +87,7 @@ public:
             return fail(std::errc::operation_canceled);
         }
         auto& control = raw->handle.handle().promise().control();
-        if (!control.arm_completion(raw, &State::on_child_complete)) {
+        if (!control.arm_completion(raw, &StateData::on_child_complete)) {
             // The child completed before the callback was armed.
             state_->complete_entry(raw);
         }
@@ -87,19 +96,37 @@ public:
 
     /// Wait for the next child in completion order. Returns
     /// `operation_canceled` when the awaiting task is cancelled and
-    /// `state_not_recoverable` once no unjoined child remains.
+    /// `state_not_recoverable` once no unjoined child remains. The latter is an
+    /// emptiness signal used to terminate a drain loop, not a failure of the
+    /// set; `shutdown()` relies on that distinction.
     [[nodiscard]] auto join_next() noexcept { return JoinNextAwaitable{*state_}; }
 
     void cancel_all() noexcept { state_->cancel_children(false); }
 
     /// Cancel every remaining child and wait until each one has exited.
+    /// This is a cancellation barrier: cancellation is propagated to every
+    /// child on entry, delivery to this coroutine is masked for the drain, and
+    /// the sticky request is re-published when the shield goes away.
     [[nodiscard]] auto shutdown() -> task<status<error_code>> {
+        auto shield = co_await cancellation_shield();
+        (void)shield;
         state_->cancel_children(true);
         for (;;) {
+            bool done = false;
+            {
+                std::lock_guard lock{state_->mutex};
+                done = state_->lifecycle_locked() == State::drained;
+            }
+            if (done) {
+                co_return status<error_code>{};
+            }
             auto next = co_await join_next();
             if (!next) {
+                // The error is retained for source compatibility, but the
+                // decision is made from the explicit lifecycle state.
                 if (next.error() ==
-                    std::make_error_code(std::errc::state_not_recoverable)) {
+                        std::make_error_code(std::errc::state_not_recoverable) &&
+                    drained()) {
                     co_return status<error_code>{};
                 }
                 co_return fail(next.error());
@@ -117,15 +144,27 @@ public:
         return state_->entries.empty();
     }
 
+    /// Explicit lifecycle snapshot. `open` still admits children, `closing` is
+    /// draining (some child has not exited or a completed entry is unjoined),
+    /// and `drained` means closed with no outstanding or unjoined child.
+    [[nodiscard]] State state() const noexcept {
+        std::lock_guard lock{state_->mutex};
+        return state_->lifecycle_locked();
+    }
+
+    [[nodiscard]] bool drained() const noexcept {
+        return state() == State::drained;
+    }
+
 private:
-    struct State;
+    struct StateData;
 
     struct Entry {
         JoinHandle<T> handle;
-        State* state = nullptr;
+        StateData* state = nullptr;
     };
 
-    struct State {
+    struct StateData {
         static void on_child_complete(void* ctx) noexcept {
             auto* entry = static_cast<Entry*>(ctx);
             entry->state->complete_entry(entry);
@@ -224,7 +263,7 @@ private:
             return nullptr;
         }
 
-        static void cancel_waiter(State& state,
+        static void cancel_waiter(StateData& state,
                                   sync::detail::WaitNode& node) noexcept {
             std::lock_guard lock{state.mutex};
             const auto current = node.state;
@@ -243,13 +282,22 @@ private:
         sync::detail::WaitQueue waiters{};
         std::size_t outstanding = 0;
         bool closed = false;
+
+        /// Called with `mutex` held.
+        [[nodiscard]] State lifecycle_locked() const noexcept {
+            if (!closed) {
+                return State::open;
+            }
+            return outstanding == 0 && entries.empty() ? State::drained
+                                                       : State::closing;
+        }
     };
 
     class JoinNextAwaitable
-        : public sync::detail::WaitAwaitableBase<JoinNextAwaitable, State> {
+        : public sync::detail::WaitAwaitableBase<JoinNextAwaitable, StateData> {
     public:
-        explicit JoinNextAwaitable(State& state) noexcept
-            : Base(state, &State::cancel_waiter) {}
+        explicit JoinNextAwaitable(StateData& state) noexcept
+            : Base(state, &StateData::cancel_waiter) {}
         JoinNextAwaitable(const JoinNextAwaitable&) = delete;
         JoinNextAwaitable& operator=(const JoinNextAwaitable&) = delete;
 
@@ -331,7 +379,7 @@ private:
         }
 
     private:
-        using Base = sync::detail::WaitAwaitableBase<JoinNextAwaitable, State>;
+        using Base = sync::detail::WaitAwaitableBase<JoinNextAwaitable, StateData>;
         using Base::node_;
         using Base::owner_;
 
@@ -384,7 +432,7 @@ private:
         // already cancelling and reclaim their own frames when they exit.
     }
 
-    std::unique_ptr<State> state_;
+    std::unique_ptr<StateData> state_;
 };
 
 } // namespace muxio

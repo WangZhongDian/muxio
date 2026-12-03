@@ -450,9 +450,11 @@ concept ChannelValue = std::is_object_v<T> && std::is_nothrow_move_constructible
                        std::is_nothrow_destructible_v<T>;
 
 /// State-broadcast values: each consumer receives an independent copy, so the
-/// value must also be copy constructible.
+/// value must also be copy constructible without throwing. `send()` is
+/// noexcept and cannot report a failing copy.
 template <typename T>
-concept CopyableChannelValue = ChannelValue<T> && std::copy_constructible<T>;
+concept CopyableChannelValue = ChannelValue<T> && std::copy_constructible<T> &&
+                               std::is_nothrow_copy_constructible_v<T>;
 
 /// Streaming decoder/encoder contract used by `io::Framed`.
 ///

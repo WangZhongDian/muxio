@@ -12,11 +12,24 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#  include <windows.h>
+#  include <psapi.h>
+#endif
+
 namespace mx = muxio;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 namespace {
+
+[[nodiscard]] std::size_t usable_size(void* ptr) noexcept {
+#if defined(_WIN32)
+    return ptr != nullptr ? static_cast<std::size_t>(::_msize(ptr)) : 0;
+#else
+    return ptr != nullptr ? static_cast<std::size_t>(::malloc_usable_size(ptr)) : 0;
+#endif
+}
 
 struct MemoryCounters {
     std::atomic<std::size_t> alloc_calls{0};
@@ -42,6 +55,13 @@ void update_max(std::atomic<std::size_t>& target, std::size_t candidate) noexcep
 void* tracked_alloc(std::size_t size, std::size_t alignment) noexcept {
     const std::size_t effective_size = size == 0 ? 1 : size;
     void* ptr = nullptr;
+#if defined(_WIN32)
+    // MSVC's CRT exposes neither posix_memalign nor a recoverable aligned
+    // allocator size. x64 malloc is 16-byte aligned, which covers the
+    // default-new alignment used by the runtime's pooled coroutine frames.
+    (void)alignment;
+    ptr = std::malloc(effective_size);
+#else
     if (alignment <= alignof(std::max_align_t)) {
         ptr = std::malloc(effective_size);
     } else {
@@ -51,11 +71,12 @@ void* tracked_alloc(std::size_t size, std::size_t alignment) noexcept {
             ptr = nullptr;
         }
     }
+#endif
     if (ptr == nullptr) {
         return nullptr;
     }
 
-    const std::size_t usable = ::malloc_usable_size(ptr);
+    const std::size_t usable = usable_size(ptr);
     // ptmalloc2 chunk carries an 8-byte size/flags word ahead of user payload.
     const std::size_t raw = usable + sizeof(std::size_t);
 
@@ -81,7 +102,7 @@ void tracked_free(void* ptr) noexcept {
     if (ptr == nullptr) {
         return;
     }
-    const std::size_t usable = ::malloc_usable_size(ptr);
+    const std::size_t usable = usable_size(ptr);
     const std::size_t raw = usable + sizeof(std::size_t);
 
     g_mem.free_calls.fetch_add(1, std::memory_order_relaxed);
@@ -119,6 +140,15 @@ struct ProcMemory {
 
 [[nodiscard]] ProcMemory read_proc_memory() noexcept {
     ProcMemory info{};
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (::GetProcessMemoryInfo(::GetCurrentProcess(), &counters,
+                               sizeof(counters)) != FALSE) {
+        info.vm_rss_kb = static_cast<std::size_t>(counters.WorkingSetSize / 1024);
+        info.vm_hwm_kb = static_cast<std::size_t>(counters.PeakWorkingSetSize / 1024);
+    }
+    return info;
+#else
     std::FILE* fp = std::fopen("/proc/self/status", "r");
     if (fp == nullptr) {
         return info;
@@ -138,6 +168,7 @@ struct ProcMemory {
     }
     std::fclose(fp);
     return info;
+#endif
 }
 
 // ---------------------------------------------------------------------------

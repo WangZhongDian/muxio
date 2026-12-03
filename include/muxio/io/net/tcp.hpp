@@ -386,7 +386,10 @@ private:
     Endpoint endpoint_{};
 };
 
-[[nodiscard]] inline auto connect(const Endpoint& endpoint)
+/// Connect to a numeric endpoint. The endpoint is captured by value: this is a
+/// lazy coroutine, so a reference parameter would dangle when the caller passes
+/// a temporary that dies before the first poll.
+[[nodiscard]] inline auto connect(Endpoint endpoint)
     -> task<std::expected<TcpStream, error_code>> {
     using result_type = std::expected<TcpStream, error_code>;
     if (endpoint.is_unix()) {
@@ -405,7 +408,15 @@ private:
     if (!started) {
         co_return result_type{fail(started.error())};
     }
-    if (!*started) {
+    if (*started) {
+        // An immediately successful connect is an always-ready path; keep it
+        // inside the cooperative budget and give a pending cancellation a
+        // chance to close the freshly created socket.
+        auto point = co_await cancellation_point();
+        if (!point) {
+            co_return result_type{fail(point.error())};
+        }
+    } else {
         auto completed = co_await muxio::io::detail::submit_connect(socket, endpoint);
         if (!completed) {
             co_return result_type{fail(completed.error())};

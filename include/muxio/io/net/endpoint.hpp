@@ -463,10 +463,10 @@ public:
         }
     }
 
-    [[nodiscard]] static constexpr auto loopback(std::uint16_t port) noexcept -> Endpoint {
+    [[nodiscard]] static auto loopback(std::uint16_t port) noexcept -> Endpoint {
         return Endpoint{Ipv4Endpoint::loopback(port)};
     }
-    [[nodiscard]] static constexpr auto any(std::uint16_t port) noexcept -> Endpoint {
+    [[nodiscard]] static auto any(std::uint16_t port) noexcept -> Endpoint {
         return Endpoint{Ipv4Endpoint::any(port)};
     }
 

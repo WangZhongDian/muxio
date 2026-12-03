@@ -107,6 +107,8 @@ if (n && *n > 0) {
 - `read` 返回本次读到的字节数，0 表示 EOF，可能少于请求长度。
 - `write` 同样可能短写；通常用 `write_all`。
 - `read_exactly(buffer, n)` 读满 n 字节，EOF 时返回 `no_message_available`。
+- 所有异步 I/O 的 buffer/slice 以及 `write(std::string_view)` 指向的内存必须在对应的 `co_await` 完成前保持有效。不要把临时字符串直接传给惰性协程（例如 `co_await stream.write_all(make_temp())`）；先保存为局部变量。`Framed::send` 与 `connect` 已改为按值持有参数，但底层的字节缓冲区仍然遵循借用约定。
+- socket 写入走 `MSG_NOSIGNAL`（有该标志的平台）或 `SO_NOSIGPIPE`，对端关闭时返回 `broken_pipe`，不会触发进程级 SIGPIPE；管道与普通 fd 不适用这一保证。
 - `write_all` 拒绝 0 进展，返回 `broken_pipe` 而不是忙等。
 
 ### 全双工与 split
