@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -18,6 +17,7 @@
 #include <muxio/core/error.hpp>
 #include <muxio/core/waker.hpp>
 #include <muxio/coro/task.hpp>
+#include <muxio/pal/thread.hpp>
 #include <muxio/runtime/context.hpp>
 
 namespace muxio {
@@ -55,7 +55,6 @@ struct BlockingState {
     bool cancelled = false;
 
     void complete(Result value) noexcept {
-        Waker wake{};
         {
             std::lock_guard lock{mutex};
             if (completed) {
@@ -63,11 +62,11 @@ struct BlockingState {
             }
             result.emplace(std::move(value));
             completed = true;
-            wake = std::exchange(waker, Waker{});
+            // The state mutex also pins the waiting task until wake has been
+            // published. A copied Waker alone does not retain its TaskControl.
+            // wake only enqueues; user code never runs under this lock.
+            std::exchange(waker, Waker{}).wake();
         }
-        // The awaiting task owns its scheduler and remains alive until either
-        // this wake runs or the task's frame is reclaimed after cancellation.
-        wake.wake();
     }
 };
 
@@ -124,33 +123,34 @@ public:
         if (job == nullptr) {
             return fail(std::errc::invalid_argument);
         }
-        bool spawn = false;
-        {
-            std::lock_guard lock{mutex_};
-            if (stopping_) {
-                return fail(std::errc::operation_not_permitted);
-            }
-            queue_.push_back(std::move(job));
-            // Spawn while the queued work outnumbers parked workers. This both
-            // grows the pool under load and avoids a spawn per submission once
-            // every idle worker already has a job to claim.
-            spawn = live_ < options_.max_threads &&
-                    (idle_ == 0 || queue_.size() > idle_);
-            if (spawn) {
-                ++live_;
-                if (idle_ > 0) {
-                    cv_.notify_all();
-                }
-            } else if (queue_.size() >= idle_) {
-                cv_.notify_all();
-            } else {
-                cv_.notify_one();
-            }
+        std::lock_guard lock{mutex_};
+        if (stopping_) {
+            return fail(std::errc::operation_not_permitted);
         }
+        // Include this submission when deciding whether to grow, but do not
+        // publish it until startup succeeds. Launch and admission share this
+        // lock: neither an old worker nor the new one can take a rejected job.
+        const bool spawn = live_ < options_.max_threads &&
+                           (idle_ == 0 || queue_.size() >= idle_);
         if (spawn) {
-            // Detached: a retired worker decrements live_ itself, and shutdown
-            // waits for live_ == 0 before the pool object can disappear.
-            std::thread{[this] { worker_loop(); }}.detach();
+            ++live_;
+            auto started = detail::NativeThread::start_detached(
+                [](void* context) noexcept {
+                    static_cast<BlockingPool*>(context)->worker_loop();
+                },
+                this);
+            if (!started) {
+                --live_;
+                return fail(started.error());
+            }
+            // The worker is already detached; it decrements live_ on retirement
+            // and shutdown waits for that count before destroying pool storage.
+        }
+        queue_.push_back(std::move(job));
+        if (queue_.size() >= idle_) {
+            cv_.notify_all();
+        } else {
+            cv_.notify_one();
         }
         return {};
     }
@@ -276,10 +276,11 @@ using blocking_result_t =
 
 /// A flattened blocking result may need to report cancellation in the
 /// producer's own error domain.
-template <typename R>
+template <TaskValue R>
 struct BlockingErrorOk : std::true_type {};
 
-template <typename V, typename E>
+template <TaskValue V, ExpectedError E>
+    requires TaskValue<std::expected<V, E>>
 struct BlockingErrorOk<std::expected<V, E>>
     : std::bool_constant<RuntimeError<E>> {};
 
@@ -421,8 +422,9 @@ private:
 };
 
 /// Submit `fn` to the current runtime's blocking pool. The returned handle is
-/// awaitable from any runtime task; using it without an active runtime is a
-/// contract violation. `fn` must be invocable without arguments.
+/// awaitable from any runtime task. Without an active runtime/pool, or when
+/// admission fails, it contains a ready error without invoking `fn`.
+/// `fn` must be invocable without arguments.
 ///
 /// Awaiting yields the function's value directly. A plain value gains one
 /// `error_code` layer for cancellation/state; an `expected<T, E>` keeps its own
@@ -439,16 +441,26 @@ template <typename F>
         detail::blocking_result_t<detail::blocking_invoke_result_t<F>>> {
     using result_type =
         detail::blocking_result_t<detail::blocking_invoke_result_t<F>>;
-    if (t_runtime == nullptr || t_runtime->blocking_pool() == nullptr) {
-        detail::fatal("spawn_blocking requires an active runtime");
-    }
     auto state = std::make_shared<detail::BlockingState<result_type>>();
+    if (t_runtime == nullptr || t_runtime->blocking_pool() == nullptr) {
+        state->complete(detail::fail_result<result_type>(
+            std::make_error_code(std::errc::operation_not_permitted)));
+        return BlockingJoinHandle<result_type>{std::move(state)};
+    }
+    // Share public task admission's fault/drain gate. A ticket won before the
+    // fault may submit; later calls cannot introduce new blocking side effects.
+    auto admitted = t_runtime->try_admit();
+    if (!admitted) {
+        state->complete(detail::fail_result<result_type>(admitted.error()));
+        return BlockingJoinHandle<result_type>{std::move(state)};
+    }
     auto job = std::make_unique<
         detail::BlockingFnJob<std::decay_t<F>, result_type>>(
         std::forward<F>(fn), state);
     auto submitted = t_runtime->blocking_pool()->submit(std::move(job));
+    t_runtime->finish_admission();
     if (!submitted) {
-        detail::fatal("spawn_blocking could not submit the job");
+        state->complete(detail::fail_result<result_type>(submitted.error()));
     }
     return BlockingJoinHandle<result_type>{std::move(state)};
 }

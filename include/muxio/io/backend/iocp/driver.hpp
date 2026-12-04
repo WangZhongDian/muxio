@@ -14,23 +14,20 @@
 
 namespace muxio {
 
-/// One overlapped operation. `OVERLAPPED` is the first member so the
-/// completion port can recover the request with a pointer cast; the rest of
-/// the node lives in the awaiting coroutine frame.
+/// OVERLAPPED must remain first. The intrusive links are protected by the
+/// driver's submission lock; only completion-port retirement publishes done.
 struct IocpRequest {
     OVERLAPPED overlapped{};
     std::atomic<bool> done{false};
     int result = -1;
     Waker waker{};
     SOCKET socket = INVALID_SOCKET;
-    /// Non-null for regular-file completions, which use the Win32 result and
-    /// cancellation APIs instead of their Winsock counterparts.
     HANDLE file = nullptr;
+    IocpRequest* previous = nullptr;
+    IocpRequest* next = nullptr;
+    bool active = false;
 };
 
-/// Windows completion driver. Sockets are associated with one port for their
-/// lifetime; every operation posts an OVERLAPPED completion with no readiness
-/// registration and no per-wait polling.
 class IocpDriver {
 public:
     IocpDriver() noexcept = default;
@@ -39,15 +36,24 @@ public:
     ~IocpDriver() { detach_all(); }
 
     [[nodiscard]] auto open() noexcept -> status<error_code> {
-        if (port_ != nullptr) {
-            return {};
+        lock();
+        if (failure_) {
+            const auto error = failure_;
+            unlock();
+            return fail(error);
         }
-        port_ = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
         if (port_ == nullptr) {
-            return fail(std::error_code{static_cast<int>(::GetLastError()),
-                                        std::system_category()});
+            port_ = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
+            if (port_ == nullptr) {
+                const error_code error{static_cast<int>(::GetLastError()),
+                                       std::system_category()};
+                unlock();
+                return fail(error);
+            }
         }
+        stop_locked_ = false;
         stopped_.store(false, std::memory_order_release);
+        unlock();
         return {};
     }
 
@@ -56,29 +62,72 @@ public:
         return stopped_.load(std::memory_order_acquire);
     }
 
-    /// Associate a socket with the port. Repeated calls are harmless; the
-    /// socket state still guards the setup path so steady-state I/O never
-    /// enters this function.
+    [[nodiscard]] auto admission() noexcept -> status<error_code> {
+        lock();
+        const auto error = admission_error_locked();
+        unlock();
+        return error ? status<error_code>{fail(error)} : status<error_code>{};
+    }
+
     [[nodiscard]] auto associate(SOCKET socket) noexcept -> status<error_code> {
         return associate(reinterpret_cast<HANDLE>(socket));
     }
 
-    /// Associate a file or pipe handle with the port. The file state guards
-    /// the one-time setup, so the steady-state path never repeats this call.
     [[nodiscard]] auto associate(HANDLE handle) noexcept -> status<error_code> {
-        if (port_ == nullptr) {
-            return fail(std::errc::bad_file_descriptor);
+        lock();
+        if (const auto error = admission_error_locked(); error) {
+            unlock();
+            return fail(error);
         }
         if (::CreateIoCompletionPort(handle, port_, 0, 0) == nullptr) {
-            return fail(std::error_code{static_cast<int>(::GetLastError()),
-                                        std::system_category()});
+            const error_code error{static_cast<int>(::GetLastError()),
+                                   std::system_category()};
+            unlock();
+            return fail(error);
         }
+        unlock();
         return {};
+    }
+
+    /// On success, retains the lock until finish_submission(). Keeping the
+    /// actual overlapped API invocation inside this interval prevents fail_all
+    /// from cancelling before submission and missing a shielded operation.
+    [[nodiscard]] auto register_request(IocpRequest* request) noexcept -> status<error_code> {
+        lock();
+        if (const auto error = admission_error_locked(); error) {
+            unlock();
+            return fail(error);
+        }
+        if (request == nullptr) {
+            unlock();
+            return fail(std::errc::invalid_argument);
+        }
+        if (request->active) {
+            detail::fatal("IOCP request submitted twice before retirement");
+        }
+        request->previous = nullptr;
+        request->next = active_;
+        if (active_ != nullptr) {
+            active_->previous = request;
+        }
+        active_ = request;
+        request->active = true;
+        return {};
+    }
+
+    /// completion_queued is true for synchronous success as well as IO_PENDING:
+    /// neither uses FILE_SKIP_COMPLETION_PORT_ON_SUCCESS. Immediate API errors
+    /// with no completion must unlink before the awaiter can release its frame.
+    void finish_submission(IocpRequest* request, bool completion_queued) noexcept {
+        if (!completion_queued) {
+            unlink_locked(request);
+        }
+        unlock();
     }
 
     void notify() noexcept {
         if (port_ != nullptr) {
-            ::PostQueuedCompletionStatus(port_, 0, wake_key, nullptr);
+            (void)::PostQueuedCompletionStatus(port_, 0, wake_key, nullptr);
         }
     }
 
@@ -97,44 +146,59 @@ public:
             if (error == WAIT_TIMEOUT) {
                 return {};
             }
-            return fail(std::error_code{static_cast<int>(error), std::system_category()});
+            lock();
+            if (active_ != nullptr) {
+                detail::fatal("IOCP transport failed with unretired request buffers");
+            }
+            unlock();
+            return fail(error_code{static_cast<int>(error), std::system_category()});
         }
         for (ULONG i = 0; i < count; ++i) {
-            if (entries[i].lpOverlapped == nullptr) {
-                continue;
+            if (entries[i].lpOverlapped != nullptr) {
+                complete(reinterpret_cast<IocpRequest*>(entries[i].lpOverlapped));
             }
-            auto* request = reinterpret_cast<IocpRequest*>(entries[i].lpOverlapped);
-            complete(request);
         }
         return {};
     }
 
-    /// Cancel a pending overlapped operation. A completion always follows
-    /// (normally WSA_OPERATION_ABORTED or ERROR_OPERATION_ABORTED), so the
-    /// frame can still wait for `done` before releasing its buffer.
+    /// Only the target's completion packet permits reclaiming its OVERLAPPED.
     void cancel(IocpRequest* request) noexcept {
         if (request == nullptr) {
             return;
         }
-        const HANDLE handle =
-            request->file != nullptr
-                ? request->file
-                : reinterpret_cast<HANDLE>(request->socket);
-        if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
-            (void)::CancelIoEx(handle, &request->overlapped);
+        lock();
+        if (request->active) {
+            cancel_locked(request);
         }
+        unlock();
     }
 
+    void fail_all(error_code error) noexcept {
+        lock();
+        if (!failure_) {
+            failure_ = error ? error : std::make_error_code(std::errc::io_error);
+            cancel_all_locked();
+        }
+        unlock();
+        notify();
+    }
+
+    /// The EventLoop has joined its reactor before teardown. Drain cancelled
+    /// OVERLAPPEDs here rather than closing the port and inventing completions.
     void detach_all() noexcept {
         lock();
-        if (!stop_locked_) {
-            stop_locked_ = true;
-            stopped_.store(true, std::memory_order_release);
-            if (port_ != nullptr) {
-                ::CloseHandle(port_);
-                port_ = nullptr;
-            }
+        stop_locked_ = true;
+        cancel_all_locked();
+        while (active_ != nullptr) {
+            unlock();
+            (void)wait(-1);
+            lock();
         }
+        if (port_ != nullptr) {
+            ::CloseHandle(port_);
+            port_ = nullptr;
+        }
+        stopped_.store(true, std::memory_order_release);
         unlock();
     }
 
@@ -146,10 +210,57 @@ private:
             std::this_thread::yield();
         }
     }
-
     void unlock() noexcept { lock_.clear(std::memory_order_release); }
 
+    [[nodiscard]] auto admission_error_locked() const noexcept -> error_code {
+        if (failure_) {
+            return failure_;
+        }
+        if (stop_locked_ || stopped() || port_ == nullptr) {
+            return std::make_error_code(std::errc::bad_file_descriptor);
+        }
+        return {};
+    }
+
+    void cancel_locked(IocpRequest* request) noexcept {
+        const HANDLE handle = request->file != nullptr
+                                  ? request->file
+                                  : reinterpret_cast<HANDLE>(request->socket);
+        if (::CancelIoEx(handle, &request->overlapped) == FALSE) {
+            const DWORD error = ::GetLastError();
+            // Already completed, or handle closure cancelled the I/O. The real
+            // packet must still be dequeued; neither result fabricates done.
+            if (error != ERROR_NOT_FOUND && error != ERROR_INVALID_HANDLE) {
+                detail::fatal("IOCP cannot cancel an active request");
+            }
+        }
+    }
+
+    void cancel_all_locked() noexcept {
+        for (auto* request = active_; request != nullptr; request = request->next) {
+            cancel_locked(request);
+        }
+    }
+
+    void unlink_locked(IocpRequest* request) noexcept {
+        if (!request->active) {
+            detail::fatal("IOCP retired an inactive request");
+        }
+        if (request->previous != nullptr) {
+            request->previous->next = request->next;
+        } else {
+            active_ = request->next;
+        }
+        if (request->next != nullptr) {
+            request->next->previous = request->previous;
+        }
+        request->previous = nullptr;
+        request->next = nullptr;
+        request->active = false;
+    }
+
     void complete(IocpRequest* request) noexcept {
+        lock();
         DWORD bytes = 0;
         int result;
         if (request->file != nullptr) {
@@ -168,15 +279,22 @@ private:
                 result = -::WSAGetLastError();
             }
         }
+        unlink_locked(request);
         Waker waker = std::exchange(request->waker, Waker{});
         request->result = result;
-        request->done.store(true, std::memory_order_release);
+        unlock();
+        // Cancellation may have resumed the task already. The copied waker is
+        // not a retain: done must fence the wake's TaskControl access too.
         waker.wake();
+        request->done.store(true, std::memory_order_release);
+        // No frame access after publishing done.
     }
 
     HANDLE port_ = nullptr;
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
     std::atomic<bool> stopped_{false};
+    IocpRequest* active_ = nullptr;
+    error_code failure_{};
     bool stop_locked_ = false;
 };
 

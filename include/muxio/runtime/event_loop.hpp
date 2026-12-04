@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <thread>
 
 #include <muxio/core/clock.hpp>
 #include <muxio/core/error.hpp>
+#include <muxio/pal/thread.hpp>
 #include <muxio/runtime/execution_context.hpp>
 #include <muxio/sched/queue.hpp>
 #include <muxio/sched/timer.hpp>
@@ -30,6 +32,12 @@ public:
     }
     [[nodiscard]] ClockSource& clock() const noexcept { return *clock_; }
     [[nodiscard]] bool virtual_time() const noexcept { return clock_->virtual_time(); }
+
+    using FailureFn = void (*)(void*) noexcept;
+    void set_failure_handler(FailureFn failure, void* context) noexcept {
+        failure_fn_ = failure;
+        failure_context_ = context;
+    }
 
     void add_timer(TimerEntry* entry) noexcept {
         timers_.push(entry);
@@ -57,8 +65,7 @@ public:
         notify();
         return {};
 #else
-        // kqueue accepts filter changes from any thread while the reactor is
-        // blocked in kevent(), so no command handshake is required.
+        // A backend without queued registrations owns its own retirement fence.
         return driver_.add(registration, fd);
 #endif
     }
@@ -97,18 +104,18 @@ public:
             return result;
         }
 #endif
-        io_error_ = {};
         stopping_.store(false, std::memory_order_relaxed);
         if (!background) {
             return {};
         }
-        thread_ = std::thread{[this]() noexcept {
+        auto started = thread_.start([](void* context) noexcept {
+            auto* self = static_cast<EventLoop*>(context);
             ReactorScope scope;
-            while (!stopping_.load(std::memory_order_acquire)) {
-                (void)poll();
+            while (!self->stopping_.load(std::memory_order_acquire)) {
+                (void)self->poll();
             }
-        }};
-        return {};
+        }, this);
+        return started;
     }
 
     void stop() noexcept {
@@ -128,13 +135,32 @@ public:
 #endif
     }
 
-    [[nodiscard]] error_code io_error() const noexcept { return io_error_; }
+    [[nodiscard]] error_code io_error() const noexcept {
+        return failed_.load(std::memory_order_acquire) ? io_error_ : error_code{};
+    }
+
+#if defined(MUXIO_TEST_FAULTS)
+    /// Test-only reactor fault injection; the kernel driver remains valid so
+    /// cancellation retirement is exercised rather than simulated completion.
+    void fail_next_poll(std::errc error) noexcept {
+        injected_error_.store(static_cast<int>(error), std::memory_order_release);
+        notify();
+    }
+#endif
 
     [[nodiscard]] status<error_code> poll_inline() noexcept {
         ReactorScope scope;
         process_commands();
+        check_injected_failure();
+#if defined(MUXIO_IO_REGISTRATIONS)
+        if (auto error = io_error(); error) {
+            fire_timers();
+            return fail(error);
+        }
+#endif
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(0);
+        if (!result) (void)record_result(result);
         process_commands();
         fire_timers();
         return record_result(result);
@@ -155,6 +181,7 @@ public:
         process_commands();
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(0);
+        if (!result) (void)record_result(result);
         process_commands();
         fire_timers();
         if (!result) {
@@ -248,6 +275,7 @@ private:
     }
 
     void notify() noexcept {
+        if (failed_.load(std::memory_order_acquire)) fault_cv_.notify_all();
 #if defined(MUXIO_HAS_IO_DRIVER)
         driver_.notify();
 #endif
@@ -277,6 +305,19 @@ private:
 
     [[nodiscard]] status<error_code> poll() noexcept {
         process_commands();
+        check_injected_failure();
+#if defined(MUXIO_IO_REGISTRATIONS)
+        if (auto error = io_error(); error) {
+            fire_timers();
+            // Keep servicing removal acknowledgements after the kernel poller
+            // fails. A bounded wait also covers notifications racing entry.
+            std::unique_lock lock{fault_mutex_};
+            if (!stopping_.load(std::memory_order_acquire)) {
+                fault_cv_.wait_for(lock, std::chrono::milliseconds{1});
+            }
+            return fail(error);
+        }
+#endif
         const std::uint64_t now = clock_->now_ns();
         int timeout_ms = -1;
         const std::uint64_t next = timers_.next_deadline_ns();
@@ -296,6 +337,7 @@ private:
         }
 #if defined(MUXIO_HAS_IO_DRIVER)
         const auto result = driver_.wait(timeout_ms);
+        if (!result) (void)record_result(result);
         process_commands();
         fire_timers();
         return record_result(result);
@@ -314,11 +356,23 @@ private:
     }
 
     [[nodiscard]] status<error_code> record_result(status<error_code> result) noexcept {
-        if (!result) {
+        if (!result && !failed_.load(std::memory_order_relaxed)) {
             io_error_ = result.error();
-            stopping_.store(true, std::memory_order_release);
+            failed_.store(true, std::memory_order_release);
+            driver_.fail_all(io_error_);
+            if (failure_fn_ != nullptr) failure_fn_(failure_context_);
+            timers_.fail_all(io_error_);
         }
         return result;
+    }
+
+    void check_injected_failure() noexcept {
+#if defined(MUXIO_TEST_FAULTS)
+        if (const int error = injected_error_.exchange(0, std::memory_order_acq_rel);
+            error != 0) {
+            (void)record_result(fail(error_code{error, std::generic_category()}));
+        }
+#endif
     }
 
     TimerShards timers_{};
@@ -330,9 +384,17 @@ private:
 #if defined(MUXIO_IO_COMMANDS)
     detail::MpscQueue<IoRegistration> io_commands_{};
 #endif
-    std::thread thread_{};
+    detail::NativeThread thread_{};
     std::atomic<bool> stopping_{false};
     error_code io_error_{};
+    std::atomic<bool> failed_{false};
+    FailureFn failure_fn_ = nullptr;
+    void* failure_context_ = nullptr;
+    std::mutex fault_mutex_{};
+    std::condition_variable fault_cv_{};
+#if defined(MUXIO_TEST_FAULTS)
+    std::atomic<int> injected_error_{0};
+#endif
 };
 
 } // namespace muxio

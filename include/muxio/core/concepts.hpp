@@ -381,6 +381,12 @@ concept RuntimeError = detail::ExpectedError<E> &&
                        std::move_constructible<E> &&
                        std::constructible_from<E, error_code>;
 
+/// A value crossing a fallible execution boundary. Existing expected values
+/// retain their error domain, which must also represent system failures.
+template <typename T>
+concept RuntimeResult = TaskValue<T> &&
+                        RuntimeError<typename detail::ResultTraits<T>::error_type>;
+
 /// The value produced by awaiting an awaitable. Used by the heterogeneous
 /// select combinator to describe each branch result.
 template <typename A>

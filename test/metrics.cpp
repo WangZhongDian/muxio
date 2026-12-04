@@ -23,9 +23,25 @@ namespace {
 mx::task<int> leaf(int value) { co_return value; }
 
 mx::task<mx::expected<int, mx::error_code>> workload() {
-    auto a = mx::spawn(leaf(1));
-    auto b = mx::spawn(leaf(2));
-    auto c = mx::spawn(leaf(3));
+    auto a_admission = mx::spawn(leaf(1));
+    if (!a_admission) co_return mx::fail(a_admission.error());
+    auto a = std::move(*a_admission);
+    auto b_admission = mx::spawn(leaf(2));
+    if (!b_admission) {
+        if (a.valid()) a.cancel();
+        if (a.valid()) (void)co_await a;
+        co_return mx::fail(b_admission.error());
+    }
+    auto b = std::move(*b_admission);
+    auto c_admission = mx::spawn(leaf(3));
+    if (!c_admission) {
+        if (a.valid()) a.cancel();
+        if (b.valid()) b.cancel();
+        if (a.valid()) (void)co_await a;
+        if (b.valid()) (void)co_await b;
+        co_return mx::fail(c_admission.error());
+    }
+    auto c = std::move(*c_admission);
     auto ra = co_await std::move(a);
     auto rb = co_await std::move(b);
     auto rc = co_await std::move(c);

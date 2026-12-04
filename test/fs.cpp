@@ -194,7 +194,9 @@ static mx::task<mx::expected<bool, mx::error_code>> cancelled_open_probe() {
     const int baseline = count_open_fds();
     REQUIRE(baseline >= 0);
 
-    auto opened = mx::spawn(fs::open(fifo, fs::OpenOptions{.read = true}));
+    auto opened_admission = mx::spawn(fs::open(fifo, fs::OpenOptions{.read = true}));
+    if (!opened_admission) co_return mx::fail(opened_admission.error());
+    auto opened = std::move(*opened_admission);
     auto ready = co_await mx::sleep_for(std::chrono::milliseconds{20});
     REQUIRE(ready.has_value());
     opened.cancel();

@@ -74,7 +74,7 @@ struct IoRegistration {
     /// second concurrent operation in the same direction.
     [[nodiscard]] IoArm arm(bool read, Waker waker) noexcept {
         lock();
-        if (closed.load(std::memory_order_acquire)) {
+        if (closed.load(std::memory_order_acquire) || submit_error) {
             unlock();
             return IoArm::closed;
         }
@@ -222,6 +222,9 @@ public:
 
     /// Register one descriptor for the whole socket lifetime.
     [[nodiscard]] auto add(IoRegistration* r, int fd) noexcept -> status<error_code> {
+        if (failed_) {
+            return fail(failure_);
+        }
         if (auto r_open = open(); !r_open) {
             return r_open;
         }
@@ -257,6 +260,23 @@ public:
         r->registered_next_ = nullptr;
     }
 
+    /// Reactor fault: preserve the first error and wake every registered
+    /// direction. Removal is reactor-exclusive, so queued worker removals cannot
+    /// reclaim a node until this traversal has retired it.
+    void fail_all(error_code error) noexcept {
+        if (failed_) {
+            return;
+        }
+        failure_ = error;
+        failed_ = true;
+        for (IoRegistration* r = registrations_; r != nullptr;) {
+            IoRegistration* next = r->registered_next_;
+            r->set_error(failure_);
+            r->notify_error();
+            r = next;
+        }
+    }
+
     /// Event-loop teardown: registered socket states remain valid objects, but
     /// they must not touch the destroyed driver when their descriptor closes.
     void detach_all() noexcept {
@@ -273,6 +293,9 @@ public:
     }
 
     [[nodiscard]] auto wait(int timeout_ms) noexcept -> status<error_code> {
+        if (failed_) {
+            return fail(failure_);
+        }
         if (fd_ < 0) {
             if (timeout_ms > 0) {
                 timespec req{timeout_ms / 1000, (timeout_ms % 1000) * 1'000'000L};
@@ -309,6 +332,8 @@ private:
     int fd_ = -1;
     int wake_fd_ = -1;
     IoRegistration* registrations_ = nullptr;
+    error_code failure_{};
+    bool failed_ = false;
     epoll_event events_[max_events]{};
 };
 

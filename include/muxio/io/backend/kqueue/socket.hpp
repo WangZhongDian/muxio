@@ -29,7 +29,10 @@ public:
     ~SocketState() override { close(); }
 
     [[nodiscard]] status<error_code> ensure_registered(EventLoop& loop) noexcept {
-        if (registration.registered.load(std::memory_order_acquire)) {
+        if (auto error = loop.io_error(); error) return fail(error);
+        if (auto error = registration.error(); error) return fail(error);
+        if (registration.registered.load(std::memory_order_acquire) ||
+            !registration.command_done_.load(std::memory_order_acquire)) {
             return {};
         }
         std::lock_guard lock{setup_mutex_};
@@ -43,7 +46,8 @@ public:
         } else if (events_ != &loop) {
             return fail(std::errc::operation_not_permitted);
         }
-        if (registration.registered.load(std::memory_order_acquire)) {
+        if (registration.registered.load(std::memory_order_acquire) ||
+            !registration.command_done_.load(std::memory_order_acquire)) {
             return {};
         }
         auto added = loop.register_io(&registration, native);
@@ -61,7 +65,8 @@ public:
         }
         registration.notify_closed();
         if (events_ != nullptr &&
-            registration.registered.load(std::memory_order_acquire)) {
+            (registration.registered.load(std::memory_order_acquire) ||
+             !registration.command_done_.load(std::memory_order_acquire))) {
             events_->remove_io(&registration);
         }
         fd.store(pal::invalid_socket, std::memory_order_release);
@@ -151,6 +156,7 @@ public:
         }
         if (auto registered = state->ensure_registered(runtime_->events()); !registered) {
             result_ = fail(registered.error());
+            completed_ = true;
             return false;
         }
         const pal::NativeSocket native = state->fd.load(std::memory_order_acquire);

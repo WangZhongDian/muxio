@@ -35,11 +35,23 @@ mx::task<mx::expected<int, mx::error_code>> make_config() {
 mx::task<mx::status<mx::error_code>> demo() {
     mx::sync::OnceFlag once;
     int value = 0;
-    auto first = mx::spawn(initialize(once, value));
-    auto second = mx::spawn(initialize(once, value));
+    auto first_submission = mx::spawn(initialize(once, value));
+    if (!first_submission) {
+        co_return mx::fail(first_submission.error());
+    }
+    auto first = std::move(*first_submission);
+    auto second_submission = mx::spawn(initialize(once, value));
+    if (!second_submission) {
+        first.cancel();
+        (void)co_await std::move(first);
+        co_return mx::fail(second_submission.error());
+    }
+    auto second = std::move(*second_submission);
 
     auto first_result = co_await std::move(first);
     if (!first_result) {
+        second.cancel();
+        (void)co_await std::move(second);
         co_return mx::fail(std::move(first_result).error());
     }
     auto second_result = co_await std::move(second);

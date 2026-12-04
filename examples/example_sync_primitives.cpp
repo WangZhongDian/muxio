@@ -79,10 +79,22 @@ mx::task<mx::status<mx::error_code>> wait_for_event(mx::sync::Event& event) {
 mx::task<mx::status<mx::error_code>> demo() {
     mx::sync::Mutex mutex;
     int value = 0;
-    auto first = mx::spawn(mutex_worker(mutex, value));
-    auto second = mx::spawn(mutex_worker(mutex, value));
+    auto first_submission = mx::spawn(mutex_worker(mutex, value));
+    if (!first_submission) {
+        co_return mx::fail(first_submission.error());
+    }
+    auto first = std::move(*first_submission);
+    auto second_submission = mx::spawn(mutex_worker(mutex, value));
+    if (!second_submission) {
+        first.cancel();
+        (void)co_await std::move(first);
+        co_return mx::fail(second_submission.error());
+    }
+    auto second = std::move(*second_submission);
     auto first_result = co_await std::move(first);
     if (!first_result) {
+        second.cancel();
+        (void)co_await std::move(second);
         co_return mx::fail(std::move(first_result).error());
     }
     auto second_result = co_await std::move(second);
@@ -94,15 +106,39 @@ mx::task<mx::status<mx::error_code>> demo() {
     mx::sync::Semaphore semaphore{2};
     int active = 0;
     int maximum = 0;
-    auto a = mx::spawn(semaphore_worker(semaphore, active, maximum));
-    auto b = mx::spawn(semaphore_worker(semaphore, active, maximum));
-    auto c = mx::spawn(semaphore_worker(semaphore, active, maximum));
+    auto a_submission = mx::spawn(semaphore_worker(semaphore, active, maximum));
+    if (!a_submission) {
+        co_return mx::fail(a_submission.error());
+    }
+    auto a = std::move(*a_submission);
+    auto b_submission = mx::spawn(semaphore_worker(semaphore, active, maximum));
+    if (!b_submission) {
+        a.cancel();
+        (void)co_await std::move(a);
+        co_return mx::fail(b_submission.error());
+    }
+    auto b = std::move(*b_submission);
+    auto c_submission = mx::spawn(semaphore_worker(semaphore, active, maximum));
+    if (!c_submission) {
+        a.cancel();
+        b.cancel();
+        (void)co_await std::move(a);
+        (void)co_await std::move(b);
+        co_return mx::fail(c_submission.error());
+    }
+    auto c = std::move(*c_submission);
     auto a_result = co_await std::move(a);
     if (!a_result) {
+        b.cancel();
+        c.cancel();
+        (void)co_await std::move(b);
+        (void)co_await std::move(c);
         co_return mx::fail(std::move(a_result).error());
     }
     auto b_result = co_await std::move(b);
     if (!b_result) {
+        c.cancel();
+        (void)co_await std::move(c);
         co_return mx::fail(std::move(b_result).error());
     }
     auto c_result = co_await std::move(c);
@@ -115,15 +151,39 @@ mx::task<mx::status<mx::error_code>> demo() {
     int readers = 0;
     int maximum_readers = 0;
     bool exclusive = false;
-    auto read_a = mx::spawn(reader(lock, readers, maximum_readers));
-    auto read_b = mx::spawn(reader(lock, readers, maximum_readers));
-    auto write = mx::spawn(writer(lock, readers, exclusive));
+    auto read_a_submission = mx::spawn(reader(lock, readers, maximum_readers));
+    if (!read_a_submission) {
+        co_return mx::fail(read_a_submission.error());
+    }
+    auto read_a = std::move(*read_a_submission);
+    auto read_b_submission = mx::spawn(reader(lock, readers, maximum_readers));
+    if (!read_b_submission) {
+        read_a.cancel();
+        (void)co_await std::move(read_a);
+        co_return mx::fail(read_b_submission.error());
+    }
+    auto read_b = std::move(*read_b_submission);
+    auto write_submission = mx::spawn(writer(lock, readers, exclusive));
+    if (!write_submission) {
+        read_a.cancel();
+        read_b.cancel();
+        (void)co_await std::move(read_a);
+        (void)co_await std::move(read_b);
+        co_return mx::fail(write_submission.error());
+    }
+    auto write = std::move(*write_submission);
     auto read_a_result = co_await std::move(read_a);
     if (!read_a_result) {
+        read_b.cancel();
+        write.cancel();
+        (void)co_await std::move(read_b);
+        (void)co_await std::move(write);
         co_return mx::fail(std::move(read_a_result).error());
     }
     auto read_b_result = co_await std::move(read_b);
     if (!read_b_result) {
+        write.cancel();
+        (void)co_await std::move(write);
         co_return mx::fail(std::move(read_b_result).error());
     }
     auto write_result = co_await std::move(write);
@@ -134,9 +194,15 @@ mx::task<mx::status<mx::error_code>> demo() {
                 exclusive ? "yes" : "no");
 
     mx::sync::Event event;
-    auto waiter = mx::spawn(wait_for_event(event));
+    auto waiter_submission = mx::spawn(wait_for_event(event));
+    if (!waiter_submission) {
+        co_return mx::fail(waiter_submission.error());
+    }
+    auto waiter = std::move(*waiter_submission);
     auto slept = co_await mx::sleep_for(1ms);
     if (!slept) {
+        waiter.cancel();
+        (void)co_await std::move(waiter);
         co_return mx::fail(std::move(slept).error());
     }
     event.set();

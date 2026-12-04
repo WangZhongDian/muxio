@@ -31,7 +31,17 @@ mx::task<mx::status<mx::error_code>> spawn_join_wave_driver(std::size_t count,
     handles.reserve(count);
 
     for (std::size_t i = 0; i < count; ++i) {
-        handles.push_back(mx::spawn(trivial_child(i)));
+        auto submitted = mx::spawn(trivial_child(i));
+        if (!submitted) {
+            for (auto& child : handles) {
+                child.cancel();
+            }
+            for (auto& child : handles) {
+                (void)co_await std::move(child);
+            }
+            co_return mx::fail(submitted.error());
+        }
+        handles.push_back(std::move(*submitted));
     }
 
     std::uint64_t sum = 0;
@@ -79,7 +89,10 @@ mx::task<mx::status<mx::error_code>> detached_worker(std::atomic<std::size_t>& c
 mx::task<mx::status<mx::error_code>> detached_storm_driver(std::size_t count,
                                                            std::atomic<std::size_t>& completed) {
     for (std::size_t i = 0; i < count; ++i) {
-        mx::detach(detached_worker(completed));
+        auto detached = mx::detach(detached_worker(completed));
+        if (!detached) {
+            co_return mx::fail(detached.error());
+        }
     }
     co_return mx::status<mx::error_code>{};
 }
@@ -121,8 +134,17 @@ mx::task<mx::status<mx::error_code>> yield_storm_driver(std::size_t coros,
     std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
     handles.reserve(coros);
     for (std::size_t i = 0; i < coros; ++i) {
-        handles.push_back(
-            mx::spawn(yield_storm_worker(yields_per_coro, total_yields)));
+        auto submitted = mx::spawn(yield_storm_worker(yields_per_coro, total_yields));
+        if (!submitted) {
+            for (auto& child : handles) {
+                child.cancel();
+            }
+            for (auto& child : handles) {
+                (void)co_await std::move(child);
+            }
+            co_return mx::fail(submitted.error());
+        }
+        handles.push_back(std::move(*submitted));
     }
     for (std::size_t i = 0; i < coros; ++i) {
         auto r = co_await std::move(handles[i]);
@@ -175,7 +197,7 @@ bool run_deep_chain_bench() {
     const auto t0 = Clock::now();
     for (std::size_t r = 0; r < rounds; ++r) {
         auto res = runtime.block_on(deep_symmetric_chain(depth));
-        if (res != depth) {
+        if (!res || *res != depth) {
             std::printf("  [FAIL] deep symmetric transfer chain failed\n");
             return false;
         }
@@ -209,6 +231,7 @@ bool run_foreign_injection_bench(const char* label,
     const std::size_t total_tasks = producer_threads * tasks_per_thread;
     std::atomic<std::size_t> completed{0};
     std::atomic<bool> start_flag{false};
+    std::atomic<bool> submission_failed{false};
     mx::sync::Event done_event;
     mx::RuntimeHandle handle = runtime.handle();
 
@@ -225,7 +248,9 @@ bool run_foreign_injection_bench(const char* label,
                     auto submitted = handle.spawn_detached(
                         foreign_submitted_task(completed, total_tasks, done_event));
                     if (!submitted) {
-                        std::abort();
+                        submission_failed.store(true, std::memory_order_release);
+                        done_event.set();
+                        return;
                     }
                 }
             });
@@ -234,6 +259,9 @@ bool run_foreign_injection_bench(const char* label,
         auto waited = co_await done_event.wait();
         if (!waited) {
             co_return mx::fail(std::move(waited).error());
+        }
+        if (submission_failed.load(std::memory_order_acquire)) {
+            co_return mx::fail(std::errc::operation_canceled);
         }
         co_return mx::status<mx::error_code>{};
     };

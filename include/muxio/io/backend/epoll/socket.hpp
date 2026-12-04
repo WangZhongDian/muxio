@@ -29,6 +29,8 @@ public:
     ~SocketState() override { close(); }
 
     [[nodiscard]] status<error_code> ensure_registered(EventLoop& loop) noexcept {
+        if (auto error = loop.io_error(); error) return fail(error);
+        if (auto error = registration.error(); error) return fail(error);
         if (registration.registered.load(std::memory_order_acquire)) {
             return {};
         }
@@ -156,6 +158,7 @@ public:
         }
         if (auto registered = state->ensure_registered(runtime_->events()); !registered) {
             result_ = fail(registered.error());
+            completed_ = true;
             return false;
         }
         const pal::NativeSocket native = state->fd.load(std::memory_order_acquire);

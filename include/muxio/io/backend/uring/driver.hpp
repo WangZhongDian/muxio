@@ -16,9 +16,8 @@
 
 namespace muxio::io::uring {
 
-/// Completion backend driver. A single reactor consumes CQEs; submissions are
-/// serialized with a spinlock because SQEs come from every scheduler worker.
-/// The lock covers SQE publication and `io_uring_enter`, never a poll or wake.
+/// A single reactor consumes CQEs. The submission lock also protects the
+/// intrusive active list and serializes poisoning against all admissions.
 class UringDriver {
 public:
     UringDriver() noexcept = default;
@@ -27,11 +26,19 @@ public:
     ~UringDriver() { detach_all(); }
 
     [[nodiscard]] auto open() noexcept -> status<error_code> {
-        if (ring_.valid()) {
-            return {};
+        lock();
+        if (failure_) {
+            const auto error = failure_;
+            unlock();
+            return fail(error);
         }
-        stopped_.store(false, std::memory_order_release);
-        return ring_.open();
+        auto result = ring_.open();
+        if (result) {
+            stop_locked_ = false;
+            stopped_.store(false, std::memory_order_release);
+        }
+        unlock();
+        return result;
     }
 
     [[nodiscard]] bool valid() const noexcept { return ring_.valid(); }
@@ -39,24 +46,38 @@ public:
         return stopped_.load(std::memory_order_acquire);
     }
 
+    /// Also used before synchronous socket probes: cancellation shields must
+    /// not allow new operations to bypass a failed reactor's admission gate.
+    [[nodiscard]] auto admission() noexcept -> status<error_code> {
+        lock();
+        const auto error = admission_error_locked();
+        unlock();
+        return error ? status<error_code>{fail(error)} : status<error_code>{};
+    }
+
     void notify() noexcept { ring_.notify(); }
 
     [[nodiscard]] auto wait(int timeout_ms) noexcept -> status<error_code> {
-        if (stopped_.load(std::memory_order_acquire)) {
+        if (stopped()) {
             return fail(std::errc::operation_canceled);
         }
-        auto deliver = [this](std::uint64_t user_data, int result) noexcept {
-            complete(user_data, result);
-        };
-        auto result = ring_.wait(timeout_ms, deliver);
-        if (!result && !ring_.valid()) {
-            stopped_.store(true, std::memory_order_release);
+        while (cq_lock_.test_and_set(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        auto result = ring_.wait(timeout_ms, [this](std::uint64_t data, int value) noexcept {
+            complete(data, value);
+        });
+        cq_lock_.clear(std::memory_order_release);
+        if (!result) {
+            lock();
+            if (active_ != nullptr) {
+                muxio::detail::fatal("io_uring transport failed with unretired request buffers");
+            }
+            unlock();
         }
         return result;
     }
 
-    /// Submit one prepared SQE. The caller has already stored its waker in the
-    /// request; `done` is cleared here so a previous generation cannot leak.
     template <typename Prepare>
         requires std::invocable<Prepare&, io_uring_sqe&>
     [[nodiscard]] auto submit(Request* request, Prepare&& prepare) noexcept
@@ -69,104 +90,133 @@ public:
         return batch.commit();
     }
 
-    /// Queue multiple requests and enter the kernel once. This is the batching
-    /// path used when one logical step owns several operations.
+    /// Batch holds the submission lock through SQE publication and enter.
     class Batch {
     public:
         explicit Batch(UringDriver& driver) noexcept : driver_(&driver) {
             driver_->lock();
-            if (driver_->stopped_.load(std::memory_order_acquire)) {
-                failed_ = true;
-            }
+            error_ = driver_->admission_error_locked();
         }
-
         Batch(const Batch&) = delete;
         Batch& operator=(const Batch&) = delete;
-
         ~Batch() {
             if (!committed_) {
                 (void)commit();
             }
         }
 
+        /// Preflight an indivisible group before publishing its first SQE.
+        [[nodiscard]] auto reserve(unsigned count) noexcept -> status<error_code> {
+            if (error_) {
+                return fail(error_);
+            }
+            if (driver_ == nullptr) {
+                return fail(std::errc::invalid_argument);
+            }
+            if (driver_->ring_.available_sqes() < count) {
+                if (auto flushed = driver_->flush_locked(); !flushed) {
+                    return flushed;
+                }
+                if (driver_->ring_.available_sqes() < count) {
+                    return fail(std::errc::resource_unavailable_try_again);
+                }
+            }
+            return {};
+        }
+
         template <typename Prepare>
             requires std::invocable<Prepare&, io_uring_sqe&>
         [[nodiscard]] auto add(Request* request, Prepare&& prepare) noexcept
             -> status<error_code> {
-            if (failed_ || driver_ == nullptr) {
-                return fail(std::errc::bad_file_descriptor);
+            if (error_) {
+                return fail(error_);
             }
-            if (request == nullptr) {
+            if (driver_ == nullptr || request == nullptr) {
                 return fail(std::errc::invalid_argument);
             }
+            if (request->active) {
+                muxio::detail::fatal("io_uring request submitted twice before retirement");
+            }
             auto* sqe = driver_->next_sqe_locked();
+            // A backpressure retry may release the lock to retire CQEs. The
+            // driver could have been poisoned in that interval.
+            if (const auto error = driver_->admission_error_locked(); error) {
+                return fail(error);
+            }
             if (sqe == nullptr) {
-                auto flushed = driver_->flush_locked();
-                if (!flushed) {
-                    failed_ = true;
-                    return flushed;
-                }
-                sqe = driver_->next_sqe_locked();
-                if (sqe == nullptr) {
-                    return fail(std::errc::resource_unavailable_try_again);
-                }
+                return fail(std::errc::resource_unavailable_try_again);
             }
             request->done.store(false, std::memory_order_relaxed);
             request->result = -EINPROGRESS;
             prepare(*sqe);
             sqe->user_data = reinterpret_cast<std::uint64_t>(request);
+            driver_->link_locked(request);
             driver_->ring_.commit_sqe();
-            ++pending_;
             return {};
         }
 
         [[nodiscard]] auto commit() noexcept -> status<error_code> {
             if (committed_) {
-                return {};
+                return error_ ? status<error_code>{fail(error_)} : status<error_code>{};
             }
             committed_ = true;
-            if (driver_ == nullptr) {
-                return {};
-            }
-            status<error_code> result{};
-            if (!failed_) {
-                result = driver_->flush_locked();
-            }
+            auto result = error_ ? status<error_code>{fail(error_)}
+                                 : driver_->flush_locked();
             driver_->unlock();
             driver_ = nullptr;
-            return failed_ ? status<error_code>{fail(std::errc::bad_file_descriptor)}
-                           : result;
+            return result;
         }
 
     private:
         UringDriver* driver_ = nullptr;
-        unsigned pending_ = 0;
+        error_code error_{};
         bool committed_ = false;
-        bool failed_ = false;
     };
 
-    /// Cancel one in-flight request. The cancellation CQE carries user_data 0
-    /// and is ignored by the reaper; the target request still completes with
-    /// -ECANCELED (or its real result when the race was already won).
+    /// Cancellation remains permitted after poison. Only the target CQE is a
+    /// retirement fence; the cancel CQE uses user_data 0 and is ignored.
     [[nodiscard]] auto cancel(Request* request) noexcept -> status<error_code> {
-        return submit_raw([request](io_uring_sqe& sqe) noexcept {
-            sqe.opcode = IORING_OP_ASYNC_CANCEL;
-            sqe.addr = reinterpret_cast<std::uint64_t>(request);
-            sqe.cancel_flags = IORING_ASYNC_CANCEL_USERDATA;
-        });
+        if (request == nullptr) {
+            return fail(std::errc::invalid_argument);
+        }
+        lock();
+        while (request->active && !request->cancel_queued) {
+            if (queue_cancel_locked(request)) {
+                (void)flush_locked();
+            } else {
+                (void)flush_locked();
+                progress_locked();
+            }
+        }
+        unlock();
+        return {};
     }
 
-    /// Link a request with `IORING_OP_LINK_TIMEOUT`. The timeout node reports
-    /// `-ETIME`; the linked request reports `-ECANCELED` when it fires. Storage
-    /// for `timeout` must outlive both completions (it normally lives in the
-    /// awaiting frame).
+    /// Poison is immutable. Keep the ring and reactor alive to retire the real
+    /// CQEs, including operations belonging to cancellation-shielded tasks.
+    void fail_all(error_code error) noexcept {
+        lock();
+        if (!failure_) {
+            failure_ = error ? error : std::make_error_code(std::errc::io_error);
+            cancel_all_locked();
+        }
+        unlock();
+        notify();
+    }
+
     template <typename Prepare>
         requires std::invocable<Prepare&, io_uring_sqe&>
     [[nodiscard]] auto submit_with_timeout(Request* request, Request* timer,
                                            __kernel_timespec* timeout,
                                            Prepare&& prepare) noexcept
         -> status<error_code> {
+        if (request == nullptr || timer == nullptr || timeout == nullptr || request == timer) {
+            return fail(std::errc::invalid_argument);
+        }
         Batch batch{*this};
+        if (auto reserved = batch.reserve(2); !reserved) {
+            return reserved;
+        }
         auto added = batch.add(request, [&](io_uring_sqe& sqe) {
             prepare(sqe);
             sqe.flags |= IOSQE_IO_LINK;
@@ -180,31 +230,35 @@ public:
             sqe.len = 1;
         });
         if (!timed) {
-            return timed;
+            // reserve(2) held the only producer lock, so SQ exhaustion cannot
+            // occur here. Do not release a partially published linked group.
+            muxio::detail::fatal("io_uring lost reserved linked-timeout SQE capacity");
         }
         return batch.commit();
     }
 
-    /// NOP batch used by the backend self-test. Each request completes with 0.
     [[nodiscard]] auto submit_nop(Request* request) noexcept -> status<error_code> {
         return submit(request, [](io_uring_sqe& sqe) noexcept {
             sqe.opcode = IORING_OP_NOP;
         });
     }
 
-    /// Event-loop teardown. Closing the ring waits for every in-flight request,
-    /// so buffers owned by frames that are about to be destroyed stay valid
-    /// until this call returns. The stopped flag lets cancellation waiters
-    /// leave without a completion that will never be reaped.
+    /// Called after the normal reactor has joined. Never substitute close() or
+    /// a stopped flag for CQE retirement: the kernel may still own frame buffers.
     void detach_all() noexcept {
         lock();
-        if (!stop_locked_) {
-            stop_locked_ = true;
-            // close() waits for every in-flight request before returning, so
-            // cancellation waiters must observe `stopped` only afterwards.
-            ring_.close();
-            stopped_.store(true, std::memory_order_release);
+        stop_locked_ = true;
+        cancel_all_locked();
+        while (active_ != nullptr) {
+            unlock();
+            const auto result = wait(-1);
+            lock();
+            if (!result && active_ != nullptr) {
+                muxio::detail::fatal("io_uring teardown cannot retire request buffers");
+            }
         }
+        ring_.close();
+        stopped_.store(true, std::memory_order_release);
         unlock();
     }
 
@@ -214,54 +268,109 @@ private:
             std::this_thread::yield();
         }
     }
-
     void unlock() noexcept { lock_.clear(std::memory_order_release); }
 
-    [[nodiscard]] auto next_sqe_locked() noexcept -> io_uring_sqe* {
-        if (stopped_.load(std::memory_order_acquire)) {
-            return nullptr;
+    [[nodiscard]] auto admission_error_locked() const noexcept -> error_code {
+        if (failure_) {
+            return failure_;
         }
-        return ring_.next_sqe();
+        if (stop_locked_ || stopped() || !ring_.valid()) {
+            return std::make_error_code(std::errc::bad_file_descriptor);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto next_sqe_locked() noexcept -> io_uring_sqe* {
+        auto* sqe = ring_.next_sqe();
+        if (sqe == nullptr) {
+            (void)flush_locked();
+            sqe = ring_.next_sqe();
+        }
+        return sqe;
+    }
+
+    /// Backpressure needs CQ progress even when the caller IS the reactor or
+    /// Local's only worker. Drop the producer lock, then try to become the CQ
+    /// consumer. A blocked reactor is notified first; never wait for its CQ lock
+    /// while holding the producer lock that its completion callback needs.
+    void progress_locked() noexcept {
+        unlock();
+        notify();
+        if (!cq_lock_.test_and_set(std::memory_order_acquire)) {
+            (void)ring_.drain([this](std::uint64_t data, int value) noexcept {
+                complete(data, value);
+            });
+            cq_lock_.clear(std::memory_order_release);
+        }
+        std::this_thread::yield();
+        lock();
     }
 
     [[nodiscard]] auto flush_locked() noexcept -> status<error_code> {
-        auto result = ring_.flush();
-        if (!result) {
-            // A submission failure leaves SQE ownership ambiguous; retire the
-            // ring so no queued request can complete into a freed frame.
-            ring_.close();
-            stopped_.store(true, std::memory_order_release);
+        for (;;) {
+            auto result = ring_.flush();
+            if (result) {
+                return result;
+            }
+            if (result.error().value() == EAGAIN || result.error().value() == EBUSY) {
+                progress_locked();
+                continue;
+            }
+            if (active_ != nullptr) {
+                // A non-retryable failed enter leaves ownership ambiguous.
+                // close() cannot fence kernel access to accepted frame buffers.
+                muxio::detail::fatal("io_uring submission failed with unretired request buffers");
+            }
+            return result;
         }
-        return result;
     }
 
-    template <typename Prepare>
-        requires std::invocable<Prepare&, io_uring_sqe&>
-    [[nodiscard]] auto submit_raw(Prepare&& prepare) noexcept -> status<error_code> {
-        lock();
-        if (stopped_.load(std::memory_order_acquire)) {
-            unlock();
-            return fail(std::errc::bad_file_descriptor);
-        }
+    /// Does not unlock or flush: callers must discard raw list pointers before
+    /// making CQ progress, since retirement may release their frames.
+    [[nodiscard]] bool queue_cancel_locked(Request* request) noexcept {
         auto* sqe = ring_.next_sqe();
         if (sqe == nullptr) {
-            auto flushed = flush_locked();
-            if (!flushed) {
-                unlock();
-                return flushed;
-            }
-            sqe = ring_.next_sqe();
-            if (sqe == nullptr) {
-                unlock();
-                return fail(std::errc::resource_unavailable_try_again);
-            }
+            return false;
         }
-        prepare(*sqe);
+        sqe->opcode = IORING_OP_ASYNC_CANCEL;
+        sqe->addr = reinterpret_cast<std::uint64_t>(request);
+        sqe->cancel_flags = IORING_ASYNC_CANCEL_USERDATA;
         sqe->user_data = 0;
         ring_.commit_sqe();
-        auto result = flush_locked();
-        unlock();
-        return result;
+        request->cancel_queued = true;
+        return true;
+    }
+
+    void cancel_all_locked() noexcept {
+        for (;;) {
+            bool complete = true;
+            for (auto* request = active_; request != nullptr; request = request->next) {
+                if (!request->cancel_queued) {
+                    if (!queue_cancel_locked(request)) {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            // No node pointer survives this potentially unlocked retry. Start
+            // from the live list again if the SQ could not hold all cancels.
+            (void)flush_locked();
+            if (complete) {
+                return;
+            }
+            progress_locked();
+        }
+    }
+
+    void link_locked(Request* request) noexcept {
+        request->previous = nullptr;
+        request->next = active_;
+        if (active_ != nullptr) {
+            active_->previous = request;
+        }
+        active_ = request;
+        request->active = true;
+        request->cancel_queued = false;
     }
 
     void complete(std::uint64_t user_data, int result) noexcept {
@@ -269,15 +378,38 @@ private:
             return;
         }
         auto* request = reinterpret_cast<Request*>(user_data);
+        lock();
+        if (!request->active) {
+            muxio::detail::fatal("io_uring completed an inactive request");
+        }
+        if (request->previous != nullptr) {
+            request->previous->next = request->next;
+        } else {
+            active_ = request->next;
+        }
+        if (request->next != nullptr) {
+            request->next->previous = request->previous;
+        }
+        request->previous = nullptr;
+        request->next = nullptr;
+        request->active = false;
         Waker waker = std::exchange(request->waker, Waker{});
         request->result = result;
-        request->done.store(true, std::memory_order_release);
+        unlock();
+        // A copied waker does not retain TaskControl. Cancellation may already
+        // have resumed the task, so done must fence this final wake as well as
+        // kernel retirement before a waiter can release its frame/control.
         waker.wake();
+        request->done.store(true, std::memory_order_release);
+        // No frame access after publishing done.
     }
 
     Ring ring_{};
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+    std::atomic_flag cq_lock_ = ATOMIC_FLAG_INIT;
     std::atomic<bool> stopped_{false};
+    Request* active_ = nullptr;
+    error_code failure_{};
     bool stop_locked_ = false;
 };
 

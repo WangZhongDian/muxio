@@ -13,8 +13,8 @@ if (!checksum) co_return muxio::fail(checksum.error());
 
 - 工厂直接返回 `BlockingJoinHandle<R>`。
 - `co_await` 句柄得到一层结果：普通值 → `expected<R, error_code>`。
-- 可调用对象返回 `expected<U, E>` 时保留该错误域；返回 `void` 时结果是 `status<error_code>`。
-- 不在活动运行时中提交属于契约误用，会直接终止。
+- 可调用对象返回 `expected<U, E>` 时保留该错误域，且 `E` 必须能由 `error_code` 构造；返回 `void` 时结果是 `status<error_code>`。
+- 提交失败（包括没有活动运行时、原生池线程启动失败）存入 handle，在 await 时通过同一层结果报告，不会因提交失败而终止。
 
 ## 配置
 

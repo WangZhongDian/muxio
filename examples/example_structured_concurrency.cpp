@@ -90,9 +90,15 @@ mx::task<mx::status<mx::error_code>> demo() {
 
     std::printf("cancellation token\n");
     mx::sync::CancellationSource shutdown;
-    auto waiter = mx::spawn(token_waiter(shutdown.token()));
+    auto waiter_submission = mx::spawn(token_waiter(shutdown.token()));
+    if (!waiter_submission) {
+        co_return mx::fail(waiter_submission.error());
+    }
+    auto waiter = std::move(*waiter_submission);
     auto started = co_await mx::sleep_for(ms(5));
     if (!started) {
+        waiter.cancel();
+        (void)co_await std::move(waiter);
         co_return mx::fail(started.error());
     }
     shutdown.cancel();

@@ -223,7 +223,17 @@ mx::task<mx::status<mx::error_code>> pool_reuse_wave(
     std::vector<mx::JoinHandle<mx::status<mx::error_code>>>& handles,
     std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
-        handles.push_back(mx::spawn(minimal_status_coro()));
+        auto submitted = mx::spawn(minimal_status_coro());
+        if (!submitted) {
+            for (auto& child : handles) {
+                child.cancel();
+            }
+            for (auto& child : handles) {
+                (void)co_await std::move(child);
+            }
+            co_return mx::fail(submitted.error());
+        }
+        handles.push_back(std::move(*submitted));
     }
     for (auto& handle : handles) {
         auto joined = co_await std::move(handle);
@@ -402,7 +412,17 @@ mx::task<mx::status<mx::error_code>> run_spawned_event_wave(
     const auto t0 = Clock::now();
 
     for (std::size_t i = 0; i < count; ++i) {
-        handles.push_back(mx::spawn(event_waiter_coro(gate, completed)));
+        auto submitted = mx::spawn(event_waiter_coro(gate, completed));
+        if (!submitted) {
+            for (auto& child : handles) {
+                child.cancel();
+            }
+            for (auto& child : handles) {
+                (void)co_await std::move(child);
+            }
+            co_return mx::fail(submitted.error());
+        }
+        handles.push_back(std::move(*submitted));
     }
 
     // Yield once so every spawned coroutine runs to its suspension point on `gate.wait()`.
@@ -508,8 +528,12 @@ bool report_10k_concurrent_active() {
             before = snapshot_heap();
             const auto t0 = Clock::now();
             for (std::size_t i = 0; i < N; ++i) {
-                mx::detach(
+                auto detached = mx::detach(
                     detached_event_waiter_coro(gate, suspended, all_suspended, N, completed));
+                if (!detached) {
+                    gate.set();
+                    co_return mx::fail(detached.error());
+                }
             }
             auto waited = co_await all_suspended.wait();
             if (!waited) {
@@ -574,7 +598,17 @@ bool report_10k_concurrent_active() {
         auto driver = [&]() -> mx::task<mx::status<mx::error_code>> {
             before = snapshot_heap();
             for (std::size_t i = 0; i < N; ++i) {
-                handles.push_back(mx::spawn(timer_sleeper_coro(2ms, completed)));
+                auto submitted = mx::spawn(timer_sleeper_coro(2ms, completed));
+                if (!submitted) {
+                    for (auto& child : handles) {
+                        child.cancel();
+                    }
+                    for (auto& child : handles) {
+                        (void)co_await std::move(child);
+                    }
+                    co_return mx::fail(submitted.error());
+                }
+                handles.push_back(std::move(*submitted));
             }
             // Yield once so all 10,000 tasks arm their SleepAwaitable in TimerQueue.
             auto y = co_await mx::yield_now();
@@ -634,7 +668,17 @@ bool report_10k_concurrent_active() {
 
             before = snapshot_heap();
             for (std::size_t i = 0; i < N; ++i) {
-                handles.push_back(mx::spawn(mutex_waiter_coro(mtx, counter)));
+                auto submitted = mx::spawn(mutex_waiter_coro(mtx, counter));
+                if (!submitted) {
+                    for (auto& child : handles) {
+                        child.cancel();
+                    }
+                    for (auto& child : handles) {
+                        (void)co_await std::move(child);
+                    }
+                    co_return mx::fail(submitted.error());
+                }
+                handles.push_back(std::move(*submitted));
             }
             auto y = co_await mx::yield_now();
             if (!y) {

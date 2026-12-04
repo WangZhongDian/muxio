@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <muxio/core/config.hpp>
+#include <muxio/core/error.hpp>
 #include <muxio/core/waker.hpp>
 
 namespace muxio {
@@ -23,6 +24,7 @@ struct TimerEntry {
     std::uint64_t deadline_ns = 0;
     std::size_t index = npos;
     Waker waker{};
+    error_code error{};
     /// True between detaching the node from the heap and the completion of
     /// waker.wake(). Guarded by the owning shard mutex; remove() waits on it so
     /// a cancelled awaiter cannot reclaim the callback's context mid-wake.
@@ -130,6 +132,8 @@ public:
     void push(TimerEntry* e) noexcept {
         const std::size_t index = shard_for(e);
         std::lock_guard lock{shards_[index].mutex};
+        e->error = shards_[index].error;
+        if (e->error) e->deadline_ns = 0;
         shards_[index].queue.push(e);
     }
 
@@ -193,11 +197,41 @@ public:
         }
     }
 
+    /// Poison admission and retire existing timers through their ordinary
+    /// callback fence. The callback can distinguish service failure from expiry.
+    void fail_all(error_code error) noexcept {
+        for (auto& shard : shards_) {
+            std::lock_guard lock{shard.mutex};
+            shard.error = error;
+        }
+        for (auto& shard : shards_) {
+            for (;;) {
+                TimerEntry* entry;
+                {
+                    std::lock_guard lock{shard.mutex};
+                    entry = shard.queue.pop_expired(UINT64_MAX);
+                    if (entry != nullptr) {
+                        entry->error = error;
+                        entry->firing = true;
+                    }
+                }
+                if (entry == nullptr) break;
+                entry->waker.wake();
+                {
+                    std::lock_guard lock{shard.mutex};
+                    entry->firing = false;
+                }
+                shard.retired.notify_all();
+            }
+        }
+    }
+
 private:
     struct Shard {
         mutable std::mutex mutex;
         std::condition_variable retired;
         TimerQueue queue;
+        error_code error{};
     };
 
     [[nodiscard]] static std::size_t shard_for(const TimerEntry* e) noexcept {

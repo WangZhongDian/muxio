@@ -41,10 +41,16 @@ mx::task<mx::expected<int, mx::error_code>> slow_task() {
 
 mx::task<mx::status<mx::error_code>> demo() {
     CancellationState state;
-    auto child = mx::spawn(cancellable_task(state));
+    auto child_submission = mx::spawn(cancellable_task(state));
+    if (!child_submission) {
+        co_return mx::fail(child_submission.error());
+    }
+    auto child = std::move(*child_submission);
     while (!state.started.load(std::memory_order_acquire)) {
         auto yielded = co_await mx::yield_now();
         if (!yielded) {
+            child.cancel();
+            (void)co_await std::move(child);
             co_return mx::fail(std::move(yielded).error());
         }
     }

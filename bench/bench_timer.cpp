@@ -45,7 +45,17 @@ bool run_concurrent_timer_burst(const char* label,
             // Scramble deadlines with a multiplicative hash when staggered.
             const std::uint64_t bucket_us =
                 staggered ? (200ULL + ((i * 2654435761ULL) % 2800ULL)) : 1000ULL;
-            handles.push_back(mx::spawn(sleep_task(std::chrono::microseconds{bucket_us}, fired)));
+            auto submitted = mx::spawn(sleep_task(std::chrono::microseconds{bucket_us}, fired));
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
 
         for (std::size_t i = 0; i < count; ++i) {
@@ -97,7 +107,17 @@ bool run_timer_cancel_storm(const char* label, mx::Runtime<S>& runtime, std::siz
         const auto t0 = Clock::now();
         for (std::size_t i = 0; i < count; ++i) {
             const std::uint64_t delay_ms = 30'000ULL + ((i * 40503ULL) % 30'000ULL);
-            handles.push_back(mx::spawn(sleeper(std::chrono::milliseconds{delay_ms})));
+            auto submitted = mx::spawn(sleeper(std::chrono::milliseconds{delay_ms}));
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
         auto y = co_await mx::yield_now();
         if (!y) {
@@ -208,7 +228,17 @@ bool run_timeout_benchmarks() {
             std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
             handles.reserve(count);
             for (std::size_t i = 0; i < count; ++i) {
-                handles.push_back(mx::spawn(worker()));
+                auto submitted = mx::spawn(worker());
+                if (!submitted) {
+                    for (auto& child : handles) {
+                        child.cancel();
+                    }
+                    for (auto& child : handles) {
+                        (void)co_await std::move(child);
+                    }
+                    co_return mx::fail(submitted.error());
+                }
+                handles.push_back(std::move(*submitted));
             }
             for (std::size_t i = 0; i < count; ++i) {
                 auto r = co_await std::move(handles[i]);

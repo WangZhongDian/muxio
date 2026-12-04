@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include <muxio/pal/thread.hpp>
 #include <muxio/runtime/context.hpp>
 #include <muxio/sched/queue.hpp>
 
@@ -20,7 +21,7 @@ struct WorkStealingOptions {
 };
 
 /// M:N cooperative scheduler with a persistent worker pool. Threads are created
-/// on the first run and stay parked between block_on sessions, so repeated runs
+/// by start() and stay parked between block_on sessions, so repeated runs
 /// do not pay OS thread creation. Owners normally pop LIFO for locality, but a
 /// single LIFO slot accelerates request/response ping-pong and every 16 turns
 /// service injection and the oldest local work for fairness.
@@ -32,18 +33,48 @@ public:
         : worker_count_(normalize_worker_count(options.worker_threads)) {
         workers_.reserve(worker_count_);
         for (std::size_t i = 0; i < worker_count_; ++i) {
-            workers_.push_back(std::make_unique<Worker>(options.local_queue_capacity));
+            workers_.push_back(std::make_unique<Worker>(
+                options.local_queue_capacity, this, i));
         }
         threads_.reserve(worker_count_ > 0 ? worker_count_ - 1 : 0);
-        // Start the persistent pool at construction; peers wait for a run
-        // session and never touch the runtime context before one begins.
-        start_workers();
     }
 
     WorkStealingScheduler(const WorkStealingScheduler&) = delete;
     WorkStealingScheduler& operator=(const WorkStealingScheduler&) = delete;
 
     ~WorkStealingScheduler() { shutdown(); }
+
+    /// Start all persistent peers before admitting any run session. A failed
+    /// attempt joins every peer it created and leaves the scheduler retryable.
+    [[nodiscard]] status<error_code> start() noexcept {
+        if (threads_.size() == worker_count_ - 1) {
+            return {};
+        }
+        for (std::size_t i = 1; i < worker_count_; ++i) {
+            threads_.emplace_back();
+            auto started = threads_.back().start(
+                [](void* context) noexcept {
+                    auto* worker = static_cast<Worker*>(context);
+                    worker->scheduler->peer_loop(worker->index);
+                },
+                workers_[i].get());
+            if (!started) {
+                shutdown();
+                parked_.store(0, std::memory_order_relaxed);
+                started_.store(0, std::memory_order_relaxed);
+                entered_.store(0, std::memory_order_relaxed);
+                session_generation_.store(0, std::memory_order_relaxed);
+                shutdown_.store(false, std::memory_order_release);
+                return fail(started.error());
+            }
+        }
+        // A late-started peer must park before any run can finish; otherwise it
+        // could miss a completed session and never acknowledge that generation.
+        while (started_.load(std::memory_order_acquire) < threads_.size()) {
+            std::this_thread::yield();
+        }
+        return {};
+    }
 
     [[nodiscard]] std::size_t worker_count() const noexcept { return worker_count_; }
 
@@ -87,8 +118,10 @@ public:
     void wake() noexcept { wake_one(); }
 
     void run(RuntimeContext& runtime) noexcept {
+        if (threads_.size() != worker_count_ - 1) {
+            detail::fatal("WorkStealingScheduler::run requires successful start");
+        }
         runtime_ = &runtime;
-        start_workers();
         entered_.store(0, std::memory_order_release);
         session_active_.store(true, std::memory_order_release);
         session_generation_.fetch_add(1, std::memory_order_acq_rel);
@@ -111,9 +144,12 @@ public:
 
 private:
     struct Worker {
-        explicit Worker(std::size_t capacity) : queue(capacity) {}
+        Worker(std::size_t capacity, WorkStealingScheduler* owner, std::size_t worker_index)
+            : queue(capacity), scheduler(owner), index(worker_index) {}
 
         detail::WorkDeque queue;
+        WorkStealingScheduler* scheduler;
+        std::size_t index;
         std::size_t turn = 0;
         Runnable* lifo_slot = nullptr;
     };
@@ -295,21 +331,6 @@ private:
         }
     }
 
-    void start_workers() noexcept {
-        if (!threads_.empty() || worker_count_ <= 1) {
-            return;
-        }
-        for (std::size_t i = 1; i < worker_count_; ++i) {
-            threads_.emplace_back([this, i]() noexcept { peer_loop(i); });
-        }
-        // A late-started peer must join the pool before the first session can
-        // finish; otherwise it could observe a completed session and park
-        // without ever publishing a parked acknowledgement.
-        while (started_.load(std::memory_order_acquire) < threads_.size()) {
-            std::this_thread::yield();
-        }
-    }
-
     void wake_one() noexcept {
         wake_epoch_.fetch_add(1, std::memory_order_release);
         wake_epoch_.notify_one();
@@ -335,7 +356,7 @@ private:
     std::size_t worker_count_;
     std::vector<std::unique_ptr<Worker>> workers_{};
     detail::InjectionQueue injection_{};
-    std::vector<std::thread> threads_{};
+    std::vector<detail::NativeThread> threads_{};
     RuntimeContext* runtime_ = nullptr;
     std::atomic<std::size_t> ready_{0};
     std::atomic<std::size_t> parked_{0};

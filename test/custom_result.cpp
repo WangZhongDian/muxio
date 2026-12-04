@@ -6,6 +6,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace mx = muxio;
 
@@ -68,12 +69,38 @@ static_assert(!mx::TaskReturnValue<Box, std::unexpected<CustomError>>);
 static_assert(!std::constructible_from<Box, std::unexpected<CustomError>> ||
               !mx::TaskReturnValue<Box, std::unexpected<CustomError>>);
 
+template <typename T>
+concept CanBlockOn = mx::TaskValue<T> && requires(mx::LocalRuntime& runtime, mx::task<T> source) {
+    runtime.block_on(std::move(source));
+};
+
+static_assert(!std::constructible_from<CustomError, mx::error_code>);
+static_assert(!CanBlockOn<CustomResult>);
+static_assert(!CanBlockOn<CustomStatus>);
+static_assert(CanBlockOn<int>);
+static_assert(CanBlockOn<void>);
+static_assert(CanBlockOn<mx::expected<int, mx::error_code>>);
 static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
-                               std::declval<mx::task<CustomResult>>())),
+                               std::declval<mx::task<int>>())),
+                           mx::expected<int, mx::error_code>>);
+static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
+                               std::declval<mx::task<void>>())),
+                           mx::status<mx::error_code>>);
+static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
+                               std::declval<mx::task<mx::expected<int, mx::error_code>>>())),
+                           mx::expected<int, mx::error_code>>);
+static_assert(std::same_as<decltype(mx::spawn(std::declval<mx::task<int>>())),
+                           mx::expected<mx::JoinHandle<int>, mx::error_code>>);
+static_assert(std::same_as<decltype(mx::detach(std::declval<mx::task<void>>())),
+                           mx::status<mx::error_code>>);
+static_assert(std::same_as<decltype(mx::spawn(std::declval<mx::task<CustomResult>>())),
+                           mx::expected<mx::JoinHandle<CustomResult>, mx::error_code>>);
+static_assert(std::same_as<decltype(std::declval<mx::task<CustomResult>&&>().operator co_await().await_resume()),
                            CustomResult>);
-static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
-                               std::declval<mx::task<CustomStatus>>())),
-                           CustomStatus>);
+static_assert(std::same_as<decltype(std::declval<mx::task<int>&&>().operator co_await().await_resume()),
+                           int>);
+static_assert(std::same_as<decltype(std::declval<mx::JoinHandle<CustomResult>&>().operator co_await().await_resume()),
+                           CustomResult>);
 
 // Negative compile-only contracts.  These remain in the normal test source as
 // requires-based assertions so an invalid form cannot enter an xmake binary.
@@ -190,55 +217,83 @@ mx::task<mx::expected<int, LazyAppError>> lazy_custom_fail() {
     co_return mx::fail(LazyAppError{31});
 }
 
+// Business errors stay independent of runtime failures. Map only at block_on.
+template <mx::detail::ExpectedError E>
+struct BoundaryError {
+    std::variant<E, mx::error_code> cause;
+
+    BoundaryError(E error) : cause(std::in_place_index<0>, std::move(error)) {}
+    BoundaryError(mx::error_code error) : cause(std::in_place_index<1>, error) {}
+
+    friend bool operator==(const BoundaryError& error, const E& expected) {
+        const auto* business = std::get_if<0>(&error.cause);
+        return business != nullptr && *business == expected;
+    }
+};
+
+template <mx::ExpectedResult Result>
+    requires (!mx::RuntimeError<typename Result::error_type>)
+auto with_boundary_error(mx::task<Result> source) {
+    using Error = typename Result::error_type;
+    return mx::flow(std::move(source))
+        .map_error([](Error error) { return BoundaryError<Error>{std::move(error)}; })
+        .run();
+}
+
+static_assert(mx::RuntimeError<BoundaryError<CustomError>>);
+static_assert(std::same_as<decltype(std::declval<mx::LocalRuntime&>().block_on(
+                               with_boundary_error(std::declval<mx::task<CustomResult>>()))),
+                           mx::expected<int, BoundaryError<CustomError>>>);
+
 int main() {
     {
         mx::LocalRuntime runtime;
-        auto propagated = runtime.block_on(propagate());
+        auto propagated = runtime.block_on(with_boundary_error(propagate()));
         CHECK(!propagated.has_value());
         CHECK(propagated.error() == CustomError{17});
     }
     {
         mx::LocalRuntime runtime;
-        auto propagated = runtime.block_on(propagate_status());
+        auto propagated = runtime.block_on(with_boundary_error(propagate_status()));
         CHECK(!propagated.has_value());
         CHECK(propagated.error() == CustomError{23});
     }
     {
         mx::LocalRuntime runtime;
-        auto succeeded = runtime.block_on(status_task(false));
+        auto succeeded = runtime.block_on(with_boundary_error(status_task(false)));
         CHECK(succeeded.has_value());
 
-        auto failed = runtime.block_on(status_task(true));
+        auto failed = runtime.block_on(with_boundary_error(status_task(true)));
         CHECK(!failed.has_value());
         CHECK(failed.error() == CustomError{23});
     }
     {
         mx::LocalRuntime runtime;
         auto value = runtime.block_on(await_answer());
-        CHECK(value == 42);
+        CHECK(value && *value == 42);
     }
     {
         mx::LocalRuntime runtime;
-        auto result = runtime.block_on(successful_producer());
+        auto result = runtime.block_on(with_boundary_error(successful_producer()));
         CHECK(result.has_value());
         CHECK(*result == 42);
 
-        auto failed = runtime.block_on(producer());
+        auto failed = runtime.block_on(with_boundary_error(producer()));
         CHECK(!failed.has_value());
         CHECK(failed.error() == CustomError{17});
     }
 
     {
         mx::LocalRuntime runtime;
-        auto awaited = runtime.block_on(bind_awaited_success());
+        auto awaited = runtime.block_on(with_boundary_error(bind_awaited_success()));
         CHECK(awaited.has_value());
         CHECK(*awaited == 43);
 
-        auto sync = runtime.block_on(bind_sync_success());
+        auto sync = runtime.block_on(with_boundary_error(bind_sync_success()));
         CHECK(sync.has_value());
         CHECK(*sync == 43);
 
-        auto propagated = runtime.block_on(bind_propagates());
+        auto propagated = runtime.block_on(with_boundary_error(bind_propagates()));
         CHECK(!propagated.has_value());
         CHECK(propagated.error() == CustomError{17});
     }

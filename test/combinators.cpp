@@ -324,7 +324,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result) {
+        if (!result || !*result) {
             std::fprintf(stderr, "combinator probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

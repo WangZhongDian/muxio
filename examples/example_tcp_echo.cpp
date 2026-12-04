@@ -75,7 +75,10 @@ mx::task<mx::status<mx::error_code>> serve(net::Endpoint endpoint) {
         const std::size_t id = ++next_id;
         std::printf("connection %zu accepted\n", id);
         std::fflush(stdout);
-        mx::detach(echo_connection(id, std::move(accepted)));
+        auto detached = mx::detach(echo_connection(id, std::move(accepted)));
+        if (!detached) {
+            co_return mx::fail(detached.error());
+        }
     }
 }
 

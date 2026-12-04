@@ -31,7 +31,9 @@ static mx::task<mx::expected<bool, mx::error_code>> signal_probe() {
     auto stream = mx::signal::SignalStream::subscribe(SIGUSR1);
     REQUIRE(stream.has_value());
 
-    auto pending = mx::spawn(stream->next());
+    auto pending_admission = mx::spawn(stream->next());
+    if (!pending_admission) co_return mx::fail(pending_admission.error());
+    auto pending = std::move(*pending_admission);
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     ::raise(SIGUSR1);
@@ -57,7 +59,9 @@ static mx::task<mx::expected<bool, mx::error_code>> signal_probe() {
 }
 
 static mx::task<mx::expected<bool, mx::error_code>> ctrl_c_probe() {
-    auto pending = mx::spawn(mx::signal::ctrl_c());
+    auto pending_admission = mx::spawn(mx::signal::ctrl_c());
+    if (!pending_admission) co_return mx::fail(pending_admission.error());
+    auto pending = std::move(*pending_admission);
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     ::raise(SIGINT);
@@ -70,8 +74,16 @@ static mx::task<mx::expected<bool, mx::error_code>> broadcast_probe() {
     auto first = mx::signal::SignalStream::subscribe(SIGUSR2);
     auto second = mx::signal::SignalStream::subscribe(SIGUSR2);
     REQUIRE(first.has_value() && second.has_value());
-    auto a = mx::spawn(first->next());
-    auto b = mx::spawn(second->next());
+    auto a_admission = mx::spawn(first->next());
+    if (!a_admission) co_return mx::fail(a_admission.error());
+    auto a = std::move(*a_admission);
+    auto b_admission = mx::spawn(second->next());
+    if (!b_admission) {
+        if (a.valid()) a.cancel();
+        if (a.valid()) (void)co_await a;
+        co_return mx::fail(b_admission.error());
+    }
+    auto b = std::move(*b_admission);
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     ::raise(SIGUSR2);
@@ -99,7 +111,9 @@ static mx::task<mx::expected<bool, mx::error_code>> per_subscription_probe() {
 
     // Only one outstanding next() per stream; a second call must not steal the
     // first waiter's occurrence.
-    auto pending = mx::spawn(first->next());
+    auto pending_admission = mx::spawn(first->next());
+    if (!pending_admission) co_return mx::fail(pending_admission.error());
+    auto pending = std::move(*pending_admission);
     auto tick = co_await mx::sleep_for(10ms);
     REQUIRE(tick.has_value());
     auto busy = co_await first->next();

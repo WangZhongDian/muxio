@@ -191,7 +191,7 @@ int main() {
         CHECK(!shutdown && shutdown.error() == std::make_error_code(std::errc::operation_not_permitted));
 
         auto reused = runtime.block_on(immediate());
-        CHECK(reused == 7);
+        CHECK(reused && *reused == 7);
         auto after_reuse = handle.spawn(answer());
         CHECK(!after_reuse && after_reuse.error() == std::make_error_code(std::errc::operation_not_permitted));
     }
@@ -259,8 +259,11 @@ int main() {
                     state.rejected.fetch_add(1, std::memory_order_relaxed);
                 }
             }};
-            runtime.block_on(quiescence_root(handle, state));
+            auto result = runtime.block_on(quiescence_root(handle, state));
+            // Startup failure may prevent the root from releasing this thread.
+            state.start.store(true, std::memory_order_release);
             producer.join();
+            CHECK(result.has_value());
             CHECK(state.executed.load(std::memory_order_acquire) == 1 + state.accepted.load());
             CHECK(state.accepted.load() + state.rejected.load() == 1);
         }

@@ -62,7 +62,9 @@ Muxio 的 socket 上层签名不出现任何后端类型。选择发生在编译
   - `closed`：描述符已关闭。
 - 稳态读写**不产生** `epoll_ctl`。取消时回滚 arm 并唤醒，不留下第二个等待者。
 
-kqueue 的过滤器变更可以从任意线程提交，因此不需要命令确认；epoll 的 `EPOLL_CTL_ADD` 需要 reactor 串行化，所以有 `MUXIO_IO_COMMANDS`。
+epoll 与 kqueue 的注册变更均通过 `MUXIO_IO_COMMANDS` 在 reactor 上串行处理。
+即使平台允许跨线程修改过滤器，关闭也必须等待已取出的事件批次退役，才能释放 `udata` 指向的注册对象。
+注册仍覆盖整个描述符生命周期，不增加逐次读写的注册系统调用。
 
 ### 完成（io_uring / IOCP）
 
@@ -73,22 +75,26 @@ kqueue 的过滤器变更可以从任意线程提交，因此不需要命令确�
        └─ 标记 in-flight
 完成事件:
   CQE / GetQueuedCompletionStatus
-       └─ 先发布结果，再唤醒（或唤醒后再发布，二者必须有序）
+       └─ 写入结果 → 发布唤醒 → 最后以 release 标记 done
 取消:
   提交 ASYNC_CANCEL / CancelIoEx
-       └─ 等内核确认完成后，帧才允许回收
+       └─ 不额外唤醒；由目标完成事件提供唯一 readiness
+          等内核完成与唤醒均退役（done）后，帧才允许回收
 ```
 
 - 一个操作一个请求，可以同时在途多个。
 - 请求对象必须活到内核完成；取消时不能提前释放缓冲区。
-- 完成路径必须先建立“结果可见 → 唤醒”的 happens-before，否则协程可能读到旧结果。
+- 消费者 acquire 读取 `done` 后才能回收请求；复制 `Waker` 不会延长 `TaskControl` 的生命周期，因此不能先标记 done 再访问 waker。
 - 取消的等待是**真正的内核完成**，不是“请求已提交”。
 
 ## 事件循环的职责
 
 `EventLoop` 是驱动和定时器的唯一所有者：
 
-- `open()` 在第一次 `start()` 时调用（Locale 模式下也在首次 poll 前）。
+- `open()` 在第一次 `start()` 时调用（Local 模式下也在首次 poll 前）。启动由 `status<error_code>` 报告，自动启动的失败也必须到达 `block_on` 的单层结果。
+- 首个后端故障粘性毒化 Runtime 直到销毁；关闭准入，经正常 poll/wake 路径取消侵入式生命周期链表中的所有根任务，包括 Event/通道等待。就绪驱动 poison/fail_all 后仍需服务 removal 命令。
+- 定时器通过 `TimerEntry.error` 报告故障，屏蔽取消的 sleep 也会被错误唤醒；timeout 的故障回调请求取消，不能把它当普通到期。
+- `block_on` 在静默后以故障覆盖根任务成功。排空不能强制销毁帧；完成型请求的内存必须保留到安全退休，不能伪造完成来释放仍被内核引用的帧。内核无法退休请求或不合作任务不在可保证恢复的范围内。
 - `add` / `remove` / `wait` / `notify` / `detach_all` 构成驱动契约。
 - `ReactorScope` 标记当前线程是否就是 reactor。
 - 外部线程不能直接操作驱动；通过 MPSC 命令节点 + eventfd 唤醒。

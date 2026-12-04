@@ -50,8 +50,17 @@ bool run_oneshot_stress(const char* label, mx::Runtime<S>& runtime, std::size_t 
                 co_return mx::fail(std::move(pair).error());
             }
             receivers.push_back(std::move(pair->receiver));
-            producers.push_back(
-                mx::spawn(oneshot_producer(std::move(pair->sender), i + 1)));
+            auto submitted = mx::spawn(oneshot_producer(std::move(pair->sender), i + 1));
+            if (!submitted) {
+                for (auto& child : producers) {
+                    child.cancel();
+                }
+                for (auto& child : producers) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            producers.push_back(std::move(*submitted));
         }
 
         for (std::size_t i = 0; i < count; ++i) {
@@ -134,8 +143,18 @@ bool run_mpsc_spsc_bench(const char* label,
         if (!chan) {
             co_return mx::fail(std::move(chan).error());
         }
-        auto prod = mx::spawn(mpsc_producer_loop(std::move(chan->sender), 1, messages));
-        auto cons = mx::spawn(mpsc_consumer_loop(std::move(chan->receiver), messages, sum));
+        auto prod_submission = mx::spawn(mpsc_producer_loop(std::move(chan->sender), 1, messages));
+        if (!prod_submission) {
+            co_return mx::fail(prod_submission.error());
+        }
+        auto prod = std::move(*prod_submission);
+        auto cons_submission = mx::spawn(mpsc_consumer_loop(std::move(chan->receiver), messages, sum));
+        if (!cons_submission) {
+            prod.cancel();
+            (void)co_await std::move(prod);
+            co_return mx::fail(cons_submission.error());
+        }
+        auto cons = std::move(*cons_submission);
 
         auto pr = co_await std::move(prod);
         if (!pr) {
@@ -190,19 +209,51 @@ bool run_mpsc_fan_in_stress(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> producers;
         producers.reserve(producers_count);
 
-        auto cons = mx::spawn(mpsc_consumer_loop(std::move(chan->receiver), total_messages, sum));
+        auto cons_submission = mx::spawn(mpsc_consumer_loop(std::move(chan->receiver), total_messages, sum));
+        if (!cons_submission) {
+            co_return mx::fail(cons_submission.error());
+        }
+        auto cons = std::move(*cons_submission);
 
         for (std::size_t p = 0; p + 1 < producers_count; ++p) {
             auto cloned = chan->sender.clone();
             if (!cloned) {
+                cons.cancel();
+                for (auto& child : producers) child.cancel();
+                for (auto& child : producers) (void)co_await std::move(child);
+                (void)co_await std::move(cons);
                 co_return mx::fail(std::move(cloned).error());
             }
-            producers.push_back(mx::spawn(
-                mpsc_producer_loop(std::move(*cloned), 1, msgs_per_producer)));
+            auto submitted = mx::spawn(
+                mpsc_producer_loop(std::move(*cloned), 1, msgs_per_producer));
+            if (!submitted) {
+                cons.cancel();
+                for (auto& child : producers) {
+                    child.cancel();
+                }
+                for (auto& child : producers) {
+                    (void)co_await std::move(child);
+                }
+                (void)co_await std::move(cons);
+                co_return mx::fail(submitted.error());
+            }
+            producers.push_back(std::move(*submitted));
         }
         {
-            producers.push_back(mx::spawn(
-                mpsc_producer_loop(std::move(chan->sender), 1, msgs_per_producer)));
+            auto submitted = mx::spawn(
+                mpsc_producer_loop(std::move(chan->sender), 1, msgs_per_producer));
+            if (!submitted) {
+                cons.cancel();
+                for (auto& child : producers) {
+                    child.cancel();
+                }
+                for (auto& child : producers) {
+                    (void)co_await std::move(child);
+                }
+                (void)co_await std::move(cons);
+                co_return mx::fail(submitted.error());
+            }
+            producers.push_back(std::move(*submitted));
         }
 
         for (std::size_t p = 0; p < producers_count; ++p) {

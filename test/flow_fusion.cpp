@@ -15,6 +15,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace mx = muxio;
 
@@ -402,13 +403,15 @@ mx::task<IntResult> timeout_flow_root(bool* observed) {
 
 mx::task<IntResult> in_flight_cancel_root(bool* started, bool* observed) {
     mx::sync::Event ready;
-    auto child = mx::spawn(
+    auto child_admission = mx::spawn(
         mx::flow(source_value(4))
             .and_then([&ready, observed](int value) {
                 ready.set();
                 return cancellable_step(value, observed);
             })
             .run());
+    if (!child_admission) co_return mx::fail(child_admission.error());
+    auto child = std::move(*child_admission);
     auto wait_status = co_await ready.wait();
     if (!wait_status) {
         co_return mx::fail(wait_status.error());
@@ -423,12 +426,35 @@ mx::task<IntResult> in_flight_cancel_root(bool* started, bool* observed) {
     co_return *joined;
 }
 
+// Business errors stay independent of runtime failures. Map only at block_on.
+template <mx::detail::ExpectedError E>
+struct BoundaryError {
+    std::variant<E, mx::error_code> cause;
+
+    BoundaryError(E error) : cause(std::in_place_index<0>, std::move(error)) {}
+    BoundaryError(mx::error_code error) : cause(std::in_place_index<1>, error) {}
+
+    friend bool operator==(const BoundaryError& error, const E& expected) {
+        const auto* business = std::get_if<0>(&error.cause);
+        return business != nullptr && *business == expected;
+    }
+};
+
+template <mx::ExpectedResult Result>
+    requires (!mx::RuntimeError<typename Result::error_type>)
+auto with_boundary_error(mx::task<Result> source) {
+    using Error = typename Result::error_type;
+    return mx::flow(std::move(source))
+        .map_error([](Error error) { return BoundaryError<Error>{std::move(error)}; })
+        .run();
+}
+
 void test_heterogeneous_local() {
     mx::LocalRuntime runtime;
     int tapped = 0;
     int mapped_errors = 0;
 
-    auto result = runtime.block_on(
+    auto result = runtime.block_on(with_boundary_error(
         mx::flow(source_value(3))
             .and_then(async_long)
             .and_then(sync_long)
@@ -439,7 +465,7 @@ void test_heterogeneous_local() {
                 ++mapped_errors;
                 return AppError{error.value()};
             })
-            .run());
+            .run()));
 
     CHECK(result.has_value());
     CHECK(*result == 13);
@@ -471,30 +497,30 @@ void test_move_only_local() {
     mx::LocalRuntime runtime;
 
     auto payload = std::make_unique<int>(4);
-    auto payload_result = runtime.block_on(
+    auto payload_result = runtime.block_on(with_boundary_error(
         mx::flow(move_payload_source())
             .map([payload = std::move(payload)](MovePayload value) {
                 return value.value * *payload;
             })
-            .run());
+            .run()));
     CHECK(payload_result.has_value());
     CHECK(*payload_result == 28);
     CHECK(payload == nullptr);
 
     auto error_multiplier = std::make_unique<int>(2);
-    auto mapped = runtime.block_on(
+    auto mapped = runtime.block_on(with_boundary_error(
         mx::flow(move_error_source())
             .map([](int value) { return value + 1; })
             .map_error([multiplier = std::move(error_multiplier)](MoveError error) {
                 return AppError{error.code * *multiplier};
             })
-            .run());
+            .run()));
     CHECK(!mapped.has_value());
     CHECK(mapped.error() == AppError{46});
     CHECK(error_multiplier == nullptr);
 
-    auto consumed = runtime.block_on(
-        mx::flow(move_payload_source()).and_then(consume_move_payload).run());
+    auto consumed = runtime.block_on(with_boundary_error(
+        mx::flow(move_payload_source()).and_then(consume_move_payload).run()));
     CHECK(consumed.has_value());
     CHECK(*consumed == 21);
 }
@@ -506,12 +532,12 @@ void test_async_reference_lifetimes_local() {
     int payload_destructions = 0;
     int const_observed = 0;
     bool const_suspended = false;
-    auto const_ref_result = runtime.block_on(
+    auto const_ref_result = runtime.block_on(with_boundary_error(
         mx::flow(move_payload_suspending_source(&payload_alive, &payload_destructions))
             .and_then([&const_observed, &const_suspended](const MovePayload& payload) {
                 return async_payload_const_ref(payload, &const_observed, &const_suspended);
             })
-            .run());
+            .run()));
     CHECK(const_ref_result.has_value());
     CHECK(*const_ref_result == 18);
     CHECK(const_observed == 17);
@@ -523,13 +549,13 @@ void test_async_reference_lifetimes_local() {
     payload_destructions = 0;
     int rvalue_observed = 0;
     bool rvalue_suspended = false;
-    auto rvalue_result = runtime.block_on(
+    auto rvalue_result = runtime.block_on(with_boundary_error(
         mx::flow(move_payload_suspending_source(&payload_alive, &payload_destructions))
             .and_then([&rvalue_observed, &rvalue_suspended](MovePayload&& payload) {
                 return async_payload_rvalue_ref(std::move(payload), &rvalue_observed,
                                                 &rvalue_suspended);
             })
-            .run());
+            .run()));
     CHECK(rvalue_result.has_value());
     CHECK(*rvalue_result == 19);
     CHECK(rvalue_observed == 17);
@@ -541,12 +567,12 @@ void test_async_reference_lifetimes_local() {
     int error_destructions = 0;
     int error_observed = 0;
     bool error_suspended = false;
-    auto recovered = runtime.block_on(
+    auto recovered = runtime.block_on(with_boundary_error(
         mx::flow(move_error_suspending_source(&error_alive, &error_destructions))
             .recover([&error_observed, &error_suspended](const MoveError& error) {
                 return async_recover_const_ref(error, &error_observed, &error_suspended);
             })
-            .run());
+            .run()));
     CHECK(recovered.has_value());
     CHECK(*recovered == 26);
     CHECK(error_observed == 23);
@@ -562,7 +588,7 @@ void test_error_skip_and_recover_local() {
     int observed_error = 0;
     int recoveries = 0;
 
-    auto recovered = runtime.block_on(
+    auto recovered = runtime.block_on(with_boundary_error(
         mx::flow(source_failure())
             .and_then([&skipped_async](int value) -> IntResult {
                 skipped_async = true;
@@ -580,7 +606,7 @@ void test_error_skip_and_recover_local() {
                 return error.code + 30;
             })
             .map([](int value) { return value + 1; })
-            .run());
+            .run()));
 
     CHECK(recovered.has_value());
     CHECK(*recovered == observed_error + 31);
@@ -589,28 +615,28 @@ void test_error_skip_and_recover_local() {
     CHECK(observed_error == static_cast<int>(std::errc::invalid_argument) + 30);
     CHECK(recoveries == 1);
 
-    auto async_recovered = runtime.block_on(
+    auto async_recovered = runtime.block_on(with_boundary_error(
         mx::flow(source_failure())
             .map_error(map_error)
             .recover(recover_async)
-            .run());
+            .run()));
     CHECK(async_recovered.has_value());
     CHECK(*async_recovered == static_cast<int>(std::errc::invalid_argument) + 15);
 
     bool success_error_map_called = false;
-    auto success = runtime.block_on(
+    auto success = runtime.block_on(with_boundary_error(
         mx::flow(source_value(6))
             .map_error([&success_error_map_called](mx::error_code error) {
                 success_error_map_called = true;
                 return AppError{error.value()};
             })
-            .run());
+            .run()));
     CHECK(success.has_value());
     CHECK(*success == 6);
     CHECK(!success_error_map_called);
 
     int mapped = 0;
-    auto still_failed = runtime.block_on(
+    auto still_failed = runtime.block_on(with_boundary_error(
         mx::flow(source_failure())
             .and_then([&mapped](int value) -> IntResult {
                 mapped = value;
@@ -622,7 +648,7 @@ void test_error_skip_and_recover_local() {
             })
             .map_error(map_error)
             .tap_error([](const AppError&) {})
-            .run());
+            .run()));
     CHECK(!still_failed.has_value());
     CHECK(still_failed.error() ==
           AppError{static_cast<int>(std::errc::invalid_argument) + 10});
@@ -637,14 +663,14 @@ void test_tap_forwarding_lifetimes_local() {
     int observed_destructions = 0;
 
     {
-        auto result = runtime.block_on(
+        auto result = runtime.block_on(with_boundary_error(
             mx::flow(move_payload_suspending_source(&payload_alive, &payload_destructions))
                 .tap([&observed_value, &observed_destructions, &payload_destructions](
                          const MovePayload& payload) {
                     observed_value = payload.value;
                     observed_destructions = payload_destructions;
                 })
-                .run());
+                .run()));
         CHECK(result.has_value());
         CHECK((*result).value == 17);
         CHECK(observed_value == 17);
@@ -660,14 +686,14 @@ void test_tap_forwarding_lifetimes_local() {
     int observed_error = 0;
     int observed_error_destructions = 0;
     {
-        auto error_result = runtime.block_on(
+        auto error_result = runtime.block_on(with_boundary_error(
             mx::flow(move_error_suspending_source(&error_alive, &error_destructions))
                 .tap_error([&observed_error, &observed_error_destructions, &error_destructions](
                               const MoveError& error) {
                     observed_error = error.code;
                     observed_error_destructions = error_destructions;
                 })
-                .run());
+                .run()));
         CHECK(!error_result.has_value());
         CHECK(error_result.error() == MoveError{23});
         CHECK(observed_error == 23);

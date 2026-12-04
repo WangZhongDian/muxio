@@ -46,11 +46,15 @@ static constexpr std::size_t control_prefix =
 - 超过 8192 B 直接走 `::operator new(size, std::nothrow)`。
 - 稳态 spawn/finish 不触碰系统分配器；缓存满时归还堆。
 - `release_thread_cache()` 用于堆快照对比，把当前线程缓存还给分配器。
-- `operator new` 失败调用 `std::terminate()`；库不使用异常。
+- 分配失败走带诊断的致命 OOM 策略；库不使用异常。
 
 ## TaskControl 状态机
 
 `TaskControl` 继承 `Runnable` 和 `CancellationState`，用 7 个状态位协调调度、取消和回收：
+
+每个独立调度的根任务还内嵌一个 Runtime 故障取消节点：首次发布时挂入侵入式列表，完成前移除。
+列表仅在根任务发布/完成和首次后端故障广播时取得生命周期锁；普通 poll、wake 和嵌套协程转移不查询列表。
+故障遍历只发布取消调度，不在持锁期间执行取消回调或用户代码。诊断注册表仍仅在 `MUXIO_DIAGNOSTICS` 构建中启用。
 
 | 位 | 含义 |
 | --- | --- |

@@ -32,7 +32,7 @@ Muxio 的核心取舍是：**把“任务的生命周期”与“任务怎么被
 
 以 `spawn(child_task())` 为例：
 
-1. **准入**：`spawn` 通过 TLS 找到活动 `RuntimeContext`，调用 `try_admit()`。被拒绝时任务由调用方销毁。
+1. **准入**：`spawn` 通过 TLS 找到活动 `RuntimeContext`，调用 `try_admit()`。拒绝时返回 `expected` 错误，API 销毁仍持有的任务；成功才交出 `JoinHandle`。
 2. **绑定**：`task::release()` 取得帧；`promise.bind()` 在帧前部的池化块里构造 `TaskControl`，设置 runtime、root handle、跟踪标志和诊断信息。
 3. **发布**：`schedule()` 设置 `scheduled_bit` 并把 `Runnable*`（即 `TaskControl`）交给调度器。节点本身就在控制块里，没有额外分配。
 4. **执行**：worker 弹出节点，`TaskControl::execute()` 把 `scheduled_bit` 转成 `running_bit`，重置协作预算，建立 `PollBudgetScope`，然后 `resume()` 根协程。
@@ -64,7 +64,9 @@ Muxio 的核心取舍是：**把“任务的生命周期”与“任务怎么被
 - `active_tasks_`：已接纳、尚未完成的任务数（含 detached）。
 - `pending_runnables_`：已入队、尚未执行完的节点数。
 
-两者都归零才允许退出。这解释了为什么 `block_on` 会等待 detached 清理，也解释了为什么“根任务完成”不等于“运行时结束”。
+两者都归零才允许退出。这解释了为什么 `block_on` 会等待 detached 清理，也解释了为什么“根任务完成”不等于“运行时结束”。首次后端故障粘性毒化 Runtime，并从侵入式生命周期链表请求全部根任务取消；仍须等待静默，之后故障覆盖根任务成功。不会强制销毁不合作任务或仍被内核引用的帧。
+
+执行入口与 await 不同：`block_on` 用 `ResultTraits<T>::result_type` 扁平化普通值/void/已有 expected，要求已有 `E` 可由 `error_code` 构造；`task` 和 `JoinHandle` 的 await 保持 `T`。`detach` 的准入结果是 `status<error_code>`。线程启动使用可失败的原生线程接口，不通过 `std::thread` 构造抛出异常。
 
 ## 调度策略
 
@@ -84,7 +86,7 @@ Muxio 的核心取舍是：**把“任务的生命周期”与“任务怎么被
 - 窃取 FIFO；唤醒只通知一个空闲 worker。
 - `background_events = true`：独立 reactor 线程处理定时器与 I/O。
 
-调度器只暴露 `schedule(Runnable*)`、`run(RuntimeContext&)`、`background_events`，可选 `wake()`、`worker_count()`、`queue_depths()`、`prepare_schedule()`。这是 `Scheduler` concept 的全部契约。
+调度器只暴露 `schedule(Runnable*)`、`run(RuntimeContext&)`、`background_events`，可选 `start() -> status<error_code>`、`wake()`、`worker_count()`、`queue_depths()`、`prepare_schedule()`。含线程的调度器应通过 `start()` 报告启动失败，不在构造函数中创建 OS 线程。
 
 ## 事件循环与定时器
 

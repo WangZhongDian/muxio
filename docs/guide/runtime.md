@@ -39,7 +39,7 @@ muxio::DefaultRuntime runtime{
 ```
 
 - `worker_threads = 0`（默认）取 `std::thread::hardware_concurrency()`，无法检测时回退到 1。
-- **这个数量包含调用者**：调用 `block_on` 的线程是 worker 0，其余 `n - 1` 个线程在构造时创建。
+- **这个数量包含调用者**：调用 `block_on` 的线程是 worker 0，其余 `n - 1` 个线程由 `start()` 或首次 `block_on` 以可失败的原生线程接口创建。
 - 线程在多次 `block_on` 之间保持 parked 并复用，销毁 Runtime 时才 join。
 - Owner 通常按 LIFO 弹出本地任务以保持局部性；另有单个 LIFO 槽加速请求/响应式往返。
 - 每 16 次调度会额外处理注入队列和最老的本地任务，避免繁忙生产者或反复 yield 的任务饿死同伴。
@@ -59,15 +59,27 @@ if (!yielded) co_return muxio::fail(std::move(yielded).error());
 ## block_on
 
 ```cpp
-auto result = runtime.block_on(task);   // 直接返回 task<T> 的 T
+auto result = runtime.block_on(work()); // 单层 expected/status
 ```
 
-- 根任务必须是有效的；无效任务、无法启动的运行时或并发调用属于契约误用，会直接终止。
-- 每次调用在**静默（quiescence）**时返回：所有被接纳的任务——包括 detached 工作——以及它们调度的清理都已完成。
-- 任务值原样返回：`task<int>` 得到 `int`，`task<expected<T, E>>` 得到 `expected<T, E>`，不会额外包装运行时错误。
-- 需要显式处理事件后端启动失败时，可在首次 `block_on` 前调用 `runtime.start()`；它返回 `status<error_code>`。`block_on` 自动启动失败则按运行时致命错误处理。
+- 根任务无效、并发调用、原生线程创建或后端启动失败均通过结果报告。
+- 正常调用在**静默（quiescence）**时返回：所有被接纳的任务——包括 detached 工作——以及它们调度的清理都已完成。
+- `task<int>` 得到 `expected<int, error_code>`；`task<void>` 得到 `status<error_code>`；`task<expected<T, E>>` 保留同一类型，但要求 `E` 能由 `error_code` 构造。
+- 首次 `block_on` 会自动启动；`runtime.start()` 是可选的提前检查入口，返回 `status<error_code>`，失败无需依赖异常。
 - Runtime 可被多次 `block_on` 复用，但**不能并发调用**，也不能在 `block_on` 活动期间销毁。
 - 根任务完成不会自动取消子任务；detached 子任务不得引用已经销毁的根作用域状态。
+
+```cpp
+if (auto started = runtime.start(); !started) {
+    // 可选：在创建/提交根任务前处理启动失败
+    return 1;
+}
+auto result = runtime.block_on(work()); // 仍须检查运行期间的失败
+```
+
+首次后端故障是粘性的：Runtime 被毒化直到销毁，关闭准入，并通过正常 poll/wake 路径请求所有已注册根任务取消，包括正在等待 Event/通道的任务。定时器等待报告故障；由故障打断的 timeout 不是普通到期。就绪后端排空时仍服务描述符移除命令。达到静默后，即使根任务成功，`block_on` 也返回该故障；之后的 `start()` / `block_on` 同样报告粘性故障。
+
+排空仍是协作式的，绝不强制销毁帧。不合作 CPU 任务、外部 awaiter 或屏蔽取消的等待可能阻止排空；完成型 I/O 的请求和缓冲区必须保留到安全退休。真实完成队列传输故障若使在途内核请求无法安全退休，仍会诊断后终止，不能把取消提交成功或关闭驱动当作已完成。OOM、内部不变量和无效/已消费的 join handle 同样保留终止策略。
 
 ::: warning 这不是通用结构化并发作用域
 Muxio 的 `block_on` 会等待所有已接纳工作结束，但不会在根任务结束时撤销兄弟任务。需要“父退出即取消全部子任务”的语义时，使用 `JoinSet` 或显式取消源，见[任务与结构化并发](/guide/tasks)。
@@ -75,7 +87,7 @@ Muxio 的 `block_on` 会等待所有已接纳工作结束，但不会在根任�
 
 ## 关闭与外部提交
 
-`Runtime::shutdown()` 停止新的外部准入，但让已接纳的工作完成，包括运行中任务在 draining 期间提交的嵌套与 detached 清理。下一次 `block_on` 会重新打开 Runtime。
+`Runtime::shutdown()` 停止新的外部准入，但让已接纳的工作完成，包括运行中任务在 draining 期间提交的嵌套与 detached 清理。普通 shutdown 后下一次 `block_on` 会重新打开 Runtime；粘性后端故障则必须销毁 Runtime，不会重开。
 
 跨线程提交使用 `RuntimeHandle`：
 

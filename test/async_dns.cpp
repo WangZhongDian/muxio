@@ -90,7 +90,9 @@ static mx::task<mx::expected<bool, mx::error_code>> hostname_connect_probe() {
     REQUIRE(bound.has_value());
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(echo_once(std::move(listener), "dns"));
+    auto server_admission = mx::spawn(echo_once(std::move(listener), "dns"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
 
     auto client = co_await net::connect("localhost", port);
     REQUIRE(client.has_value());
@@ -110,7 +112,9 @@ static mx::task<mx::expected<bool, mx::error_code>> string_connect_probe() {
     REQUIRE(bound.has_value());
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(echo_once(std::move(listener), "string"));
+    auto server_admission = mx::spawn(echo_once(std::move(listener), "string"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
 
     auto client = co_await net::connect("127.0.0.1:" + std::to_string(port));
     REQUIRE(client.has_value());
@@ -142,7 +146,9 @@ static mx::task<mx::expected<bool, mx::error_code>> ipv6_string_connect_probe() 
     }
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(echo_once(std::move(listener), "v6dns"));
+    auto server_admission = mx::spawn(echo_once(std::move(listener), "v6dns"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto client = co_await net::connect("[::1]:" + std::to_string(port));
     REQUIRE(client.has_value());
     auto sent = co_await client->write_all("v6dns");
@@ -164,7 +170,9 @@ static mx::task<mx::expected<bool, mx::error_code>> race_probe() {
     }
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(echo_once(std::move(listener), "race"));
+    auto server_admission = mx::spawn(echo_once(std::move(listener), "race"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
 
     // The IPv4 candidate has no listener and must lose; the IPv6 candidate
     // succeeds, and the failing attempt is drained before the winner escapes.

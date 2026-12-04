@@ -63,7 +63,7 @@ pnpm docs:preview    # 预览构建产物
 
 提交前逐项确认：
 
-- [ ] 公共 API 的失败路径都返回 `expected` / `status`，没有隐式终止。
+- [ ] 环境、准入和启动失败返回 `expected` / `status`；OOM、内部不变量和无效 join 仍有明确的致命诊断。
 - [ ] 热路径没有 `malloc` / `new` / 全局锁 / 多余系统调用。
 - [ ] 新的调度节点复用 `Runnable`，没有额外分配。
 - [ ] `Waker` 仍然是 16 字节。

@@ -78,16 +78,27 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
   bodies in long-lived programs.
 
 ### Coroutine conventions
-- Execution boundaries are transparent: `block_on(task<T>)` and
-  `co_await JoinHandle<T>` return `T` unchanged; `spawn(task<T>)` returns
-  `JoinHandle<T>` and `detach(task<T>)` returns `void`. Never add a runtime
-  `expected<..., error_code>` layer around a task value.
+- Await boundaries are transparent: `co_await task<T>` and
+  `co_await JoinHandle<T>` return `T` unchanged. The fallible execution entry
+  `block_on(task<T>)` uses a single result: plain `T` becomes
+  `expected<T, error_code>`, `void` becomes `status<error_code>`, and an existing
+  `expected<V, E>` stays unchanged. Never nest an extra runtime `expected`.
+- Submission is distinct from completion: `spawn(task<T>)` returns
+  `expected<JoinHandle<T>, error_code>` and `detach(task<T>)` returns
+  `status<error_code>`. Check admission before consuming the real handle.
+  On partial fan-out failure, cancel and join accepted children before leaving
+  any scope containing state they borrow.
 - A task value that is already an `expected<T, E>` keeps that single error
-  layer. `timeout` and blocking waits flatten it instead of nesting, so their
-  new failures (timeout/cancellation) must be expressible in `E`; the existing
-  constraints require `E` to be constructible from `error_code`. Misuse
-  (invalid task, no active runtime, concurrent `block_on`) is a fatal contract
-  violation; `RuntimeHandle`/`JoinSet` admission remains explicitly fallible.
+  layer. `block_on`, `timeout` and blocking waits flatten it instead of nesting,
+  so their new failures must be expressible in `E`; `RuntimeResult` /
+  `RuntimeError` require `E` to be constructible from `error_code`. Map a
+  business-only error domain explicitly at the application boundary.
+- Environment/admission/startup failures return errors, including invalid root
+  tasks, missing runtime for submission, and concurrent `block_on`. Internal
+  corruption and invalid/consumed join handles remain diagnosed fatal contract
+  violations; do not turn them into fabricated task values.
+- Thread creation uses the fallible native thread primitive, never std::thread
+  construction on library execution paths. OOM remains a separate fatal policy.
 - `task<T>` is lazy (`initial_suspend` = `suspend_always`).
 - `final_suspend` uses symmetric transfer. Never change it to `suspend_never`.
 - Detached tasks self-destroy via the in-frame `Reaper`. **Never `destroy()` yourself inside `final_suspend`.**
@@ -122,8 +133,11 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Keep readiness registration persistent for the descriptor lifetime on
   epoll/kqueue. Do not add per-operation `epoll_ctl` or a second waiter in the
   same direction there. Completion backends own one request per operation and
-  must publish the waker before marking the request done; cancellation waits
-  for the kernel completion before the coroutine frame is released.
+  must finish publishing the waker before marking the request done; `done` is
+  the final callback-retirement fence. Cancellation requests kernel cancellation
+  without an early readiness wake: the target completion supplies the only wake,
+  so no stale readiness can resume a later, unrelated await. The coroutine frame
+  stays alive until that kernel completion and wake have both retired.
 - Hostname `connect` resolves through the blocking pool and races every
   returned address; losers are cancelled and drained before returning.
 - Vectored I/O is capped at `max_iovecs` (64) without allocating an iovec array.

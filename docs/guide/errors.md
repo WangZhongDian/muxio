@@ -1,12 +1,12 @@
 # 错误处理与 flow
 
-Muxio 在编译期禁用异常。所有失败都是普通返回值：系统边界用 `std::error_code`，业务边界用你选择的错误类型。
+Muxio 在编译期禁用异常。可恢复的环境、准入和启动失败是普通返回值：系统边界用 `std::error_code`，业务边界用你选择的错误类型。OOM、内部不变量和无效/已消费的 join handle 仍会诊断后终止。
 
 ## 基本词汇
 
 ```cpp
 using error_code = std::error_code;                       // muxio::error_code
-template <typename T, typename E = error_code>
+template <typename T, typename E>
 using expected = std::expected<T, E>;                     // muxio::expected
 
 template <typename E>
@@ -30,27 +30,39 @@ muxio::task<muxio::status<muxio::error_code>> flush() {
 }
 ```
 
-## 执行边界不制造额外错误层
+## await 透明，执行入口只有一层结果
 
-`block_on`、`spawn`/join 是透明的执行边界：
+| 任务类型 | `co_await task` / `co_await JoinHandle` | `block_on` |
+| --- | --- | --- |
+| `task<int>` | `int` | `expected<int, error_code>` |
+| `task<void>` | `void` | `status<error_code>` |
+| `task<expected<T, E>>` | `expected<T, E>` | `expected<T, E>` |
 
-| 任务类型 | `block_on` / `co_await JoinHandle` |
-| --- | --- |
-| `task<int>` | `int` |
-| `task<void>` | `void` |
-| `task<expected<T, E>>` | `expected<T, E>` |
+`block_on` 必须能报告启动、准入和运行时故障，所以已有错误域的 `E` 必须可由 `error_code` 构造。`timeout`、`spawn_blocking` 的等待结果使用同样的扁平化规则，不再嵌套一层。
 
-运行时不会因为调度、准入或取消再包一层 `expected`。没有活动运行时、空任务、并发调用同一个 Runtime 属于契约误用；需要显式观察外部准入失败时使用 `RuntimeHandle`。
+`spawn(task<T>)` 的**提交结果**是 `expected<JoinHandle<T>, error_code>`；`detach(task)` 是 `status<error_code>`。先检查提交，再 await 真正的 handle，得到任务实际的 `T`。没有活动运行时、无效根任务和并发 `block_on` 都返回错误；无效/已消费的 join handle 不会被伪造成任务结果。
 
-`timeout` 和 `spawn_blocking` 会在结果之外增加一个真实失败来源，因此只增加**一层**：
+业务内部可以使用不能从系统错误构造的类型，只在执行边界映射：
 
-| 输入值 | 结果 |
-| --- | --- |
-| `T` | `expected<T, error_code>` |
-| `expected<T, E>` | `expected<T, E>` |
-| `void` | `status<error_code>` |
+```cpp
+struct BusinessError { int code; }; // 不可由 error_code 构造
+struct EntryError {
+    std::variant<BusinessError, muxio::error_code> cause;
+    explicit EntryError(BusinessError error) : cause(error) {}
+    explicit EntryError(muxio::error_code error) : cause(error) {}
+};
 
-使用自定义 `E` 时，`E` 必须能表达超时和取消（可由此处的 `error_code` 构造）；否则在编译期拒绝，而不是偷偷嵌套一层。
+// business() -> task<expected<int, BusinessError>>
+auto result = runtime.block_on(
+    muxio::flow(business())
+        .map_error([](BusinessError error) { return EntryError{error}; })
+        .run()); // expected<int, EntryError>
+
+// 编译期拒绝：BusinessError 不满足入口的 RuntimeError 约束
+// auto invalid = runtime.block_on(business());
+```
+
+可选 `runtime.start()` 提前启动 worker 与事件服务，构造函数不创建 OS 线程；`block_on` 使用相同的启动路径，也返回启动失败。首次后端故障粘性毒化 Runtime 并请求根任务取消，达到静默后覆盖根任务成功结果。排空是协作式的，不能保证内核无法退休请求或不合作任务也能安全恢复，见[运行时](/guide/runtime)。
 
 ## 两种传播风格
 
@@ -98,7 +110,7 @@ return muxio::flow(connect(endpoint))
 | `tap(f)` | `const V& -> 可忽略` | `task<expected<V, E>>` |
 | `tap_error(f)` | `const E& -> 可忽略` | `task<expected<V, E>>` |
 
-`run()` 产生一个普通的惰性 `task`，因此 `block_on`、`co_await`、`spawn`、`detach`、`timeout` 和取消都照常工作。
+`run()` 产生一个普通的惰性 `task`；await 和准入 API 的规则不变，`block_on` / `timeout` 仍要求运行时可表达的错误域。
 
 ### 错误域是显式的
 
@@ -130,7 +142,11 @@ return muxio::flow(muxio::io::net::TcpListener::bind(endpoint))
 ## 完整例子
 
 ```cpp
-struct AppError { int code; };
+struct AppError {
+    int code;
+    explicit AppError(int value) : code(value) {}
+    explicit AppError(muxio::error_code error) : code(error.value()) {}
+};
 
 AppError to_app_error(muxio::error_code error) {
     return AppError{error.value()};
@@ -181,7 +197,7 @@ muxio::task<std::expected<std::string, AppError>> fetch() {
 | `operation_canceled` | 任何取消感知等待点 |
 | `timed_out` | `timeout` 到期 |
 | `operation_not_permitted` | 没有活动运行时、空 handle、无效 token |
-| `state_not_recoverable` | 已消费的句柄、内部状态丢失 |
+| `state_not_recoverable` | 可报告的运行时服务状态故障（不包括无效 join 契约） |
 | `message_size` | 编解码器超过长度上限 |
 | `no_message_available` | 对端关闭 / EOF |
 | `operation_in_progress` | epoll/kqueue 上同一方向已有并发操作 |

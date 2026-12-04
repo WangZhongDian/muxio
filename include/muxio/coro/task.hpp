@@ -101,6 +101,7 @@ struct TaskControl : Runnable, CancellationState {
     bool tracked = false;
     detail::PollBudget budget{};
     detail::TaskDiagnostics diagnostics{};
+    RuntimeTaskNode runtime_node{};
 
     TaskControl() noexcept { run_fn_ = &run; }
 
@@ -229,6 +230,7 @@ struct TaskControl : Runnable, CancellationState {
     void finish_completed() noexcept {
         bool reclaim = false;
         acquire();
+        runtime->unregister_task(runtime_node);
         finish_task();
         diagnostics.unregister_task();
         // Publish completion and retire running/scheduled in one transition.
@@ -372,7 +374,15 @@ struct TaskPromiseBase : TaskResultStorage<T> {
         return Waker{control_, &TaskControl::wake};
     }
 
-    void schedule() noexcept { control().schedule(); }
+    void schedule() noexcept {
+        auto& root = control();
+        root.runtime_node.task = &root;
+        root.runtime_node.cancel = [](void* task) noexcept {
+            static_cast<TaskControl*>(task)->cancel();
+        };
+        root.runtime->register_task(root.runtime_node);
+        root.schedule();
+    }
     void cancel() noexcept { control().cancel(); }
     [[nodiscard]] bool completed(Handle) const noexcept { return control_->completed(); }
 

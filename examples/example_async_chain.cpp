@@ -18,6 +18,15 @@ struct AppError {
     int code;
 };
 
+struct EntryError {
+    int code;
+    explicit EntryError(mx::error_code error) : code(error.value()) {}
+    explicit EntryError(AppError error) : code(error.code) {}
+};
+
+// AppError itself cannot represent runtime failures, so block_on(fetch()) is
+// rejected. Map only the execution root into a runtime-capable error domain.
+
 AppError to_app_error(mx::error_code error) { return AppError{error.value()}; }
 
 mx::task<std::expected<int, mx::error_code>> connect() {
@@ -100,21 +109,30 @@ mx::task<std::expected<std::string, AppError>> fetch_failed() {
 int main() {
     mx::LocalRuntime runtime;
 
-    auto fetched = runtime.block_on(fetch());
+    auto fetched = runtime.block_on(
+        mx::flow(fetch())
+            .map_error([](AppError error) { return EntryError{error}; })
+            .run());
     if (!fetched) {
         std::printf("fetch failed unexpectedly\n");
         return 1;
     }
     std::printf("success: %s\n", fetched->c_str());
 
-    auto recovered = runtime.block_on(fetch_recovered());
+    auto recovered = runtime.block_on(
+        mx::flow(fetch_recovered())
+            .map_error([](AppError error) { return EntryError{error}; })
+            .run());
     if (!recovered) {
         std::printf("recovery failed unexpectedly\n");
         return 1;
     }
     std::printf("recovered: %s\n", recovered->c_str());
 
-    auto failed = runtime.block_on(fetch_failed());
+    auto failed = runtime.block_on(
+        mx::flow(fetch_failed())
+            .map_error([](AppError error) { return EntryError{error}; })
+            .run());
     if (failed) {
         std::printf("failure was not propagated\n");
         return 1;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <ctime>
 #include <expected>
+#include <mutex>
 #include <system_error>
 #include <utility>
 
@@ -29,6 +30,9 @@ enum class IoArm : std::uint8_t {
 /// Persistent kqueue registration shared by both filters. Read and write
 /// waiters are independent so one stream supports full-duplex operations.
 struct IoRegistration {
+    std::atomic<IoRegistration*> next_{nullptr};
+    std::atomic<bool> command_done_{true};
+    bool remove_command_ = false;
     int fd = -1;
     error_code submit_error{};
     Waker read_waker{};
@@ -66,7 +70,7 @@ struct IoRegistration {
 
     [[nodiscard]] IoArm arm(bool read, Waker waker) noexcept {
         lock();
-        if (closed.load(std::memory_order_acquire)) {
+        if (closed.load(std::memory_order_acquire) || submit_error) {
             unlock();
             return IoArm::closed;
         }
@@ -217,6 +221,10 @@ public:
 
     [[nodiscard]] auto add(IoRegistration* registration, int fd) noexcept
         -> status<error_code> {
+        std::lock_guard lock{registry_mutex_};
+        if (failed_) {
+            return fail(failure_);
+        }
         if (auto opened = open(); !opened) {
             return opened;
         }
@@ -242,6 +250,7 @@ public:
     }
 
     void remove(IoRegistration* registration) noexcept {
+        std::lock_guard lock{registry_mutex_};
         if (registration == nullptr ||
             !registration->registered.load(std::memory_order_acquire)) {
             return;
@@ -263,10 +272,29 @@ public:
         registration->registered_next_ = nullptr;
     }
 
+    /// Serialize with foreign add/remove calls so a woken worker cannot reclaim
+    /// a registration until every failure notification has been published.
+    void fail_all(error_code error) noexcept {
+        std::lock_guard lock{registry_mutex_};
+        if (failed_) {
+            return;
+        }
+        failure_ = error;
+        failed_ = true;
+        for (IoRegistration* registration = registrations_; registration != nullptr;) {
+            IoRegistration* next = registration->registered_next_;
+            registration->set_error(failure_);
+            registration->notify_error();
+            registration = next;
+        }
+    }
+
     void detach_all() noexcept {
+        std::lock_guard lock{registry_mutex_};
         for (IoRegistration* registration = registrations_; registration != nullptr;
              registration = registration->registered_next_) {
             registration->registered.store(false, std::memory_order_release);
+            registration->command_done_.store(true, std::memory_order_release);
             registration->read_armed = false;
             registration->write_armed = false;
             registration->read_waker = {};
@@ -277,6 +305,12 @@ public:
     }
 
     [[nodiscard]] auto wait(int timeout_ms) noexcept -> status<error_code> {
+        {
+            std::lock_guard lock{registry_mutex_};
+            if (failed_) {
+                return fail(failure_);
+            }
+        }
         if (kq_ < 0) {
             if (timeout_ms > 0) {
                 timespec req{timeout_ms / 1000, (timeout_ms % 1000) * 1'000'000L};
@@ -334,9 +368,16 @@ private:
     int kq_ = -1;
     int wake_pipe_[2] = {-1, -1};
     IoRegistration* registrations_ = nullptr;
+    std::mutex registry_mutex_{};
+    error_code failure_{};
+    bool failed_ = false;
     struct kevent events_[max_events]{};
 };
 
 using backend_driver = KqueueDriver;
 
 } // namespace muxio
+
+// Serialize descriptor registration retirement with event-batch dispatch. A
+// foreign close must not release udata storage while kevent's batch holds it.
+#define MUXIO_IO_COMMANDS 1

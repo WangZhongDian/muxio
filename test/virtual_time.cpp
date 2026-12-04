@@ -37,9 +37,25 @@ mx::task<void> sleep_mark(std::chrono::nanoseconds delay, int marker,
 
 mx::task<mx::expected<bool, mx::error_code>> ordered_sleeps(
     std::array<int, 3>& order, std::atomic<int>& next) {
-    auto a = mx::spawn(sleep_mark(30ms, 30, order, next));
-    auto b = mx::spawn(sleep_mark(10ms, 10, order, next));
-    auto c = mx::spawn(sleep_mark(20ms, 20, order, next));
+    auto a_admission = mx::spawn(sleep_mark(30ms, 30, order, next));
+    if (!a_admission) co_return mx::fail(a_admission.error());
+    auto a = std::move(*a_admission);
+    auto b_admission = mx::spawn(sleep_mark(10ms, 10, order, next));
+    if (!b_admission) {
+        if (a.valid()) a.cancel();
+        if (a.valid()) (void)co_await a;
+        co_return mx::fail(b_admission.error());
+    }
+    auto b = std::move(*b_admission);
+    auto c_admission = mx::spawn(sleep_mark(20ms, 20, order, next));
+    if (!c_admission) {
+        if (a.valid()) a.cancel();
+        if (b.valid()) b.cancel();
+        if (a.valid()) (void)co_await a;
+        if (b.valid()) (void)co_await b;
+        co_return mx::fail(c_admission.error());
+    }
+    auto c = std::move(*c_admission);
     co_await std::move(a);
     co_await std::move(b);
     co_await std::move(c);
@@ -133,7 +149,7 @@ void run_scenarios(Runtime& runtime, mx::ManualClock& clock) {
     clock.set_ns(0);
     {
         auto result = runtime.block_on(retry_backoff());
-        CHECK(result);
+        CHECK(result && *result);
         CHECK(clock.now_ns() == ms_ns(50));
     }
 
@@ -148,14 +164,14 @@ void run_scenarios(Runtime& runtime, mx::ManualClock& clock) {
     clock.set_ns(0);
     {
         auto result = runtime.block_on(interval_ticks());
-        CHECK(result);
+        CHECK(result && *result);
         CHECK(clock.now_ns() == ms_ns(30));
     }
 
     clock.set_ns(0);
     {
         auto result = runtime.block_on(sleep_until_deadline());
-        CHECK(result);
+        CHECK(result && *result);
         // sleep_until is expressed in steady-clock terms, so mapping it into
         // virtual time includes the real microseconds between building the
         // time_point and arming the awaiter.

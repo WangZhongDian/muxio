@@ -309,9 +309,18 @@ mx::task<mx::expected<bool, mx::error_code>> async_backpressure_queued_senders()
         auto clone = clone_sender(pair.sender);
         auto&& _muxio_try_288 = clone;
         if (!_muxio_try_288) co_return mx::fail(std::move(_muxio_try_288).error());
-        senders[static_cast<std::size_t>(index)] =
-            mx::spawn(observed_send_owned(std::move(*clone), index + 2,
+        auto admission = mx::spawn(observed_send_owned(std::move(*clone), index + 2,
                                           registered[static_cast<std::size_t>(index)]));
+        if (!admission) {
+            for (auto& accepted : senders) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : senders) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        senders[static_cast<std::size_t>(index)] = std::move(*admission);
         REQUIRE(senders[static_cast<std::size_t>(index)].valid());
         auto&& _muxio_try_294 = co_await registered[static_cast<std::size_t>(index)].wait();
         if (!_muxio_try_294) co_return mx::fail(std::move(_muxio_try_294).error());
@@ -406,8 +415,10 @@ mx::task<mx::expected<bool, mx::error_code>> receiver_close_wakes_senders_and_dr
     if (!_muxio_try_375) co_return mx::fail(std::move(_muxio_try_375).error());
 
     mx::sync::Event registered;
-    auto blocked = mx::spawn(observed_send_live(
+    auto blocked_admission = mx::spawn(observed_send_live(
         pair.sender, LivePayload{live, 32}, registered));
+    if (!blocked_admission) co_return mx::fail(blocked_admission.error());
+    auto blocked = std::move(*blocked_admission);
     REQUIRE(blocked.valid());
     auto&& _muxio_try_383 = co_await registered.wait();
     if (!_muxio_try_383) co_return mx::fail(std::move(_muxio_try_383).error());
@@ -434,8 +445,10 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_reservation_pr
     auto&& _muxio_try_401 = pair.sender.try_send(LivePayload{live, 41});
     if (!_muxio_try_401) co_return mx::fail(std::move(_muxio_try_401).error());
     mx::sync::Event registered;
-    auto blocked = mx::spawn(observed_send_live(
+    auto blocked_admission = mx::spawn(observed_send_live(
         pair.sender, LivePayload{live, 42}, registered));
+    if (!blocked_admission) co_return mx::fail(blocked_admission.error());
+    auto blocked = std::move(*blocked_admission);
     REQUIRE(blocked.valid());
     auto&& _muxio_try_408 = co_await registered.wait();
     if (!_muxio_try_408) co_return mx::fail(std::move(_muxio_try_408).error());
@@ -472,7 +485,9 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_receive_before_grant_prese
     if (!_muxio_try_434) co_return mx::fail(std::move(_muxio_try_434).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receive_int(pair.receiver, observation));
+    auto receiving_admission = mx::spawn(observed_receive_int(pair.receiver, observation));
+    if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+    auto receiving = std::move(*receiving_admission);
     REQUIRE(receiving.valid());
     auto&& _muxio_try_441 = co_await observation.registered.wait();
     if (!_muxio_try_441) co_return mx::fail(std::move(_muxio_try_441).error());
@@ -503,7 +518,9 @@ mx::task<mx::expected<bool, mx::error_code>> receive_grant_cancellation_returns_
         if (!_muxio_try_462) co_return mx::fail(std::move(_muxio_try_462).error());
         auto pair = std::move(*made);
         ReceiveObservation observation;
-        auto receiving = mx::spawn(observed_receive_int(pair.receiver, observation));
+        auto receiving_admission = mx::spawn(observed_receive_int(pair.receiver, observation));
+        if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+        auto receiving = std::move(*receiving_admission);
         REQUIRE(receiving.valid());
         auto&& _muxio_try_469 = co_await observation.registered.wait();
         if (!_muxio_try_469) co_return mx::fail(std::move(_muxio_try_469).error());
@@ -549,7 +566,9 @@ mx::task<mx::expected<bool, mx::error_code>> concurrent_producers_move_only_no_l
     if (!_muxio_try_505) co_return mx::fail(std::move(_muxio_try_505).error());
     auto pair = std::move(*made);
 
-    auto consumer = mx::spawn(consume_counted(pair.receiver, stats, total_values));
+    auto consumer_admission = mx::spawn(consume_counted(pair.receiver, stats, total_values));
+    if (!consumer_admission) co_return mx::fail(consumer_admission.error());
+    auto consumer = std::move(*consumer_admission);
     REQUIRE(consumer.valid());
     mx::sync::Event start;
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, producer_count> producers{};
@@ -557,10 +576,21 @@ mx::task<mx::expected<bool, mx::error_code>> concurrent_producers_move_only_no_l
         auto clone = clone_sender(pair.sender);
         auto&& _muxio_try_516 = clone;
         if (!_muxio_try_516) co_return mx::fail(std::move(_muxio_try_516).error());
-        producers[static_cast<std::size_t>(producer)] =
-            mx::spawn(produce_counted(
+        auto admission = mx::spawn(produce_counted(
                 std::move(*clone), start, stats,
                 producer * values_per_producer, values_per_producer));
+        if (!admission) {
+            if (consumer.valid()) consumer.cancel();
+            for (auto& accepted : producers) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            if (consumer.valid()) (void)co_await consumer;
+            for (auto& accepted : producers) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        producers[static_cast<std::size_t>(producer)] = std::move(*admission);
         REQUIRE(producers[static_cast<std::size_t>(producer)].valid());
     }
     start.set();
@@ -598,10 +628,19 @@ mx::task<mx::expected<bool, mx::error_code>> sender_fifo_fairness() {
         auto clone = clone_sender(pair.sender);
         auto&& _muxio_try_552 = clone;
         if (!_muxio_try_552) co_return mx::fail(std::move(_muxio_try_552).error());
-        senders[static_cast<std::size_t>(index)] =
-            mx::spawn(observed_send_int(
+        auto admission = mx::spawn(observed_send_int(
                 *clone, index,
                 registered[static_cast<std::size_t>(index)]));
+        if (!admission) {
+            for (auto& accepted : senders) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : senders) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        senders[static_cast<std::size_t>(index)] = std::move(*admission);
         REQUIRE(senders[static_cast<std::size_t>(index)].valid());
         auto&& _muxio_try_558 = co_await registered[static_cast<std::size_t>(index)].wait();
         if (!_muxio_try_558) co_return mx::fail(std::move(_muxio_try_558).error());
@@ -634,7 +673,9 @@ mx::task<mx::expected<bool, mx::error_code>> foreign_thread_try_send_active_loca
     if (!_muxio_try_580) co_return mx::fail(std::move(_muxio_try_580).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receive_int(pair.receiver, observation));
+    auto receiving_admission = mx::spawn(observed_receive_int(pair.receiver, observation));
+    if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+    auto receiving = std::move(*receiving_admission);
     REQUIRE(receiving.valid());
     auto&& _muxio_try_587 = co_await observation.registered.wait();
     if (!_muxio_try_587) co_return mx::fail(std::move(_muxio_try_587).error());
@@ -707,7 +748,9 @@ mx::task<mx::expected<bool, mx::error_code>> repeated_close_send_recv_stress() {
             auto&& _muxio_try_639 = pair.sender.try_send(iteration);
             if (!_muxio_try_639) co_return mx::fail(std::move(_muxio_try_639).error());
             mx::sync::Event registered;
-            auto blocked = mx::spawn(observed_send_int(pair.sender, iteration, registered));
+            auto blocked_admission = mx::spawn(observed_send_int(pair.sender, iteration, registered));
+            if (!blocked_admission) co_return mx::fail(blocked_admission.error());
+            auto blocked = std::move(*blocked_admission);
             REQUIRE(blocked.valid());
             auto&& _muxio_try_645 = co_await registered.wait();
             if (!_muxio_try_645) co_return mx::fail(std::move(_muxio_try_645).error());

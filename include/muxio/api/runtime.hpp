@@ -32,6 +32,22 @@ class RuntimeHandle;
 template <Scheduler S>
 class Runtime {
 private:
+    class EntryGuard {
+    public:
+        explicit EntryGuard(std::atomic_flag& gate) noexcept
+            : gate_(gate), acquired_(!gate.test_and_set(std::memory_order_acquire)) {}
+        ~EntryGuard() {
+            if (acquired_) gate_.clear(std::memory_order_release);
+        }
+        [[nodiscard]] bool acquired() const noexcept { return acquired_; }
+        EntryGuard(const EntryGuard&) = delete;
+        EntryGuard& operator=(const EntryGuard&) = delete;
+
+    private:
+        std::atomic_flag& gate_;
+        bool acquired_;
+    };
+
     class RunGuard {
     public:
         explicit RunGuard(RuntimeContext& context) noexcept : context_(context) {
@@ -130,24 +146,33 @@ public:
     /// next block_on reopens the runtime.
     status<error_code> shutdown() noexcept { return context_.shutdown(); }
 
-    /// Start the event backend explicitly and observe its error. `block_on`
-    /// starts it automatically; a failure there is a fatal runtime error
-    /// because the task value cannot represent a second error domain.
+    /// Start all execution services without admitting tasks. Optional: block_on
+    /// performs the same fallible initialization before binding its root task.
     [[nodiscard]] status<error_code> start() noexcept {
-        return events_.start(S::background_events);
+        EntryGuard entry{entry_gate_};
+        if (!entry.acquired()) return fail(std::errc::operation_in_progress);
+        return start_services();
     }
 
-    /// Run one root task to quiescence and return its value unchanged. The task
-    /// owns its own error channel; the runtime never wraps it in another one.
-    template <TaskValue T>
-    [[nodiscard]] T block_on(
+    /// Run to quiescence with one error channel. An expected task value keeps
+    /// its domain; plain values and void gain the system error domain.
+    template <RuntimeResult T>
+    [[nodiscard]] auto block_on(
         task<T> t,
-        std::source_location created = std::source_location::current()) {
-        if (!t.valid()) {
-            detail::fatal("block_on requires a valid task");
+        std::source_location created = std::source_location::current())
+        -> typename detail::ResultTraits<T>::result_type {
+        using Result = typename detail::ResultTraits<T>::result_type;
+        EntryGuard entry{entry_gate_};
+        if (!entry.acquired()) {
+            return detail::fail_result<Result>(
+                std::make_error_code(std::errc::operation_in_progress));
         }
-        if (auto started = events_.start(S::background_events); !started) {
-            detail::fatal("block_on could not start the event backend");
+        if (!t.valid()) {
+            return detail::fail_result<Result>(
+                std::make_error_code(std::errc::invalid_argument));
+        }
+        if (auto started = start_services(); !started) {
+            return detail::fail_result<Result>(started.error());
         }
         if constexpr (requires(const S& s) { s.worker_count(); }) {
             context_.set_worker_count(scheduler_.worker_count());
@@ -156,7 +181,11 @@ public:
         }
         RunGuard run{context_};
         if (!run.activated()) {
-            detail::fatal("block_on requires an inactive runtime");
+            if (auto error = events_.io_error(); error) {
+                return detail::fail_result<Result>(error);
+            }
+            return detail::fail_result<Result>(
+                std::make_error_code(std::errc::operation_not_permitted));
         }
 
         auto h = t.release();
@@ -166,20 +195,39 @@ public:
         scheduler_.run(context_);
 
         auto& p = h.promise();
+        if (!context_.quiescent() || !p.control().completed()) [[unlikely]] {
+            detail::fatal("scheduler returned before accepted work retired");
+        }
+        if (auto error = events_.io_error(); error) {
+            // The executor must still drain every accepted task and kernel
+            // request. A backend fault never permits force-destroying frames.
+            p.control().reclaim_root();
+            return detail::fail_result<Result>(error);
+        }
         if (!p.has_result()) {
             detail::fatal("block_on task did not produce a result");
         }
         if constexpr (std::is_void_v<T>) {
             p.control().reclaim_root();
-            return;
+            return Result{};
         } else {
-            T out = std::move(*p.result_);
+            Result out{std::move(*p.result_)};
             p.control().reclaim_root();
             return out;
         }
     }
 
 private:
+    [[nodiscard]] status<error_code> start_services() noexcept {
+        if (auto error = events_.io_error(); error) return fail(error);
+        if constexpr (requires(S& scheduler) {
+                          { scheduler.start() } -> std::same_as<status<error_code>>;
+                      }) {
+            if (auto started = scheduler_.start(); !started) return started;
+        }
+        return events_.start(S::background_events);
+    }
+
     void bind_context() noexcept {
         // A policy without its own worker wake path (Local) must fall back to
         // the reactor notification lane.
@@ -210,15 +258,17 @@ private:
     RuntimeContext context_{};
     BlockingPool blocking_{};
     ClockSource* clock_ = &default_clock();
+    std::atomic_flag entry_gate_ = ATOMIC_FLAG_INIT;
 };
 
 using DefaultRuntime = Runtime<WorkStealingScheduler>;
 using LocalRuntime = Runtime<LocalScheduler>;
 
 /// Default entry point: cooperative work stealing on the detected core count.
-template <TaskValue T>
-[[nodiscard]] T block_on(
-    task<T> t, std::source_location created = std::source_location::current()) {
+template <RuntimeResult T>
+[[nodiscard]] auto block_on(
+    task<T> t, std::source_location created = std::source_location::current())
+    -> typename detail::ResultTraits<T>::result_type {
     DefaultRuntime runtime;
     return runtime.block_on(std::move(t), created);
 }
@@ -443,8 +493,7 @@ template <Scheduler S>
 
 namespace detail {
 
-/// Fallible admission helper used by owners that must report a rejected child
-/// (JoinSet) and by the fatal public spawn/detach contract.
+/// Fallible admission shared by public spawn and structured owners.
 template <TaskValue T>
 [[nodiscard]] auto spawn_admitted(
     task<T> t, std::source_location created = std::source_location::current())
@@ -490,27 +539,19 @@ template <TaskValue T>
 
 } // namespace detail
 
-/// Admit a child into the active runtime. Calling this outside a runtime or
-/// after shutdown violates the execution contract; use `RuntimeHandle::spawn`
-/// when a rejected external submission must be observed.
+/// Admit a child into the current runtime. Submission has its own result;
+/// awaiting an admitted handle still returns the child's value unchanged.
 template <TaskValue T>
 [[nodiscard]] auto spawn(
     task<T> t, std::source_location created = std::source_location::current())
-    -> JoinHandle<T> {
-    auto h = detail::spawn_admitted(std::move(t), created);
-    if (!h) {
-        detail::fatal("spawn requires an active runtime");
-    }
-    return std::move(*h);
+    -> expected<JoinHandle<T>, error_code> {
+    return detail::spawn_admitted(std::move(t), created);
 }
 
 template <TaskValue T>
-void detach(
+[[nodiscard]] status<error_code> detach(
     task<T> t, std::source_location created = std::source_location::current()) {
-    auto detached = detail::detach_admitted(std::move(t), created);
-    if (!detached) {
-        detail::fatal("detach requires an active runtime");
-    }
+    return detail::detach_admitted(std::move(t), created);
 }
 
 class YieldAwaitable {
@@ -599,6 +640,7 @@ public:
     [[nodiscard]] status<error_code> await_resume() noexcept {
         (void)cancellation_.disarm();
         retire();
+        if (entry_.error) return fail(entry_.error);
         if (cancelled_) {
             return fail(std::errc::operation_canceled);
         }
@@ -705,7 +747,8 @@ void timeout_on_timer(void* p) noexcept {
     auto* st = static_cast<TimeoutState<T>*>(p);
     int expected = TimeoutState<T>::outcome_none;
     (void)st->winner.compare_exchange_strong(
-        expected, TimeoutState<T>::outcome_timed_out, std::memory_order_acq_rel,
+        expected, st->timer.error ? TimeoutState<T>::outcome_cancelled
+                                  : TimeoutState<T>::outcome_timed_out, std::memory_order_acq_rel,
         std::memory_order_acquire);
     st->child->cancel();
 }
@@ -763,12 +806,11 @@ auto timeout(std::chrono::nanoseconds d, task<T> inner)
     -> task<typename detail::ResultTraits<T>::result_type> {
     using result_type = typename detail::ResultTraits<T>::result_type;
     detail::TimeoutState<T> st;
-    auto handle = spawn(std::move(inner));
+    auto admitted = spawn(std::move(inner));
+    if (!admitted) co_return detail::fail_result<result_type>(admitted.error());
+    auto handle = std::move(*admitted);
     st.child = &handle.handle().promise().control();
     st.runtime = t_runtime;
-    if (st.runtime == nullptr) [[unlikely]] {
-        detail::fatal("timeout requires an active runtime");
-    }
     // A non-positive timeout expires immediately. Casting a negative count
     // straight to uint64_t would instead produce a multi-century delay.
     const std::uint64_t delay_ns =

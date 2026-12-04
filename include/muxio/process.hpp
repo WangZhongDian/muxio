@@ -569,18 +569,30 @@ inline auto read_all(io::Fd fd) -> task<expected<std::string, error_code>> {
     }
     auto out_task = spawn(detail::read_all(std::move(*out_fd)));
     child.close_stdout();
+    if (!out_task) co_return fail(out_task.error());
     auto err_task = spawn(detail::read_all(std::move(*err_fd)));
     child.close_stderr();
+    if (!err_task) {
+        out_task->cancel();
+        (void)co_await std::move(*out_task);
+        co_return fail(err_task.error());
+    }
 
     auto status = co_await child.wait();
     if (!status) {
+        out_task->cancel();
+        err_task->cancel();
+        (void)co_await std::move(*out_task);
+        (void)co_await std::move(*err_task);
         co_return fail(status.error());
     }
-    auto out = co_await std::move(out_task);
+    auto out = co_await std::move(*out_task);
     if (!out) {
+        err_task->cancel();
+        (void)co_await std::move(*err_task);
         co_return fail(out.error());
     }
-    auto err = co_await std::move(err_task);
+    auto err = co_await std::move(*err_task);
     if (!err) {
         co_return fail(err.error());
     }

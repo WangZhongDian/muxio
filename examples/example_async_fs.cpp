@@ -180,17 +180,35 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
 
     std::atomic<bool> stop{false};
     std::atomic<std::size_t> ticks{0};
-    auto ticker = mx::spawn(heartbeat(stop, ticks));
+    auto ticker_submission = mx::spawn(heartbeat(stop, ticks));
+    if (!ticker_submission) {
+        co_return mx::fail(ticker_submission.error());
+    }
+    auto ticker = std::move(*ticker_submission);
 
     std::vector<child_handle> writers;
     writers.reserve(file_count);
     const auto write_start = std::chrono::steady_clock::now();
     for (std::size_t file = 0; file < file_count; ++file) {
-        writers.push_back(mx::spawn(
-            write_file(root + "/file_" + std::to_string(file) + ".bin", file)));
+        auto submitted = mx::spawn(
+            write_file(root + "/file_" + std::to_string(file) + ".bin", file));
+        if (!submitted) {
+            for (auto& child : writers) {
+                child.cancel();
+            }
+            for (auto& child : writers) {
+                (void)co_await std::move(child);
+            }
+            stop.store(true, std::memory_order_release);
+            (void)co_await std::move(ticker);
+            co_return mx::fail(submitted.error());
+        }
+        writers.push_back(std::move(*submitted));
     }
     auto writes = co_await join_children(writers);
     if (!writes) {
+        stop.store(true, std::memory_order_release);
+        (void)co_await std::move(ticker);
         co_return mx::fail(writes.error());
     }
     const auto write_end = std::chrono::steady_clock::now();
@@ -199,11 +217,25 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
     readers.reserve(file_count);
     const auto read_start = std::chrono::steady_clock::now();
     for (std::size_t file = 0; file < file_count; ++file) {
-        readers.push_back(mx::spawn(
-            read_file(root + "/file_" + std::to_string(file) + ".bin", file)));
+        auto submitted = mx::spawn(
+            read_file(root + "/file_" + std::to_string(file) + ".bin", file));
+        if (!submitted) {
+            for (auto& child : readers) {
+                child.cancel();
+            }
+            for (auto& child : readers) {
+                (void)co_await std::move(child);
+            }
+            stop.store(true, std::memory_order_release);
+            (void)co_await std::move(ticker);
+            co_return mx::fail(submitted.error());
+        }
+        readers.push_back(std::move(*submitted));
     }
     auto reads = co_await join_children(readers);
     if (!reads) {
+        stop.store(true, std::memory_order_release);
+        (void)co_await std::move(ticker);
         co_return mx::fail(reads.error());
     }
     const auto read_end = std::chrono::steady_clock::now();

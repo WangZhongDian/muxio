@@ -132,7 +132,10 @@ mx::task<mx::status<mx::error_code>> serve(net::TcpListener listener, std::size_
         }
         auto accepted = std::move(*accepted_result);
         std::printf("server: connection %zu accepted\n", id);
-        mx::detach(handle_connection(id, std::move(accepted)));
+        auto detached = mx::detach(handle_connection(id, std::move(accepted)));
+        if (!detached) {
+            co_return mx::fail(detached.error());
+        }
     }
     co_return mx::status<mx::error_code>{};
 }
@@ -215,19 +218,10 @@ mx::task<mx::status<mx::error_code>> recovered_demo(net::Endpoint offline) {
 // Demo driver
 // ---------------------------------------------------------------------------
 
-/// Why this driver stays a coroutine instead of a chain:
-///
-///   * it is not one value pipeline but a fan-out/join: bind, spawn two tasks,
-///     join both, and only then run the recovery demo;
-///   * its head is synchronous - `TcpListener::bind` and `mx::spawn` return
-///     `expected`, and chains exist only on `task<...>`;
-///   * `co_await JoinHandle` yields `expected<status<E>, E>`, two error layers
-///     that a chain cannot flatten, so a join node needs a manual inner check;
-///   * a chain threads exactly one value, so the listener/handles would have to
-///     be smuggled through a context struct between nodes.
-///
-/// The parts that *are* linear are chains (`echo_client`, `recovered_demo`), so
-/// the driver only sequences them.
+/// This driver is a fan-out/join rather than a one-value pipeline. Bind and
+/// spawn admission return expected; after checking admission, each JoinHandle
+/// yields the child's status directly. Flows can start from synchronous expected
+/// values too, but they do not replace the driver's two-branch join.
 mx::task<mx::status<mx::error_code>> demo(net::Endpoint endpoint) {
     auto bound = net::TcpListener::bind(endpoint);
     if (!bound) {
@@ -239,13 +233,25 @@ mx::task<mx::status<mx::error_code>> demo(net::Endpoint endpoint) {
     print_endpoint(local);
     std::printf("\n");
 
-    auto server = mx::spawn(serve(std::move(listener), messages.size()));
-    auto client = mx::spawn(run_client(local));
+    auto server_submission = mx::spawn(serve(std::move(listener), messages.size()));
+    if (!server_submission) {
+        co_return mx::fail(server_submission.error());
+    }
+    auto server = std::move(*server_submission);
+    auto client_submission = mx::spawn(run_client(local));
+    if (!client_submission) {
+        server.cancel();
+        (void)co_await std::move(server);
+        co_return mx::fail(client_submission.error());
+    }
+    auto client = std::move(*client_submission);
 
     // Both are joined, so a failed session or accept loop is reported here
     // instead of disappearing into the runtime's drain.
     auto client_status_result = co_await client;
     if (!client_status_result) {
+        server.cancel();
+        (void)co_await std::move(server);
         co_return mx::fail(std::move(client_status_result).error());
     }
     auto server_status_result = co_await server;

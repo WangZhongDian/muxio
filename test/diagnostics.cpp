@@ -35,7 +35,9 @@ bool same_file(std::string_view name) {
 mx::task<mx::expected<bool, mx::error_code>> snapshot_case(
     std::uint32_t& child_line, std::uint32_t& await_line) {
     child_line = __LINE__ + 1;
-    auto child = mx::spawn(suspended_child(await_line));
+    auto child_admission = mx::spawn(suspended_child(await_line));
+    if (!child_admission) co_return mx::fail(child_admission.error());
+    auto child = std::move(*child_admission);
     // Let the child reach its sleep and suspend.
     auto slept = co_await mx::sleep_for(1ms);
     if (!slept) {

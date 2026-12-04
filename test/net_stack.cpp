@@ -124,7 +124,9 @@ static mx::task<mx::expected<bool, mx::error_code>> ipv6_tcp_probe() {
     auto listener = std::move(*bound);
     REQUIRE(listener.local_endpoint().is_ipv6());
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(tcp_echo_once(std::move(listener), "ipv6"));
+    auto server_admission = mx::spawn(tcp_echo_once(std::move(listener), "ipv6"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto client = co_await net::connect(net::Endpoint{net::Ipv6Endpoint::loopback(port)});
     REQUIRE(client.has_value());
     auto sent = co_await client->write_all("ipv6");
@@ -148,7 +150,9 @@ static mx::task<mx::expected<bool, mx::error_code>> dual_stack_probe() {
     }
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(tcp_echo_once(std::move(listener), "dual"));
+    auto server_admission = mx::spawn(tcp_echo_once(std::move(listener), "dual"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto client = co_await net::connect(net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     REQUIRE(client.has_value());
     REQUIRE(client->local_endpoint().has_value());
@@ -225,8 +229,10 @@ static mx::task<mx::expected<bool, mx::error_code>> udp_pending_recv_probe() {
     REQUIRE(client.has_value());
     const net::Endpoint server_endpoint = server->local_endpoint();
     std::array<char, 32> buffer{};
-    auto pending = mx::spawn(
+    auto pending_admission = mx::spawn(
         udp_recv_once(std::move(*server), buffer.data(), buffer.size()));
+    if (!pending_admission) co_return mx::fail(pending_admission.error());
+    auto pending = std::move(*pending_admission);
     // Let the child submit its recv first; this is the EAGAIN path that a
     // completion backend must turn into a pending request rather than an
     // immediate operation_in_progress result.
@@ -290,7 +296,9 @@ static mx::task<mx::expected<bool, mx::error_code>> unix_stream_probe() {
     auto listener = std::move(*bound);
     REQUIRE(listener.local_endpoint().is_unix());
 
-    auto server = mx::spawn(unix_echo_once(std::move(listener), "unix-stream"));
+    auto server_admission = mx::spawn(unix_echo_once(std::move(listener), "unix-stream"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto client = co_await net::connect(*endpoint);
     REQUIRE(client.has_value());
     REQUIRE(client->peer_endpoint().has_value());
@@ -346,7 +354,9 @@ static mx::task<mx::expected<bool, mx::error_code>> socket_options_probe() {
     auto bound = net::TcpListener::bind(net::Ipv4Endpoint::loopback(0));
     REQUIRE(bound.has_value());
     auto listener = std::move(*bound);
-    auto server = mx::spawn(tcp_echo_once(std::move(listener), "opts"));
+    auto server_admission = mx::spawn(tcp_echo_once(std::move(listener), "opts"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto client = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(listener.local_port())});
     REQUIRE(client.has_value());
@@ -482,8 +492,10 @@ static mx::task<mx::expected<bool, mx::error_code>> vectored_probe() {
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
     std::array<char, 11> received{};
-    auto server = mx::spawn(
+    auto server_admission = mx::spawn(
         vectored_echo_once(std::move(listener), received.data(), received.size()));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
 
     auto client = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});

@@ -329,17 +329,31 @@ auto select_branch(F factory) -> task<select_stored_t<F>> {
     }
 }
 
+/// Fork an already-admitted operation into implementation-owned branches.
+/// Unlike public submission this never crosses an admission boundary: the
+/// parent retains active work until the barrier has joined every branch, and
+/// binding/scheduling performs no system operation that can be rejected.
+template <TaskValue T>
+[[nodiscard]] auto fork_branch(task<T> child) -> JoinHandle<T> {
+    if (!child.valid() || t_runtime == nullptr) [[unlikely]] {
+        fatal("combinator requires valid tasks in an active runtime");
+    }
+    auto h = child.release();
+    h.promise().bind(t_runtime, true);
+    h.promise().schedule();
+    return JoinHandle<T>{h};
+}
+
 template <SelectBranch F>
-auto spawn_select_branch(F factory)
-    -> JoinHandle<select_stored_t<F>> {
+auto make_select_branch(F factory) -> task<select_stored_t<F>> {
     using awaitable_type = std::remove_cvref_t<std::invoke_result_t<F&>>;
     if constexpr (IsTask<awaitable_type>::value &&
                   !std::is_void_v<select_await_result_t<F>>) {
         // A task is already an owning coroutine; spawn it directly instead of
         // adding a wrapper frame.
-        return spawn(factory());
+        return factory();
     } else {
-        return spawn(select_branch(std::move(factory)));
+        return select_branch(std::move(factory));
     }
 }
 
@@ -356,11 +370,14 @@ template <TaskValue... Ts>
         co_return std::tuple<detail::select_value_t<Ts>...>{};
     } else {
         std::tuple<task<Ts>...> pending{std::move(tasks)...};
+        std::apply([](const auto&... child) {
+            if (!(child.valid() && ...)) detail::fatal("when_all requires valid tasks");
+        }, pending);
         std::tuple<JoinHandle<Ts>...> handles;
         detail::BarrierState<sizeof...(Ts)> barrier;
         auto spawn_one = [&]<std::size_t Index>() {
             std::get<Index>(handles) =
-                spawn(std::move(std::get<Index>(pending)));
+                detail::fork_branch(std::move(std::get<Index>(pending)));
             auto& control =
                 std::get<Index>(handles).handle().promise().control();
             barrier.children[Index] = &control;
@@ -392,13 +409,16 @@ template <typename E, TaskValue... Ts>
     } else {
         std::tuple<task<std::expected<Ts, E>>...> pending{
             std::move(tasks)...};
+        std::apply([](const auto&... child) {
+            if (!(child.valid() && ...)) detail::fatal("try_join requires valid tasks");
+        }, pending);
         std::tuple<JoinHandle<std::expected<Ts, E>>...> handles;
         detail::TryJoinBarrier<sizeof...(Ts)> barrier;
         std::array<detail::TryJoinSlot<decltype(barrier)>, sizeof...(Ts)>
             slots{};
         auto spawn_one = [&]<std::size_t Index>() {
             std::get<Index>(handles) =
-                spawn(std::move(std::get<Index>(pending)));
+                detail::fork_branch(std::move(std::get<Index>(pending)));
             auto& promise = std::get<Index>(handles).handle().promise();
             using value_type =
                 std::tuple_element_t<Index, std::tuple<Ts...>>;
@@ -450,12 +470,15 @@ template <TaskValue... Ts>
     using barrier_type = detail::RaceBarrier<sizeof...(Ts)>;
 
     std::tuple<task<Ts>...> pending{std::move(tasks)...};
+    std::apply([](const auto&... child) {
+        if (!(child.valid() && ...)) detail::fatal("when_any requires valid tasks");
+    }, pending);
     std::tuple<JoinHandle<Ts>...> handles;
     barrier_type barrier;
     std::array<detail::RaceSlot<barrier_type>, sizeof...(Ts)> slots{};
     auto spawn_one = [&]<std::size_t Index>() {
         std::get<Index>(handles) =
-            spawn(std::move(std::get<Index>(pending)));
+            detail::fork_branch(std::move(std::get<Index>(pending)));
         barrier.children[Index] =
             &std::get<Index>(handles).handle().promise().control();
         slots[Index].barrier = &barrier;
@@ -487,13 +510,17 @@ template <SelectBranch... Fs>
     using variant_type = std::variant<detail::select_stored_t<Fs>...>;
     using barrier_type = detail::RaceBarrier<sizeof...(Fs)>;
 
-    std::tuple<Fs...> pending{std::move(factories)...};
+    std::tuple<task<detail::select_stored_t<Fs>>...> pending{
+        detail::make_select_branch(std::move(factories))...};
+    std::apply([](const auto&... child) {
+        if (!(child.valid() && ...)) detail::fatal("select requires valid branch tasks");
+    }, pending);
     std::tuple<JoinHandle<detail::select_stored_t<Fs>>...> handles;
     barrier_type barrier;
     std::array<detail::RaceSlot<barrier_type>, sizeof...(Fs)> slots{};
     auto spawn_one = [&]<std::size_t Index>() {
         std::get<Index>(handles) =
-            detail::spawn_select_branch(std::move(std::get<Index>(pending)));
+            detail::fork_branch(std::move(std::get<Index>(pending)));
         barrier.children[Index] =
             &std::get<Index>(handles).handle().promise().control();
         slots[Index].barrier = &barrier;

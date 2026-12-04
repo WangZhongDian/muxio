@@ -47,8 +47,16 @@ mx::task<int> mutex_hog(BudgetState& state) {
 }
 
 mx::task<mx::expected<bool, mx::error_code>> starve_case(BudgetState& state) {
-    auto hog = mx::spawn(mutex_hog(state));
-    auto peer = mx::spawn(peer_task(state));
+    auto hog_admission = mx::spawn(mutex_hog(state));
+    if (!hog_admission) co_return mx::fail(hog_admission.error());
+    auto hog = std::move(*hog_admission);
+    auto peer_admission = mx::spawn(peer_task(state));
+    if (!peer_admission) {
+        if (hog.valid()) hog.cancel();
+        if (hog.valid()) (void)co_await hog;
+        co_return mx::fail(peer_admission.error());
+    }
+    auto peer = std::move(*peer_admission);
     auto hog_result = co_await std::move(hog);
     co_await std::move(peer);
     if (hog_result < 0) {
@@ -87,8 +95,9 @@ mx::task<mx::expected<long long, mx::error_code>> unbounded_case() {
     if (!made) {
         co_return mx::fail(made.error());
     }
-    auto producer_handle =
-        mx::spawn(unbounded_producer(std::move(made->sender), 600));
+    auto producer_handle_admission = mx::spawn(unbounded_producer(std::move(made->sender), 600));
+    if (!producer_handle_admission) co_return mx::fail(producer_handle_admission.error());
+    auto producer_handle = std::move(*producer_handle_admission);
     long long sum = 0;
     for (int index = 0; index < 600; ++index) {
         auto value = co_await made->receiver.recv();
@@ -121,7 +130,7 @@ bool run_local_checks() {
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(cancellation_point_hog());
-        CHECK(result);
+        CHECK(result && *result);
         auto metrics = runtime.metrics();
         CHECK(metrics.budget_yields > 0);
     }

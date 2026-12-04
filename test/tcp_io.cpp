@@ -72,7 +72,9 @@ static mx::task<mx::expected<bool, mx::error_code>> echo_round_trip() {
     for (std::size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<char>(i * 31);
     }
-    auto server = mx::spawn(echo_server(listener, payload));
+    auto server_admission = mx::spawn(echo_server(listener, payload));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_77 = connected;
@@ -117,7 +119,9 @@ static mx::task<mx::expected<bool, mx::error_code>> peer_close() {
     if (!_muxio_try_110) co_return mx::fail(std::move(_muxio_try_110).error());
     net::TcpListener listener = std::move(*bound);
     bool eof = false;
-    auto server = mx::spawn(eof_server(listener, &eof));
+    auto server_admission = mx::spawn(eof_server(listener, &eof));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_118 = connected;
@@ -138,7 +142,9 @@ static mx::task<mx::expected<bool, mx::error_code>> cancelled_accept_does_not_le
     if (expired || expired.error() != std::make_error_code(std::errc::timed_out)) {
         co_return false;
     }
-    auto pending = mx::spawn(listener.accept());
+    auto pending_admission = mx::spawn(listener.accept());
+    if (!pending_admission) co_return mx::fail(pending_admission.error());
+    auto pending = std::move(*pending_admission);
     auto connected = co_await net::connect(
         "127.0.0.1:" + std::to_string(listener.local_port()));
     auto&& _muxio_try_139 = connected;
@@ -194,14 +200,22 @@ static mx::task<mx::expected<bool, mx::error_code>> split_full_duplex() {
         co_return mx::fail(bound.error());
     }
     net::TcpListener listener = std::move(*bound);
-    auto server = mx::spawn(echo_server(listener, "hello"));
+    auto server_admission = mx::spawn(echo_server(listener, "hello"));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto connected = co_await net::connect(listener.local_endpoint());
     if (!connected) {
         co_return mx::fail(connected.error());
     }
     auto [reader, writer] = std::move(*connected).split();
     char echoed[5]{};
-    auto read_task = mx::spawn(read_exactly_from(reader, echoed, sizeof(echoed)));
+    auto read_task_admission = mx::spawn(read_exactly_from(reader, echoed, sizeof(echoed)));
+    if (!read_task_admission) {
+        if (server.valid()) server.cancel();
+        if (server.valid()) (void)co_await server;
+        co_return mx::fail(read_task_admission.error());
+    }
+    auto read_task = std::move(*read_task_admission);
     auto sent = co_await writer.write_all("hello");
     if (!sent) {
         co_return mx::fail(sent.error());
@@ -266,13 +280,21 @@ static mx::task<mx::expected<bool, mx::error_code>> ready_read_budget_probe(
     }
     const std::uint16_t port = bound->local_port();
     std::string payload(8192, 'x');
-    auto server = mx::spawn(burst_server(std::move(*bound), payload));
+    auto server_admission = mx::spawn(burst_server(std::move(*bound), payload));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto connected = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     if (!connected) {
         co_return mx::fail(connected.error());
     }
-    auto peer = mx::spawn(mark_peer(state));
+    auto peer_admission = mx::spawn(mark_peer(state));
+    if (!peer_admission) {
+        if (server.valid()) server.cancel();
+        if (server.valid()) (void)co_await server;
+        co_return mx::fail(peer_admission.error());
+    }
+    auto peer = std::move(*peer_admission);
     std::size_t total = 0;
     char byte = 0;
     while (total < payload.size()) {

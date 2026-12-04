@@ -78,6 +78,7 @@ mx::task<bool> completion_order_probe() {
     CHECK(set.state() == mx::JoinSet<int>::State::open);
     for (const int delay : {300, 100, 200}) {
         auto spawned = set.spawn(delayed_value(delay, ms(delay)));
+        if (!spawned) co_await set.shutdown();
         CHECK(spawned.has_value());
     }
     CHECK(set.len() == 3);
@@ -95,6 +96,7 @@ mx::task<bool> completion_order_probe() {
     // Move-only results preserve their ownership through the set.
     mx::JoinSet<std::unique_ptr<int>> pointers;
     auto unique = pointers.spawn(unique_value());
+    if (!unique) co_await pointers.shutdown();
     CHECK(unique.has_value());
     auto next = co_await pointers.join_next();
     CHECK(next.has_value());
@@ -108,6 +110,7 @@ mx::task<bool> shutdown_barrier_probe() {
     mx::JoinSet<int> set;
     for (int index = 0; index < 8; ++index) {
         auto spawned = set.spawn(cancellable_sleeper(&exited));
+        if (!spawned) co_await set.shutdown();
         CHECK(spawned.has_value());
     }
     co_await set.shutdown();
@@ -124,11 +127,13 @@ mx::task<bool> cancel_all_probe() {
     mx::JoinSet<int> set;
     for (int index = 0; index < 3; ++index) {
         auto spawned = set.spawn(cancellable_sleeper(&exited));
+        if (!spawned) co_await set.shutdown();
         CHECK(spawned.has_value());
     }
     // The set stays open after cancel_all, so new work is admitted again.
     set.cancel_all();
     auto respawned = set.spawn(delayed_value(9, ms(2)));
+    if (!respawned) co_await set.shutdown();
     CHECK(respawned.has_value());
     auto next = co_await set.join_next();
     CHECK(next.has_value());
@@ -165,9 +170,16 @@ mx::task<bool> shutdown_cancellation_barrier_probe() {
     mx::JoinSet<int> set;
     for (int index = 0; index < 32; ++index) {
         auto spawned = set.spawn(stubborn_child(&exited));
+        if (!spawned) co_await set.shutdown();
         CHECK(spawned.has_value());
     }
-    auto owner = mx::spawn(shutdown_owner(set, returned, ok));
+    auto owner_admission = mx::spawn(shutdown_owner(set, returned, ok));
+    if (!owner_admission) {
+        co_await set.shutdown();
+        std::fprintf(stderr, "spawn admission failed: %s\n", owner_admission.error().message().c_str());
+        co_return false;
+    }
+    auto owner = std::move(*owner_admission);
     auto started = co_await mx::sleep_for(ms(3));
     CHECK(started.has_value());
     owner.cancel();
@@ -186,8 +198,15 @@ mx::task<bool> shutdown_cancellation_barrier_probe() {
 mx::task<bool> cancel_join_next_probe() {    std::atomic<int> exited{0};
     mx::JoinSet<int> set;
     auto child = set.spawn(cancellable_sleeper(&exited));
+    if (!child) co_await set.shutdown();
     CHECK(child.has_value());
-    auto waiter = mx::spawn(join_waiter(set));
+    auto waiter_admission = mx::spawn(join_waiter(set));
+    if (!waiter_admission) {
+        co_await set.shutdown();
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     waiter.cancel();
@@ -206,6 +225,7 @@ mx::task<bool> destructor_detach_probe() {
         mx::JoinSet<int> set;
         for (int index = 0; index < 4; ++index) {
             auto spawned = set.spawn(cancellable_sleeper(&exited));
+            if (!spawned) co_await set.shutdown();
             CHECK(spawned.has_value());
         }
         // The set cancels and detaches on scope exit; the runtime keeps running
@@ -233,7 +253,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result) {
+        if (!result || !*result) {
             std::fprintf(stderr, "join set probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

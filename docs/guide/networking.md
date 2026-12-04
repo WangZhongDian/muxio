@@ -119,7 +119,14 @@ if (n && *n > 0) {
 auto [reader, writer] = std::move(stream).split();
 
 auto reader_task = muxio::spawn(consume(std::move(reader)));
+if (!reader_task) co_return muxio::fail(reader_task.error());
 auto writer_task = muxio::spawn(produce(std::move(writer)));
+if (!writer_task) {
+    reader_task->cancel();
+    (void)co_await std::move(*reader_task);
+    co_return muxio::fail(writer_task.error());
+}
+// std::move(*reader_task) / std::move(*writer_task) 才是真正的 JoinHandle
 ```
 
 两半共享底层 socket 状态；仍然是**一个协程拥有一半**，不要在同一半上并发发起同方向操作（见后端差异）。

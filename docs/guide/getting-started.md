@@ -131,22 +131,17 @@ xmake run example_task_basics
 
 ## 读懂返回类型
 
-`block_on` 直接返回任务值：
+`co_await task<T>` 和 `co_await JoinHandle<T>` 透明地返回 `T`；`block_on` 则是可失败的执行入口，返回扁平化的单层结果：
 
-```cpp
-template <TaskValue T>
-T block_on(task<T> t);
-```
+| 任务类型 | `block_on` 返回值 | await 返回值 |
+| --- | --- | --- |
+| `task<int>` | `expected<int, error_code>` | `int` |
+| `task<void>` | `status<error_code>` | `void` |
+| `task<expected<int, E>>` | `expected<int, E>` | `expected<int, E>` |
 
-| 任务类型 | 返回值 |
-| --- | --- |
-| `task<int>` | `int` |
-| `task<void>` | `void` |
-| `task<expected<int, error_code>>` | `expected<int, error_code>` |
+已有错误域的 `E` 必须能由 `error_code` 构造，以表达启动等运行时失败；否则入口在编译期拒绝。可在入口前通过 `flow(...).map_error(...).run()` 显式映射业务错误，见[错误处理](/guide/errors)。
 
-任务本身是否使用 `expected` 完全由任务类型决定；运行时不会额外包一层错误。
-无效任务、没有活动运行时、并发调用同一个 Runtime 属于契约误用，会直接终止。
-`timeout` 与 `spawn_blocking` 因为增加了真实的超时/取消失败来源，才会给普通值增加一层 `error_code`。
+`spawn` 返回 `expected<JoinHandle<T>, error_code>`，`detach` 返回 `status<error_code>`；先检查准入，再 await 真正的 handle。没有活动运行时、无效根任务、并发 `block_on` 和启动失败都返回错误。OOM、内部不变量以及无效/已消费的 join handle 仍会诊断后终止。
 
 ## 选择运行时
 

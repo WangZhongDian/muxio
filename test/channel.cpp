@@ -153,7 +153,9 @@ mx::task<mx::expected<bool, mx::error_code>> receive_before_send() {
     if (!_muxio_try_148) co_return mx::fail(std::move(_muxio_try_148).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+    auto receiving_admission = mx::spawn(observed_receiver(pair.receiver, observation));
+    if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+    auto receiving = std::move(*receiving_admission);
     REQUIRE(receiving.valid());
     auto&& _muxio_try_155 = co_await observation.registered.wait();
     if (!_muxio_try_155) co_return mx::fail(std::move(_muxio_try_155).error());
@@ -211,7 +213,9 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_receive_preserves_message_
     if (!_muxio_try_197) co_return mx::fail(std::move(_muxio_try_197).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+    auto receiving_admission = mx::spawn(observed_receiver(pair.receiver, observation));
+    if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+    auto receiving = std::move(*receiving_admission);
     REQUIRE(receiving.valid());
     auto&& _muxio_try_204 = co_await observation.registered.wait();
     if (!_muxio_try_204) co_return mx::fail(std::move(_muxio_try_204).error());
@@ -259,8 +263,10 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_start_drops_pa
     if (active_scheduler == "local") {
         // Constructing the operation eagerly places its payload in the lazy
         // child frame. LocalRuntime then makes cancel-before-first-poll exact.
-        auto child = mx::spawn(
+        auto child_admission = mx::spawn(
             send_live_payload(pair.sender, LivePayload{live, 31}));
+        if (!child_admission) co_return mx::fail(child_admission.error());
+        auto child = std::move(*child_admission);
         REQUIRE(child.valid() && live.load(std::memory_order_relaxed) == 1);
         child.cancel();
         auto cancelled = co_await child;
@@ -271,8 +277,10 @@ mx::task<mx::expected<bool, mx::error_code>> canceled_send_before_start_drops_pa
         // a named helper with a registered send awaiter; cancellation can race
         // its synchronous publication, so verify either terminal outcome.
         mx::sync::Event registered;
-        auto child = mx::spawn(send_live_payload_observed(
+        auto child_admission = mx::spawn(send_live_payload_observed(
             pair.sender, LivePayload{live, 31}, registered));
+        if (!child_admission) co_return mx::fail(child_admission.error());
+        auto child = std::move(*child_admission);
         REQUIRE(child.valid());
         auto&& _muxio_try_263 = co_await registered.wait();
         if (!_muxio_try_263) co_return mx::fail(std::move(_muxio_try_263).error());
@@ -307,7 +315,9 @@ mx::task<mx::expected<bool, mx::error_code>> receive_grant_cancellation_race_ret
         if (!_muxio_try_291) co_return mx::fail(std::move(_muxio_try_291).error());
         auto pair = std::move(*made);
         ReceiveObservation observation;
-        auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+        auto receiving_admission = mx::spawn(observed_receiver(pair.receiver, observation));
+        if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+        auto receiving = std::move(*receiving_admission);
         REQUIRE(receiving.valid());
         auto&& _muxio_try_298 = co_await observation.registered.wait();
         if (!_muxio_try_298) co_return mx::fail(std::move(_muxio_try_298).error());
@@ -422,7 +432,9 @@ mx::task<mx::expected<bool, mx::error_code>> close_send_recv_stress() {
         if (!_muxio_try_395) co_return mx::fail(std::move(_muxio_try_395).error());
         auto pair = std::move(*made);
         ReceiveObservation observation;
-        auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+        auto receiving_admission = mx::spawn(observed_receiver(pair.receiver, observation));
+        if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+        auto receiving = std::move(*receiving_admission);
         REQUIRE(receiving.valid());
         auto&& _muxio_try_402 = co_await observation.registered.wait();
         if (!_muxio_try_402) co_return mx::fail(std::move(_muxio_try_402).error());
@@ -463,7 +475,9 @@ mx::task<mx::expected<bool, mx::error_code>> foreign_thread_try_send_to_active_L
     if (!_muxio_try_431) co_return mx::fail(std::move(_muxio_try_431).error());
     auto pair = std::move(*made);
     ReceiveObservation observation;
-    auto receiving = mx::spawn(observed_receiver(pair.receiver, observation));
+    auto receiving_admission = mx::spawn(observed_receiver(pair.receiver, observation));
+    if (!receiving_admission) co_return mx::fail(receiving_admission.error());
+    auto receiving = std::move(*receiving_admission);
     REQUIRE(receiving.valid());
     auto&& _muxio_try_438 = co_await observation.registered.wait();
     if (!_muxio_try_438) co_return mx::fail(std::move(_muxio_try_438).error());

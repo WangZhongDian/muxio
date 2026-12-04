@@ -48,7 +48,9 @@ tcp_pair() {
     }
     auto listener = std::move(*bound);
     const std::uint16_t port = listener.local_port();
-    auto server = mx::spawn(accept_one(std::move(listener)));
+    auto server_admission = mx::spawn(accept_one(std::move(listener)));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
     auto client = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     if (!client) {
@@ -143,7 +145,9 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     auto pair = co_await tcp_pair();
     REQUIRE(pair.has_value());
     auto [client_stream, server_stream] = std::move(*pair);
-    auto server = mx::spawn(lines_echo_server(std::move(server_stream), 3));
+    auto server_admission = mx::spawn(lines_echo_server(std::move(server_stream), 3));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
 
     mx::io::Framed<net::TcpStream, mx::io::LinesCodec> client{std::move(client_stream)};
     REQUIRE((co_await client.send("alpha")).has_value());
@@ -163,7 +167,9 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     auto pair2 = co_await tcp_pair();
     REQUIRE(pair2.has_value());
     auto [client_stream2, server_stream2] = std::move(*pair2);
-    auto server2 = mx::spawn(lines_echo_server(std::move(server_stream2), 3));
+    auto server2_admission = mx::spawn(lines_echo_server(std::move(server_stream2), 3));
+    if (!server2_admission) co_return mx::fail(server2_admission.error());
+    auto server2 = std::move(*server2_admission);
     auto sent = co_await client_stream2.write_all("one\ntwo\nthree\n");
     REQUIRE(sent.has_value());
     mx::io::Framed<net::TcpStream, mx::io::LinesCodec> reader{std::move(client_stream2)};
@@ -198,7 +204,9 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
     auto pair = co_await tcp_pair();
     REQUIRE(pair.has_value());
     auto [client_stream, server_stream] = std::move(*pair);
-    auto server = mx::spawn(length_echo_server(std::move(server_stream), 2));
+    auto server_admission = mx::spawn(length_echo_server(std::move(server_stream), 2));
+    if (!server_admission) co_return mx::fail(server_admission.error());
+    auto server = std::move(*server_admission);
 
     mx::io::Framed<net::TcpStream, mx::io::LengthDelimitedCodec> client{
         std::move(client_stream)};
@@ -218,7 +226,9 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
     auto pair2 = co_await tcp_pair();
     REQUIRE(pair2.has_value());
     auto [client_stream2, server_stream2] = std::move(*pair2);
-    auto server2 = mx::spawn(length_echo_server(std::move(server_stream2), 1));
+    auto server2_admission = mx::spawn(length_echo_server(std::move(server_stream2), 1));
+    if (!server2_admission) co_return mx::fail(server2_admission.error());
+    auto server2 = std::move(*server2_admission);
     std::string encoded;
     mx::io::LengthDelimitedCodec codec;
     REQUIRE(codec.encode("split", encoded).has_value());

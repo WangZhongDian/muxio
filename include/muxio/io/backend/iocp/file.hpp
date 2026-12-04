@@ -21,9 +21,9 @@
 namespace muxio::io::detail {
 
 /// One overlapped regular-file read or write. The request node lives in the
-/// coroutine frame; the completion port publishes `done` before waking the
-/// awaiting task, and cancellation still waits for the kernel completion so
-/// the caller buffer cannot be released early.
+/// coroutine frame; completion retirement and its final wake both precede
+/// publishing done. Cancellation waits for that fence so neither caller buffers
+/// nor TaskControl can be released while a completion callback still uses them.
 class IocpFileOperation {
 public:
     enum class Kind : std::uint8_t { read, write };
@@ -35,9 +35,12 @@ public:
         cancellation_.ctx = this;
         cancellation_.fn = [](muxio::detail::CancellationNode* node) noexcept {
             auto* self = static_cast<IocpFileOperation*>(node->ctx);
-            const Waker wake = self->waker_;
             self->cancelled_ = true;
-            wake.wake();
+            if (self->submitted_) {
+                // Kernel retirement supplies the sole readiness wake; an early
+                // cancellation wake can leave the packet wake for a later wait.
+                self->events_->driver().cancel(&self->request_);
+            }
         };
     }
 
@@ -54,6 +57,10 @@ public:
         control_ = &h.promise().control();
         waker_ = h.promise().waker();
         events_ = &runtime_->events();
+        if (auto admitted = events_->driver().admission(); !admitted) {
+            sync_result_ = fail(admitted.error());
+            return false;
+        }
         file_ = state_->native();
         if (file_ == pal::invalid_file) {
             sync_result_ = fail(std::errc::bad_file_descriptor);
@@ -90,6 +97,11 @@ public:
         request_.result = -1;
         request_.done.store(false, std::memory_order_relaxed);
         request_.waker = waker_;
+        auto& driver = events_->driver();
+        if (auto registered = driver.register_request(&request_); !registered) {
+            sync_result_ = fail(registered.error());
+            return false;
+        }
         DWORD bytes = 0;
         const BOOL submitted =
             kind_ == Kind::read
@@ -97,17 +109,13 @@ public:
                              &request_.overlapped)
                 : ::WriteFile(file_, buffer_, static_cast<DWORD>(size_), &bytes,
                               &request_.overlapped);
-        if (submitted != FALSE) {
-            submitted_ = true;
-            return true;
+        const DWORD error = submitted != FALSE ? ERROR_SUCCESS : ::GetLastError();
+        submitted_ = submitted != FALSE || error == ERROR_IO_PENDING;
+        driver.finish_submission(&request_, submitted_);
+        if (!submitted_) {
+            sync_result_ = fail(pal::win32_error(error));
         }
-        const DWORD error = ::GetLastError();
-        if (error == ERROR_IO_PENDING) {
-            submitted_ = true;
-            return true;
-        }
-        sync_result_ = fail(pal::win32_error(error));
-        return false;
+        return submitted_;
     }
 
     [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
@@ -126,9 +134,6 @@ public:
             return fail(std::errc::operation_canceled);
         }
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (events_ != nullptr && events_->driver().stopped()) {
-                return fail(std::errc::operation_canceled);
-            }
             std::this_thread::yield();
         }
         return take_completed_result();
@@ -164,15 +169,9 @@ private:
             return;
         }
         auto& driver = events_->driver();
-        if (driver.stopped()) {
-            return;
-        }
         driver.cancel(&request_);
         const bool inline_reactor = !events_->background();
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (driver.stopped()) {
-                return;
-            }
             if (inline_reactor) {
                 (void)events_->poll_inline();
             } else {

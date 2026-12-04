@@ -56,8 +56,18 @@ mx::task<mx::status<mx::error_code>> multi_accept_server(const net::TcpListener&
         if (!accepted) {
             co_return mx::fail(std::move(accepted).error());
         }
-        sessions.push_back(mx::spawn(
-            echo_session_handler(std::move(*accepted), rounds, payload_size)));
+        auto submitted = mx::spawn(
+            echo_session_handler(std::move(*accepted), rounds, payload_size));
+        if (!submitted) {
+            for (auto& child : sessions) {
+                child.cancel();
+            }
+            for (auto& child : sessions) {
+                (void)co_await std::move(child);
+            }
+            co_return mx::fail(submitted.error());
+        }
+        sessions.push_back(std::move(*submitted));
     }
 
     for (std::size_t i = 0; i < connections; ++i) {
@@ -115,26 +125,51 @@ bool run_concurrent_echo_stress(const char* label,
         auto listener = std::move(*bound);
         const net::Endpoint ep = listener.local_endpoint();
 
-        auto server = mx::spawn(
+        auto server_submission = mx::spawn(
             multi_accept_server(listener, connections, rounds, payload_size));
+        if (!server_submission) {
+            co_return mx::fail(server_submission.error());
+        }
+        auto server = std::move(*server_submission);
 
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> clients;
         clients.reserve(connections);
 
         const auto t0 = Clock::now();
         for (std::size_t i = 0; i < connections; ++i) {
-            clients.push_back(
-                mx::spawn(echo_client_worker(ep, i, rounds, payload_size)));
+            auto submitted = mx::spawn(echo_client_worker(ep, i, rounds, payload_size));
+            if (!submitted) {
+                for (auto& child : clients) {
+                    child.cancel();
+                }
+                for (auto& child : clients) {
+                    (void)co_await std::move(child);
+                }
+                if (server.valid()) {
+                    server.cancel();
+                    (void)co_await std::move(server);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            clients.push_back(std::move(*submitted));
         }
 
         for (std::size_t i = 0; i < connections; ++i) {
             auto cr = co_await std::move(clients[i]);
             if (!cr) {
+                if (server.valid()) {
+                    server.cancel();
+                    (void)co_await std::move(server);
+                }
                 co_return mx::fail(std::move(cr).error());
             }
         }
         auto sr = co_await std::move(server);
         if (!sr) {
+            if (server.valid()) {
+                server.cancel();
+                (void)co_await std::move(server);
+            }
             co_return mx::fail(std::move(sr).error());
         }
         const auto t1 = Clock::now();
@@ -206,11 +241,19 @@ bool run_bulk_stream_bench(const char* label,
         }
         auto listener = std::move(*bound);
 
-        auto server = mx::spawn(
+        auto server_submission = mx::spawn(
             stream_sink_server(listener, chunk_size, chunk_count, bytes_received));
+        if (!server_submission) {
+            co_return mx::fail(server_submission.error());
+        }
+        auto server = std::move(*server_submission);
 
         auto connected = co_await net::connect(listener.local_endpoint());
         if (!connected) {
+            if (server.valid()) {
+                server.cancel();
+                (void)co_await std::move(server);
+            }
             co_return mx::fail(std::move(connected).error());
         }
         auto client = std::move(*connected);
@@ -220,15 +263,27 @@ bool run_bulk_stream_bench(const char* label,
         for (std::size_t i = 0; i < chunk_count; ++i) {
             auto wr = co_await client.write_all(payload.data(), payload.size());
             if (!wr) {
+                if (server.valid()) {
+                    server.cancel();
+                    (void)co_await std::move(server);
+                }
                 co_return mx::fail(std::move(wr).error());
             }
         }
         char ack = 0;
         auto rd = co_await client.read_exactly(&ack, 1);
         if (!rd) {
+            if (server.valid()) {
+                server.cancel();
+                (void)co_await std::move(server);
+            }
             co_return mx::fail(std::move(rd).error());
         }
         if (ack != 1) {
+            if (server.valid()) {
+                server.cancel();
+                (void)co_await std::move(server);
+            }
             co_return mx::fail(std::errc::protocol_error);
         }
         const auto t1 = Clock::now();
@@ -236,6 +291,10 @@ bool run_bulk_stream_bench(const char* label,
 
         auto sr = co_await std::move(server);
         if (!sr) {
+            if (server.valid()) {
+                server.cancel();
+                (void)co_await std::move(server);
+            }
             co_return mx::fail(std::move(sr).error());
         }
         co_return mx::status<mx::error_code>{};
@@ -275,25 +334,51 @@ bool run_connection_churn_stress(const char* label,
         auto listener = std::move(*bound);
         const net::Endpoint ep = listener.local_endpoint();
 
-        auto server = mx::spawn(multi_accept_server(listener, total_conns, 1, 16));
+        auto server_submission = mx::spawn(multi_accept_server(listener, total_conns, 1, 16));
+        if (!server_submission) {
+            co_return mx::fail(server_submission.error());
+        }
+        auto server = std::move(*server_submission);
 
         const auto t0 = Clock::now();
         for (std::size_t w = 0; w < waves; ++w) {
             std::vector<mx::JoinHandle<mx::status<mx::error_code>>> batch;
             batch.reserve(conns_per_wave);
             for (std::size_t c = 0; c < conns_per_wave; ++c) {
-                batch.push_back(mx::spawn(
-                    echo_client_worker(ep, w * conns_per_wave + c, 1, 16)));
+                auto submitted = mx::spawn(
+                    echo_client_worker(ep, w * conns_per_wave + c, 1, 16));
+                if (!submitted) {
+                    for (auto& child : batch) {
+                        child.cancel();
+                    }
+                    for (auto& child : batch) {
+                        (void)co_await std::move(child);
+                    }
+                    if (server.valid()) {
+                        server.cancel();
+                        (void)co_await std::move(server);
+                    }
+                    co_return mx::fail(submitted.error());
+                }
+                batch.push_back(std::move(*submitted));
             }
             for (std::size_t c = 0; c < conns_per_wave; ++c) {
                 auto r = co_await std::move(batch[c]);
                 if (!r) {
+                    if (server.valid()) {
+                        server.cancel();
+                        (void)co_await std::move(server);
+                    }
                     co_return mx::fail(std::move(r).error());
                 }
             }
         }
         auto sr = co_await std::move(server);
         if (!sr) {
+            if (server.valid()) {
+                server.cancel();
+                (void)co_await std::move(server);
+            }
             co_return mx::fail(std::move(sr).error());
         }
         const auto t1 = Clock::now();

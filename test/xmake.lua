@@ -14,6 +14,39 @@ target("coro_runtime_test")
     add_cxflags(muxio_no_exceptions)
     add_tests("default", {group = "unit"})
 
+for _, sanitized in ipairs({false, true}) do
+    target(sanitized and "runtime_failures_sanitize_test" or "runtime_failures_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("runtime_failures.cpp")
+        add_deps("libmuxio")
+        add_defines("MUXIO_TEST_FAULTS=1")
+        add_cxflags(muxio_no_exceptions)
+        if sanitized then
+            add_cxflags(muxio_sanitize_cxflags())
+            add_ldflags(muxio_sanitize_ldflags())
+            add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+            add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        end
+        add_tests("default", {group = sanitized and "sanitize" or "lifecycle", run_timeout = 120000})
+end
+
+for _, sanitized in ipairs({false, true}) do
+    target(sanitized and "readiness_failures_sanitize_test" or "readiness_failures_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("readiness_failures.cpp")
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions)
+        if sanitized then
+            add_cxflags(muxio_sanitize_cxflags())
+            add_ldflags(muxio_sanitize_ldflags())
+            add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+            add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        end
+        add_tests("default", {group = sanitized and "sanitize" or "lifecycle", run_timeout = 120000})
+end
+
 target("scheduler_sanitize_test")
     set_kind("binary")
     set_default(false)
@@ -418,6 +451,23 @@ end
 
 -- Direct completion-backend contract (batch, link timeout, cancel).
 if is_plat("linux") then
+    for _, sanitized in ipairs({false, true}) do
+        target(sanitized and "completion_failures_sanitize_test" or "completion_failures_test")
+            set_kind("binary")
+            set_default(false)
+            add_files("completion_failures.cpp")
+            add_deps("libmuxio")
+            add_defines("MUXIO_IO_BACKEND_URING=1", "MUXIO_TEST_FAULTS=1")
+            add_cxflags(muxio_no_exceptions)
+            if sanitized then
+                add_cxflags(muxio_sanitize_cxflags())
+                add_ldflags(muxio_sanitize_ldflags())
+                add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+                add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            end
+            add_tests("default", {group = sanitized and "sanitize" or "system", run_timeout = 120000})
+    end
+
     target("io_uring_test")
         set_kind("binary")
         set_default(false)

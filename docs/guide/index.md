@@ -39,7 +39,8 @@ if (!result) {
 ```
 
 - 系统 API 返回 `task<expected<T, error_code>>` 或 `task<status<error_code>>`。
-- `co_await task<T>` 直接得到 `T`，不会再套一层任务。
+- `co_await task<T>` / `JoinHandle<T>` 直接得到 `T`；`block_on` 对普通值返回 `expected<T, error_code>`，已有 expected 保留一层但要求错误域可由 `error_code` 构造。
+- `spawn` / `detach` 的准入失败显式返回；先检查提交，再消费真正的 handle。
 - 失败用 `muxio::fail(...)` 返回，绝无异常。
 - 取消不是特殊返回值，而是等待点返回 `std::errc::operation_canceled`。
 

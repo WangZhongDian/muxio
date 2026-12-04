@@ -83,13 +83,18 @@ muxio::sync::RwLock lock;
 ```cpp
 muxio::sync::Event ready;
 
-auto waiter = muxio::spawn([&]() -> muxio::task<void> {
+auto wait_ready = [&]() -> muxio::task<muxio::status<muxio::error_code>> {
     auto waited = co_await ready.wait();
     if (!waited) co_return muxio::fail(waited.error());
     co_return {};
-}());
+}; // 保存协程 lambda，使其活过子任务
 
+auto waiter = muxio::spawn(wait_ready());
+if (!waiter) co_return muxio::fail(waiter.error());
 ready.set();      // 唤醒等待者
+// join 后才销毁 ready；不会依赖丢弃 handle 来等待退出
+auto joined = co_await std::move(*waiter);
+if (!joined) co_return muxio::fail(joined.error());
 ready.reset();    // 之后的新等待者会再次挂起
 ```
 

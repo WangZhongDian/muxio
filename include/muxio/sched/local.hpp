@@ -31,9 +31,9 @@ public:
         // cancellation may update registrations directly, before the next poll.
         ReactorScope reactor_scope;
         while (!runtime.quiescent()) {
-            if (auto result = runtime.events().poll_inline(); !result) {
-                break;
-            }
+            // A backend fault broadcasts cancellation; keep polling runnable
+            // cleanup until every accepted task and request has retired.
+            (void)runtime.events().poll_inline();
             Runnable* r = queue_.pop();
             if (r == nullptr) {
                 r = runtime.next_external();
@@ -45,9 +45,7 @@ public:
                 runtime.execute(r);
                 continue;
             }
-            if (auto result = runtime.events().wait_inline(); !result) {
-                break;
-            }
+            (void)runtime.events().wait_inline();
         }
     }
 

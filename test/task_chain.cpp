@@ -8,6 +8,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace mx = muxio;
 
@@ -237,7 +238,9 @@ mx::task<IntResult> timeout_cancel_root() {
 }
 
 mx::task<IntResult> cancel_flow_root() {
-    auto child = mx::spawn(mx::flow(source_one()).and_then(sleep_then_one).run());
+    auto child_admission = mx::spawn(mx::flow(source_one()).and_then(sleep_then_one).run());
+    if (!child_admission) co_return mx::fail(child_admission.error());
+    auto child = std::move(*child_admission);
     child.cancel();
     auto joined = co_await std::move(child);
     if (!joined) {
@@ -247,14 +250,15 @@ mx::task<IntResult> cancel_flow_root() {
 }
 
 mx::task<IntStatus> detach_flow_root(mx::sync::Event& done, int& observed) {
-    mx::detach(mx::flow(source_one())
-                   .and_then([&done, &observed](int value)
-                                 -> mx::task<IntResult> {
-                       observed = value + 10;
-                       done.set();
-                       co_return value + 10;
-                   })
-                   .run());
+    auto detached = mx::detach(mx::flow(source_one())
+                                   .and_then([&done, &observed](int value)
+                                                 -> mx::task<IntResult> {
+                                       observed = value + 10;
+                                       done.set();
+                                       co_return value + 10;
+                                   })
+                                   .run());
+    if (!detached) co_return mx::fail(detached.error());
     auto waited = co_await done.wait();
     if (!waited) {
         co_return mx::fail(std::move(waited).error());
@@ -280,6 +284,29 @@ using MoveResult = std::expected<MoveOnly, mx::error_code>;
 mx::task<MoveResult> move_source() { co_return MoveOnly{3}; }
 
 mx::task<IntResult> consume_move(MoveOnly payload) { co_return payload.value * 2; }
+
+// Business errors stay independent of runtime failures. Map only at block_on.
+template <mx::detail::ExpectedError E>
+struct BoundaryError {
+    std::variant<E, mx::error_code> cause;
+
+    BoundaryError(E error) : cause(std::in_place_index<0>, std::move(error)) {}
+    BoundaryError(mx::error_code error) : cause(std::in_place_index<1>, error) {}
+
+    friend bool operator==(const BoundaryError& error, const E& expected) {
+        const auto* business = std::get_if<0>(&error.cause);
+        return business != nullptr && *business == expected;
+    }
+};
+
+template <mx::ExpectedResult Result>
+    requires (!mx::RuntimeError<typename Result::error_type>)
+auto with_boundary_error(mx::task<Result> source) {
+    using Error = typename Result::error_type;
+    return mx::flow(std::move(source))
+        .map_error([](Error error) { return BoundaryError<Error>{std::move(error)}; })
+        .run();
+}
 
 int main() {
     // 1. Success flow across async step, sync fallible step and sync map.
@@ -319,17 +346,17 @@ int main() {
     {
         mx::LocalRuntime runtime;
         auto failed =
-            runtime.block_on(mx::flow(fail_invalid()).map_error(to_custom_error).run());
+            runtime.block_on(with_boundary_error(mx::flow(fail_invalid()).map_error(to_custom_error).run()));
         CHECK(!failed.has_value());
         CHECK(failed.error() == CustomError{static_cast<int>(std::errc::invalid_argument)});
 
         int mappings = 0;
-        auto succeeded = runtime.block_on(mx::flow(source_one())
+        auto succeeded = runtime.block_on(with_boundary_error(mx::flow(source_one())
                                               .map_error([&mappings](mx::error_code error) {
                                                   ++mappings;
                                                   return to_custom_error(error);
                                               })
-                                              .run());
+                                              .run()));
         CHECK(succeeded.has_value());
         CHECK(*succeeded == 1);
         CHECK(mappings == 0);
@@ -349,7 +376,7 @@ int main() {
         CHECK(*async_recovered == 5);
 
         auto app_failed =
-            runtime.block_on(mx::flow(fail_invalid()).recover(recover_app_async).run());
+            runtime.block_on(with_boundary_error(mx::flow(fail_invalid()).recover(recover_app_async).run()));
         CHECK(!app_failed.has_value());
         CHECK(app_failed.error() == AppError{9});
 
@@ -425,7 +452,7 @@ int main() {
         CHECK(failed.error() == std::errc::timed_out);
 
         auto mapped_status =
-            runtime.block_on(mx::flow(bad_tick()).map_error(to_custom_error).run());
+            runtime.block_on(with_boundary_error(mx::flow(bad_tick()).map_error(to_custom_error).run()));
         CHECK(!mapped_status.has_value());
         CHECK(mapped_status.error() ==
               CustomError{static_cast<int>(std::errc::timed_out)});
@@ -443,15 +470,15 @@ int main() {
     // 7. Custom error types keep their exact type through the flow.
     {
         mx::LocalRuntime runtime;
-        auto success = runtime.block_on(mx::flow(custom_source()).and_then(async_custom_next).run());
+        auto success = runtime.block_on(with_boundary_error(mx::flow(custom_source()).and_then(async_custom_next).run()));
         CHECK(success.has_value());
         CHECK(*success == 2);
 
-        auto failure = runtime.block_on(mx::flow(custom_fail()).and_then(async_custom_next).run());
+        auto failure = runtime.block_on(with_boundary_error(mx::flow(custom_fail()).and_then(async_custom_next).run()));
         CHECK(!failure.has_value());
         CHECK(failure.error() == CustomError{17});
 
-        auto doubled = runtime.block_on(mx::flow(custom_fail()).map_error(custom_to_app).run());
+        auto doubled = runtime.block_on(with_boundary_error(mx::flow(custom_fail()).map_error(custom_to_app).run()));
         CHECK(!doubled.has_value());
         CHECK(doubled.error() == AppError{18});
     }
@@ -584,19 +611,19 @@ int main() {
         CHECK(sync_head.has_value());
         CHECK(*sync_head == 2);
 
-        auto flow_error = runtime.block_on(flow_error_domain(1));
+        auto flow_error = runtime.block_on(with_boundary_error(flow_error_domain(1)));
         CHECK(flow_error.has_value());
         CHECK(*flow_error == 2);
 
-        auto mapped_failure = runtime.block_on(flow_recover_failure());
+        auto mapped_failure = runtime.block_on(with_boundary_error(flow_recover_failure()));
         CHECK(mapped_failure.has_value());
         CHECK(*mapped_failure == 5);
 
-        auto mapped_error = runtime.block_on(flow_map_error_result_type(1));
+        auto mapped_error = runtime.block_on(with_boundary_error(flow_map_error_result_type(1)));
         CHECK(mapped_error.has_value());
         CHECK(*mapped_error == 2);
 
-        auto recovered = runtime.block_on(flow_recover_result_type(1));
+        auto recovered = runtime.block_on(with_boundary_error(flow_recover_result_type(1)));
         CHECK(recovered.has_value());
         CHECK(*recovered == 2);
     }

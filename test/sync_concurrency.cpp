@@ -120,7 +120,17 @@ mx::task<mx::expected<bool, mx::error_code>> mutex_exclusion() {
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, 16> tasks;
     std::array<mx::sync::Event, 16> registered;
     for (std::size_t i = 0; i < tasks.size(); ++i) {
-        tasks[i] = mx::spawn(mutex_contender(mutex, state, registered[i]));
+        auto admission = mx::spawn(mutex_contender(mutex, state, registered[i]));
+        if (!admission) {
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        tasks[i] = std::move(*admission);
         auto&& _muxio_try_125 = co_await registered[i].wait();
         if (!_muxio_try_125) co_return mx::fail(std::move(_muxio_try_125).error());
     }
@@ -170,8 +180,18 @@ mx::task<mx::expected<bool, mx::error_code>> mutex_fifo_no_lost_wait() {
     std::array<mx::sync::Event, 8> registered;
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, 8> tasks;
     for (std::size_t i = 0; i < tasks.size(); ++i) {
-        tasks[i] = mx::spawn(mutex_record_waiter(
+        auto admission = mx::spawn(mutex_record_waiter(
             mutex, registered[i], order, next, static_cast<int>(i)));
+        if (!admission) {
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        tasks[i] = std::move(*admission);
         // The holder prevents acquisition; this signal proves FIFO enqueue,
         // unlike a signal before calling lock() or relying on spawn order.
         auto&& _muxio_try_173 = co_await registered[i].wait();
@@ -211,15 +231,23 @@ mx::task<mx::expected<bool, mx::error_code>> mutex_cancel_no_lost_wait() {
         auto held = mutex.try_lock();
         auto&& _muxio_try_205 = held;
         if (!_muxio_try_205) co_return mx::fail(std::move(_muxio_try_205).error());
-        auto candidate = mx::spawn(mutex_cancel_waiter(
+        auto candidate_admission = mx::spawn(mutex_cancel_waiter(
             mutex, cancelled_registered, candidate_acquired));
+        if (!candidate_admission) co_return mx::fail(candidate_admission.error());
+        auto candidate = std::move(*candidate_admission);
         auto&& _muxio_try_210 = co_await cancelled_registered.wait();
         if (!_muxio_try_210) co_return mx::fail(std::move(_muxio_try_210).error());
-        auto survivor = mx::spawn(mutex_cancel_waiter(
+        auto survivor_admission = mx::spawn(mutex_cancel_waiter(
             mutex, survivor_registered, survivor_acquired));
+        if (!survivor_admission) {
+            if (candidate.valid()) candidate.cancel();
+            if (candidate.valid()) (void)co_await candidate;
+            co_return mx::fail(survivor_admission.error());
+        }
+        auto survivor = std::move(*survivor_admission);
         auto&& _muxio_try_215 = co_await survivor_registered.wait();
         if (!_muxio_try_215) co_return mx::fail(std::move(_muxio_try_215).error());
-        mx::expected<mx::status<mx::error_code>, mx::error_code> cancelled_result;
+        mx::status<mx::error_code> cancelled_result;
         if (iteration % 2 == 0) {
             candidate.cancel();
             cancelled_result = co_await candidate;
@@ -232,17 +260,17 @@ mx::task<mx::expected<bool, mx::error_code>> mutex_cancel_no_lost_wait() {
         }
         auto&& _muxio_try_227 = co_await survivor;
         if (!_muxio_try_227) co_return mx::fail(std::move(_muxio_try_227).error());
-        const bool cancelled = cancelled_result && !*cancelled_result &&
-            is_error(cancelled_result->error(), std::errc::operation_canceled);
-        REQUIRE((cancelled_result && *cancelled_result) || cancelled);
+        const bool cancelled = !cancelled_result &&
+            is_error(cancelled_result.error(), std::errc::operation_canceled);
+        REQUIRE(cancelled_result.has_value() || cancelled);
         cancellation_wins += cancelled;
-        completion_wins += cancelled_result && *cancelled_result;
+        completion_wins += cancelled_result.has_value();
         REQUIRE(survivor_acquired.load() == 1);
         REQUIRE(candidate_acquired.load() >= 0 && candidate_acquired.load() <= 1);
         if (iteration % 2 == 0) {
             REQUIRE(cancelled && candidate_acquired.load() == 0);
         }
-        if (cancelled_result && *cancelled_result) {
+        if (cancelled_result) {
             REQUIRE(candidate_acquired.load() == 1);
         }
         // Join waits for cooperative error propagation and guard unwinding.
@@ -277,7 +305,17 @@ mx::task<mx::expected<bool, mx::error_code>> mutex_no_lost_updates() {
     std::atomic<int> counter{0};
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, 8> tasks;
     for (auto& task : tasks) {
-        task = mx::spawn(mutex_counter_worker(mutex, counter));
+        auto admission = mx::spawn(mutex_counter_worker(mutex, counter));
+        if (!admission) {
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        task = std::move(*admission);
     }
     auto&& _muxio_try_274 = co_await join_all(tasks);
     if (!_muxio_try_274) co_return mx::fail(std::move(_muxio_try_274).error());
@@ -339,7 +377,17 @@ mx::task<mx::expected<bool, mx::error_code>> semaphore_permits_and_cancellation(
     SemaphoreState state;
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, 24> tasks;
     for (auto& task : tasks) {
-        task = mx::spawn(semaphore_permit_worker(semaphore, state));
+        auto admission = mx::spawn(semaphore_permit_worker(semaphore, state));
+        if (!admission) {
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        task = std::move(*admission);
     }
     auto&& _muxio_try_333 = co_await state.two_entered.wait();
     if (!_muxio_try_333) co_return mx::fail(std::move(_muxio_try_333).error());
@@ -369,7 +417,9 @@ mx::task<mx::expected<bool, mx::error_code>> semaphore_permits_and_cancellation(
         if (!_muxio_try_354) co_return mx::fail(std::move(_muxio_try_354).error());
         co_return {};
     };
-    auto owner = mx::spawn(owner_task());
+    auto owner_admission = mx::spawn(owner_task());
+    if (!owner_admission) co_return mx::fail(owner_admission.error());
+    auto owner = std::move(*owner_admission);
     auto&& _muxio_try_360 = co_await owns_permit.wait();
     if (!_muxio_try_360) co_return mx::fail(std::move(_muxio_try_360).error());
     owner.cancel();
@@ -402,15 +452,23 @@ mx::task<mx::expected<bool, mx::error_code>> semaphore_cancel_grant_race() {
         mx::sync::Event survivor_registered;
         std::atomic<int> candidate_acquired{0};
         std::atomic<int> survivor_acquired{0};
-        auto candidate = mx::spawn(semaphore_registered_waiter(
+        auto candidate_admission = mx::spawn(semaphore_registered_waiter(
             semaphore, candidate_registered, candidate_acquired));
+        if (!candidate_admission) co_return mx::fail(candidate_admission.error());
+        auto candidate = std::move(*candidate_admission);
         auto&& _muxio_try_394 = co_await candidate_registered.wait();
         if (!_muxio_try_394) co_return mx::fail(std::move(_muxio_try_394).error());
-        auto survivor = mx::spawn(semaphore_registered_waiter(
+        auto survivor_admission = mx::spawn(semaphore_registered_waiter(
             semaphore, survivor_registered, survivor_acquired));
+        if (!survivor_admission) {
+            if (candidate.valid()) candidate.cancel();
+            if (candidate.valid()) (void)co_await candidate;
+            co_return mx::fail(survivor_admission.error());
+        }
+        auto survivor = std::move(*survivor_admission);
         auto&& _muxio_try_399 = co_await survivor_registered.wait();
         if (!_muxio_try_399) co_return mx::fail(std::move(_muxio_try_399).error());
-        mx::expected<mx::status<mx::error_code>, mx::error_code> candidate_result;
+        mx::status<mx::error_code> candidate_result;
         if (iteration % 2 == 0) {
             candidate.cancel();
             candidate_result = co_await candidate;
@@ -422,18 +480,18 @@ mx::task<mx::expected<bool, mx::error_code>> semaphore_cancel_grant_race() {
         }
         auto&& _muxio_try_410 = co_await survivor;
         if (!_muxio_try_410) co_return mx::fail(std::move(_muxio_try_410).error());
-        const bool cancelled = candidate_result && !*candidate_result &&
-            is_error(candidate_result->error(), std::errc::operation_canceled);
-        REQUIRE((candidate_result && *candidate_result) || cancelled);
+        const bool cancelled = !candidate_result &&
+            is_error(candidate_result.error(), std::errc::operation_canceled);
+        REQUIRE(candidate_result.has_value() || cancelled);
         cancellation_wins += cancelled;
-        completion_wins += candidate_result && *candidate_result;
+        completion_wins += candidate_result.has_value();
         acquired_before_cancel += cancelled && candidate_acquired.load() == 1;
         REQUIRE(survivor_acquired.load() == 1);
         REQUIRE(candidate_acquired.load() >= 0 && candidate_acquired.load() <= 1);
         if (iteration % 2 == 0) {
             REQUIRE(cancelled && candidate_acquired.load() == 0);
         }
-        if (candidate_result && *candidate_result) {
+        if (candidate_result) {
             REQUIRE(candidate_acquired.load() == 1);
         }
         // Total acquisitions can be TWO when completion beats cancellation.
@@ -549,8 +607,18 @@ mx::task<mx::expected<bool, mx::error_code>> rwlock_read_write_exclusion() {
     RwState state;
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, 32> mixed;
     for (std::size_t i = 0; i < mixed.size(); ++i) {
-        mixed[i] = i % 4 == 0 ? mx::spawn(rw_writer(lock, state))
+        auto admission = i % 4 == 0 ? mx::spawn(rw_writer(lock, state))
                               : mx::spawn(rw_reader(lock, state));
+        if (!admission) {
+            for (auto& accepted : mixed) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : mixed) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        mixed[i] = std::move(*admission);
     }
     auto&& _muxio_try_534 = co_await join_all(mixed);
     if (!_muxio_try_534) co_return mx::fail(std::move(_muxio_try_534).error());
@@ -562,10 +630,18 @@ mx::task<mx::expected<bool, mx::error_code>> rwlock_read_write_exclusion() {
     mx::sync::Event first_entered;
     mx::sync::Event second_entered;
     mx::sync::Event release;
-    auto first = mx::spawn(rw_overlapping_reader(lock, first_entered, release));
+    auto first_admission = mx::spawn(rw_overlapping_reader(lock, first_entered, release));
+    if (!first_admission) co_return mx::fail(first_admission.error());
+    auto first = std::move(*first_admission);
     auto&& _muxio_try_546 = co_await first_entered.wait();
     if (!_muxio_try_546) co_return mx::fail(std::move(_muxio_try_546).error());
-    auto second = mx::spawn(rw_overlapping_reader(lock, second_entered, release));
+    auto second_admission = mx::spawn(rw_overlapping_reader(lock, second_entered, release));
+    if (!second_admission) {
+        if (first.valid()) first.cancel();
+        if (first.valid()) (void)co_await first;
+        co_return mx::fail(second_admission.error());
+    }
+    auto second = std::move(*second_admission);
     auto&& _muxio_try_550 = co_await second_entered.wait();
     if (!_muxio_try_550) co_return mx::fail(std::move(_muxio_try_550).error());
     auto blocked_writer = lock.try_write_lock();
@@ -584,7 +660,17 @@ mx::task<mx::expected<bool, mx::error_code>> rwlock_read_write_exclusion() {
     ReaderBatch batch;
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, wake_batch_size> readers;
     for (auto& task : readers) {
-        task = mx::spawn(rw_batch_reader(lock, batch));
+        auto admission = mx::spawn(rw_batch_reader(lock, batch));
+        if (!admission) {
+            for (auto& accepted : readers) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : readers) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        task = std::move(*admission);
     }
     auto&& _muxio_try_568 = co_await batch.all_attempting.wait();
     if (!_muxio_try_568) co_return mx::fail(std::move(_muxio_try_568).error());
@@ -623,7 +709,9 @@ mx::task<mx::expected<bool, mx::error_code>> rwlock_cancelled_writer_does_not_bl
         auto held = co_await lock.read_lock();
         auto&& _muxio_try_598 = held;
         if (!_muxio_try_598) co_return mx::fail(std::move(_muxio_try_598).error());
-        auto candidate = mx::spawn(rw_once_writer(lock));
+        auto candidate_admission = mx::spawn(rw_once_writer(lock));
+        if (!candidate_admission) co_return mx::fail(candidate_admission.error());
+        auto candidate = std::move(*candidate_admission);
         // A queued writer excludes NEW readers, while the original reader
         // prevents acquisition. This public-state predicate proves enqueue.
         for (;;) {
@@ -638,7 +726,13 @@ mx::task<mx::expected<bool, mx::error_code>> rwlock_cancelled_writer_does_not_bl
         }
         mx::sync::Event entered;
         mx::sync::Event release;
-        auto reader = mx::spawn(rw_overlapping_reader(lock, entered, release));
+        auto reader_admission = mx::spawn(rw_overlapping_reader(lock, entered, release));
+        if (!reader_admission) {
+            if (candidate.valid()) candidate.cancel();
+            if (candidate.valid()) (void)co_await candidate;
+            co_return mx::fail(reader_admission.error());
+        }
+        auto reader = std::move(*reader_admission);
         candidate.cancel();
         auto cancelled = co_await candidate;
         REQUIRE(!cancelled &&
@@ -681,7 +775,17 @@ mx::task<mx::expected<bool, mx::error_code>> event_set_reset_and_cancel() {
     std::array<mx::sync::Event, wake_batch_size> registered;
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, wake_batch_size> tasks;
     for (std::size_t i = 0; i < tasks.size(); ++i) {
-        tasks[i] = mx::spawn(event_counter(event, registered[i], count));
+        auto admission = mx::spawn(event_counter(event, registered[i], count));
+        if (!admission) {
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        tasks[i] = std::move(*admission);
         auto&& _muxio_try_659 = co_await registered[i].wait();
         if (!_muxio_try_659) co_return mx::fail(std::move(_muxio_try_659).error());
     }
@@ -706,7 +810,9 @@ mx::task<mx::expected<bool, mx::error_code>> event_set_reset_and_cancel() {
     REQUIRE(count.load() == 144 && !event.is_set());
 
     mx::sync::Event reset_registered;
-    auto after_reset = mx::spawn(event_counter(event, reset_registered, count));
+    auto after_reset_admission = mx::spawn(event_counter(event, reset_registered, count));
+    if (!after_reset_admission) co_return mx::fail(after_reset_admission.error());
+    auto after_reset = std::move(*after_reset_admission);
     auto&& _muxio_try_684 = co_await reset_registered.wait();
     if (!_muxio_try_684) co_return mx::fail(std::move(_muxio_try_684).error());
     REQUIRE(!after_reset.done() && count.load() == 144);
@@ -730,7 +836,9 @@ mx::task<mx::expected<bool, mx::error_code>> event_set_reset_and_cancel() {
         mx::sync::Event raced;
         mx::sync::Event ready;
         std::atomic<int> delivered{0};
-        auto waiter = mx::spawn(event_counter(raced, ready, delivered));
+        auto waiter_admission = mx::spawn(event_counter(raced, ready, delivered));
+        if (!waiter_admission) co_return mx::fail(waiter_admission.error());
+        auto waiter = std::move(*waiter_admission);
         auto&& _muxio_try_706 = co_await ready.wait();
         if (!_muxio_try_706) co_return mx::fail(std::move(_muxio_try_706).error());
         raced.set();
@@ -753,8 +861,25 @@ mx::task<mx::expected<bool, mx::error_code>> event_set_reset_and_cancel() {
         std::array<mx::sync::Event, wake_batch_size> ready;
         std::array<mx::JoinHandle<mx::status<mx::error_code>>, wake_batch_size> waiting;
         for (std::size_t i = 0; i < waiting.size(); ++i) {
-            waiting[i] =
-                mx::spawn(event_counter(external, ready[i], external_count));
+            auto admission = mx::spawn(event_counter(external, ready[i], external_count));
+            if (!admission) {
+                if (after_reset.valid()) after_reset.cancel();
+                for (auto& accepted : tasks) {
+                    if (accepted.valid()) accepted.cancel();
+                }
+                for (auto& accepted : waiting) {
+                    if (accepted.valid()) accepted.cancel();
+                }
+                if (after_reset.valid()) (void)co_await after_reset;
+                for (auto& accepted : tasks) {
+                    if (accepted.valid()) (void)co_await accepted;
+                }
+                for (auto& accepted : waiting) {
+                    if (accepted.valid()) (void)co_await accepted;
+                }
+                co_return mx::fail(admission.error());
+            }
+            waiting[i] = std::move(*admission);
             auto&& _muxio_try_730 = co_await ready[i].wait();
             if (!_muxio_try_730) co_return mx::fail(std::move(_muxio_try_730).error());
         }
@@ -800,7 +925,9 @@ mx::task<mx::expected<bool, mx::error_code>> once_complete_abort_and_retry() {
         auto&& _muxio_try_857 = co_await once.wait(); // No running attempt: immediately ready.
         if (!_muxio_try_857) co_return mx::fail(std::move(_muxio_try_857).error());
         REQUIRE(once.claim() && !once.claim() && once.running());
-        auto early_waiter = mx::spawn(once.wait());
+        auto early_waiter_admission = mx::spawn(once.wait());
+        if (!early_waiter_admission) co_return mx::fail(early_waiter_admission.error());
+        auto early_waiter = std::move(*early_waiter_admission);
         once.abort(); // May precede ANY registration: do not claim again yet.
         auto&& _muxio_try_775 = co_await early_waiter;
         if (!_muxio_try_775) co_return mx::fail(std::move(_muxio_try_775).error());
@@ -818,7 +945,9 @@ mx::task<mx::expected<bool, mx::error_code>> once_complete_abort_and_retry() {
         REQUIRE(state.reclaimed && once.running() && !once.initialized());
 
         mx::sync::Event cancelled_registered;
-        auto cancelled_waiter = mx::spawn(once_registered_waiter(once, cancelled_registered));
+        auto cancelled_waiter_admission = mx::spawn(once_registered_waiter(once, cancelled_registered));
+        if (!cancelled_waiter_admission) co_return mx::fail(cancelled_waiter_admission.error());
+        auto cancelled_waiter = std::move(*cancelled_waiter_admission);
         auto&& _muxio_try_792 = co_await cancelled_registered.wait();
         if (!_muxio_try_792) co_return mx::fail(std::move(_muxio_try_792).error());
         cancelled_waiter.cancel();
@@ -828,7 +957,9 @@ mx::task<mx::expected<bool, mx::error_code>> once_complete_abort_and_retry() {
         REQUIRE(once.running()); // Waiter cancellation must not abort the owner.
 
         mx::sync::Event abort_registered;
-        auto abort_waiter = mx::spawn(once_registered_waiter(once, abort_registered));
+        auto abort_waiter_admission = mx::spawn(once_registered_waiter(once, abort_registered));
+        if (!abort_waiter_admission) co_return mx::fail(abort_waiter_admission.error());
+        auto abort_waiter = std::move(*abort_waiter_admission);
         auto&& _muxio_try_803 = co_await abort_registered.wait();
         if (!_muxio_try_803) co_return mx::fail(std::move(_muxio_try_803).error());
         once.abort();
@@ -836,7 +967,9 @@ mx::task<mx::expected<bool, mx::error_code>> once_complete_abort_and_retry() {
         if (!_muxio_try_805) co_return mx::fail(std::move(_muxio_try_805).error());
         REQUIRE(!once.initialized() && !once.running() && once.claim());
         mx::sync::Event complete_registered;
-        auto complete_waiter = mx::spawn(once_registered_waiter(once, complete_registered));
+        auto complete_waiter_admission = mx::spawn(once_registered_waiter(once, complete_registered));
+        if (!complete_waiter_admission) co_return mx::fail(complete_waiter_admission.error());
+        auto complete_waiter = std::move(*complete_waiter_admission);
         auto&& _muxio_try_811 = co_await complete_registered.wait();
         if (!_muxio_try_811) co_return mx::fail(std::move(_muxio_try_811).error());
         once.complete();
@@ -897,7 +1030,17 @@ mx::task<mx::expected<bool, mx::error_code>> lazy_single_initializer() {
     REQUIRE(!initial && is_error(initial.error(), std::errc::operation_in_progress));
     std::array<mx::JoinHandle<mx::status<mx::error_code>>, 32> tasks;
     for (auto& task : tasks) {
-        task = mx::spawn(lazy_reader(lazy, state));
+        auto admission = mx::spawn(lazy_reader(lazy, state));
+        if (!admission) {
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : tasks) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            co_return mx::fail(admission.error());
+        }
+        task = std::move(*admission);
     }
     auto&& _muxio_try_871 = co_await state.started.wait();
     if (!_muxio_try_871) co_return mx::fail(std::move(_muxio_try_871).error());
@@ -958,9 +1101,11 @@ mx::task<mx::expected<bool, mx::error_code>> lazy_failure_retries() {
     for (int iteration = 0; iteration < 32; ++iteration) {
         mx::sync::Lazy<int> retry;
         LazyState state;
-        auto initializer = mx::spawn(retry.get_or_init([&state]() {
+        auto initializer_admission = mx::spawn(retry.get_or_init([&state]() {
             return lazy_value_factory(state, -1);
         }));
+        if (!initializer_admission) co_return mx::fail(initializer_admission.error());
+        auto initializer = std::move(*initializer_admission);
         auto&& _muxio_try_928 = co_await state.started.wait();
         if (!_muxio_try_928) co_return mx::fail(std::move(_muxio_try_928).error());
         initializer.cancel();
@@ -1169,7 +1314,9 @@ mx::task<mx::expected<bool, mx::error_code>> sticky_cancel_sync_cleanup() {
     auto&& _muxio_try_1112 = cleanup_holder;
     if (!_muxio_try_1112) co_return mx::fail(std::move(_muxio_try_1112).error());
 
-    auto child = mx::spawn(sticky_cancel_worker(state));
+    auto child_admission = mx::spawn(sticky_cancel_worker(state));
+    if (!child_admission) co_return mx::fail(child_admission.error());
+    auto child = std::move(*child_admission);
     auto&& _muxio_try_1117 = co_await state.cancellation_registered.wait();
     if (!_muxio_try_1117) co_return mx::fail(std::move(_muxio_try_1117).error());
     child.cancel();
@@ -1178,7 +1325,15 @@ mx::task<mx::expected<bool, mx::error_code>> sticky_cancel_sync_cleanup() {
     REQUIRE(state.rejections.load() == 24 && state.synchronous_cleanup.load() == 1);
     REQUIRE(state.asynchronous_cleanup.load() == 0 && !state.child_exited.load());
     child.cancel(); // Repeated cancellation cannot interrupt shielded cleanup.
-    auto joining = mx::spawn(observe_cleanup_join(child, state));
+    auto joining_admission = mx::spawn(observe_cleanup_join(child, state));
+    if (!joining_admission) {
+        cleanup_holder->unlock();
+        state.cleanup_gate.set();
+        if (child.valid()) child.cancel();
+        if (child.valid()) (void)co_await child;
+        co_return mx::fail(joining_admission.error());
+    }
+    auto joining = std::move(*joining_admission);
     auto&& _muxio_try_1126 = co_await state.join_registered.wait();
     if (!_muxio_try_1126) co_return mx::fail(std::move(_muxio_try_1126).error());
     REQUIRE(!state.join_returned.load());

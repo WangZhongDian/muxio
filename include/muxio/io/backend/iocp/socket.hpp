@@ -37,6 +37,9 @@ public:
     ~SocketState() override { close(); }
 
     [[nodiscard]] status<error_code> ensure_registered(EventLoop& loop) noexcept {
+        if (auto admitted = loop.driver().admission(); !admitted) {
+            return admitted;
+        }
         if (associated_.load(std::memory_order_acquire)) {
             return {};
         }
@@ -141,9 +144,13 @@ public:
         cancellation_.ctx = this;
         cancellation_.fn = [](muxio::detail::CancellationNode* node) noexcept {
             auto* self = static_cast<IocpOperationBase*>(node->ctx);
-            const Waker wake = self->waker_;
             self->cancelled_ = true;
-            wake.wake();
+            if (self->submitted_) {
+                // CancelIoEx still retires through the target's completion
+                // packet. Do not publish early readiness plus a second packet
+                // wake that can leak into the task's next unrelated await.
+                self->events_->driver().cancel(&self->request_);
+            }
         };
     }
 
@@ -194,17 +201,19 @@ protected:
         request_.result = -1;
         request_.done.store(false, std::memory_order_relaxed);
         request_.waker = waker_;
-        if (submit(request_.overlapped) == 0) {
-            submitted_ = true;
-            return true;
+        auto& driver = events_->driver();
+        if (auto registered = driver.register_request(&request_); !registered) {
+            sync_result_ = fail(registered.error());
+            return false;
         }
-        const int error = ::WSAGetLastError();
-        if (error == WSA_IO_PENDING) {
-            submitted_ = true;
-            return true;
+        const int result = submit(request_.overlapped);
+        const int error = result == 0 ? 0 : ::WSAGetLastError();
+        submitted_ = result == 0 || error == WSA_IO_PENDING;
+        driver.finish_submission(&request_, submitted_);
+        if (!submitted_) {
+            sync_result_ = fail(pal::wsa_error(error));
         }
-        sync_result_ = fail(pal::wsa_error(error));
-        return false;
+        return submitted_;
     }
 
     [[nodiscard]] auto completion_result() noexcept -> expected<std::size_t, error_code> {
@@ -227,9 +236,6 @@ protected:
             return fail(std::errc::operation_canceled);
         }
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (events_ != nullptr && events_->driver().stopped()) {
-                return fail(std::errc::operation_canceled);
-            }
             std::this_thread::yield();
         }
         return take_completed_result();
@@ -258,15 +264,9 @@ protected:
             return;
         }
         auto& driver = events_->driver();
-        if (driver.stopped()) {
-            return;
-        }
         driver.cancel(&request_);
         const bool inline_reactor = !events_->background();
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (driver.stopped()) {
-                return;
-            }
             if (inline_reactor) {
                 (void)events_->poll_inline();
             } else {

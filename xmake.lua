@@ -46,6 +46,7 @@ option_end()
 target("libmuxio")
     set_kind("headeronly")
     add_headerfiles("include/(muxio/**.hpp)")
+    -- Includes pal/thread.hpp: native thread startup reports errors without exceptions.
     add_installfiles("LICENSE", {prefixdir = "share/licenses/muxio"})
     add_includedirs("include", {public = true})
     add_cxflags(muxio_no_exceptions)

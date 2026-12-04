@@ -78,7 +78,7 @@ int main() {
 }
 ```
 
-执行边界不会给任务结果再套一层错误：`block_on(task<T>)` 与 `co_await JoinHandle<T>` 都直接返回 `T`。任务自身是否用 `expected` 由任务类型决定。详见[错误处理与 flow](/guide/errors)。
+错误只保留一层：`block_on(task<T>)` 为普通值增加系统错误通道，已有 `expected<T, E>` 则保持原类型；`co_await task<T>` 与 `co_await JoinHandle<T>` 始终直接返回任务值。提交失败和任务完成分开处理。详见[错误处理与 flow](/guide/errors)。
 
 ## 设计约束
 

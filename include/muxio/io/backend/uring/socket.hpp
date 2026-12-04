@@ -77,9 +77,15 @@ public:
         cancellation_.ctx = this;
         cancellation_.fn = [](muxio::detail::CancellationNode* node) noexcept {
             auto* self = static_cast<UringOperationBase*>(node->ctx);
-            const Waker wake = self->waker_;
             self->cancelled_ = true;
-            wake.wake();
+            if (self->submitted_) {
+                // Resume only from the target CQE. An early cancellation wake
+                // followed by the CQE wake can leave stale readiness for the
+                // coroutine's next await (for example a child join).
+                (void)self->events_->driver().cancel(&self->request_);
+            }
+            // Non-submitted synchronous/budget-deferred results already have
+            // their own readiness; cancellation must not add a second wake.
         };
     }
 
@@ -107,6 +113,10 @@ protected:
         control_ = &h.promise().control();
         waker_ = h.promise().waker();
         events_ = &runtime_->events();
+        if (auto admitted = events_->driver().admission(); !admitted) {
+            set_result(fail(admitted.error()));
+            return false;
+        }
         if (control_->cancellation_pending()) {
             cancelled_ = true;
             return false;
@@ -167,13 +177,10 @@ protected:
         if (!submitted_) {
             return std::move(sync_result_);
         }
-        // The driver copies the waker and result before publishing `done`
-        // (release). A spurious scheduler wake therefore waits for the store
-        // instead of reading a half-written result.
+        // The driver retires the CQE and finishes its wake before publishing
+        // done (release). A cancellation/spurious wake cannot release the frame
+        // or its TaskControl while the completion callback still touches them.
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (events_ != nullptr && events_->driver().stopped()) {
-                return fail(std::errc::operation_canceled);
-            }
             std::this_thread::yield();
         }
         const int result = request_.result;
@@ -194,15 +201,9 @@ protected:
             return;
         }
         auto& driver = events_->driver();
-        if (driver.stopped()) {
-            return;
-        }
         (void)driver.cancel(&request_);
         const bool inline_reactor = !events_->background();
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (driver.stopped()) {
-                return;
-            }
             if (inline_reactor) {
                 (void)events_->poll_inline();
             } else {
@@ -338,6 +339,20 @@ public:
         state_ = std::move(state);
     }
 
+    ~UringAcceptOp() {
+        release();
+        // Cancellation can win await_resume even when accept succeeded in the
+        // kernel. A deferred synchronous probe can likewise be dropped before
+        // its result is claimed. Both still own the accepted descriptor.
+        if (!claimed_) {
+            if (has_sync_result_ && sync_result_) {
+                pal::close_socket(static_cast<pal::NativeSocket>(*sync_result_));
+            } else if (request_.result >= 0) {
+                pal::close_socket(static_cast<pal::NativeSocket>(request_.result));
+            }
+        }
+    }
+
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
         if (!bind(h)) {
@@ -355,8 +370,13 @@ public:
     }
 
     [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
-        return completion_result();
+        auto result = completion_result();
+        claimed_ = result.has_value();
+        return result;
     }
+
+private:
+    bool claimed_ = false;
 };
 
 /// Nonblocking connect completion. `connect(2)` already returned EINPROGRESS,

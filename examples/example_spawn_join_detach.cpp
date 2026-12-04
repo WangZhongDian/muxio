@@ -24,14 +24,21 @@ mx::task<mx::status<mx::error_code>> detached_task() {
 }
 
 mx::task<mx::expected<int, mx::error_code>> demo() {
-    auto child = mx::spawn(child_task());
+    auto child_submission = mx::spawn(child_task());
+    if (!child_submission) {
+        co_return mx::fail(child_submission.error());
+    }
+    auto child = std::move(*child_submission);
     auto result = co_await std::move(child);
     if (!result) {
         co_return mx::fail(std::move(result).error());
     }
     std::printf("joined child result: %d\n", *result);
 
-    mx::detach(detached_task());
+    auto detached = mx::detach(detached_task());
+    if (!detached) {
+        co_return mx::fail(detached.error());
+    }
     std::puts("detached task scheduled");
     co_return *result;
 }

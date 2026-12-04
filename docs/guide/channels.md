@@ -39,17 +39,29 @@ auto closed = pair.receiver.try_recv();   // 已消费：channel_errc::closed
 
 ```cpp
 auto made = muxio::channel::make_bounded<int>(2);
+if (!made) co_return muxio::fail(made.error());
 auto pair = std::move(*made);
 
 auto producer = pair.sender.clone();       // expected<Sender<int>, error_code>
+if (!producer) co_return muxio::fail(producer.error());
 auto first = muxio::spawn(produce(std::move(*producer), 10));
+if (!first) co_return muxio::fail(first.error());
 auto second = muxio::spawn(produce(std::move(pair.sender), 20));
+if (!second) {
+    first->cancel();
+    (void)co_await std::move(*first);
+    co_return muxio::fail(second.error());
+}
 
 for (int i = 0; i < 4; ++i) {
     auto value = co_await pair.receiver.recv();
     if (!value) co_return muxio::fail(value.error());
     std::printf("%d\n", *value);
 }
+auto first_result = co_await std::move(*first);
+auto second_result = co_await std::move(*second);
+if (!first_result) co_return muxio::fail(first_result.error());
+if (!second_result) co_return muxio::fail(second_result.error());
 ```
 
 - 容量满时 `send` 挂起，形成背压。

@@ -26,9 +26,13 @@ public:
         cancellation_.ctx = this;
         cancellation_.fn = [](muxio::detail::CancellationNode* node) noexcept {
             auto* self = static_cast<UringFileOperation*>(node->ctx);
-            const Waker wake = self->waker_;
             self->cancelled_ = true;
-            wake.wake();
+            if (self->submitted_) {
+                // The real target CQE is the only readiness publication. A
+                // cancellation wake plus a later CQE wake could resume the
+                // next unrelated await before its result is ready.
+                (void)self->events_->driver().cancel(&self->request_);
+            }
         };
     }
 
@@ -47,6 +51,10 @@ public:
         control_ = &h.promise().control();
         waker_ = h.promise().waker();
         events_ = &runtime_->events();
+        if (auto admitted = events_->driver().admission(); !admitted) {
+            result_ = fail(admitted.error());
+            return false;
+        }
         if (control_->cancellation_pending()) {
             cancelled_ = true;
             return false;
@@ -107,9 +115,6 @@ public:
             return std::move(result_);
         }
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (events_ != nullptr && events_->driver().stopped()) {
-                return fail(std::errc::operation_canceled);
-            }
             std::this_thread::yield();
         }
         claimed_ = true;
@@ -149,15 +154,9 @@ private:
             return;
         }
         auto& driver = events_->driver();
-        if (driver.stopped()) {
-            return;
-        }
         (void)driver.cancel(&request_);
         const bool inline_reactor = !events_->background();
         while (!request_.done.load(std::memory_order_acquire)) {
-            if (driver.stopped()) {
-                return;
-            }
             if (inline_reactor) {
                 (void)events_->poll_inline();
             } else {

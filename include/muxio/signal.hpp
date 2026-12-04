@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -23,6 +22,7 @@
 
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
+#include <muxio/pal/thread.hpp>
 #include <muxio/runtime/context.hpp>
 
 namespace muxio::signal {
@@ -80,6 +80,7 @@ public:
             return fail(std::errc::invalid_argument);
         }
         std::lock_guard lock{mutex_};
+        if (auto initialized = initialize(); !initialized) return initialized;
         auto& count = refcount_[static_cast<std::size_t>(subscription.signum)];
         if (count++ == 0) {
             if (auto installed = install(subscription.signum); !installed) {
@@ -174,21 +175,36 @@ public:
     }
 
 private:
-    SignalHub() noexcept {
+    SignalHub() noexcept = default;
+
+    [[nodiscard]] status<error_code> initialize() noexcept {
+        if (initialized_) return {};
 #if !defined(_WIN32)
-        if (::pipe(pipe_) == 0) {
+        if (::pipe(pipe_) != 0) return fail(error_code{errno, std::generic_category()});
+        {
             // The read side stays blocking so the dispatcher sleeps in
             // read(2); only the handler-side write must never block.
             const int write_flags = ::fcntl(pipe_[1], F_GETFL, 0);
             (void)::fcntl(pipe_[1], F_SETFL, write_flags | O_NONBLOCK);
             (void)::fcntl(pipe_[0], F_SETFD, FD_CLOEXEC);
             (void)::fcntl(pipe_[1], F_SETFD, FD_CLOEXEC);
+            auto started = thread_.start([](void* self) noexcept {
+                static_cast<SignalHub*>(self)->dispatch();
+            }, this);
+            if (!started) {
+                ::close(std::exchange(pipe_[0], -1));
+                ::close(std::exchange(pipe_[1], -1));
+                return started;
+            }
             write_fd_.store(pipe_[1], std::memory_order_release);
-            thread_ = std::thread{[this] { dispatch(); }};
         }
 #else
-        ::SetConsoleCtrlHandler(&SignalHub::console_handler, TRUE);
+        if (!::SetConsoleCtrlHandler(&SignalHub::console_handler, TRUE)) {
+            return fail(error_code{static_cast<int>(::GetLastError()), std::system_category()});
+        }
 #endif
+        initialized_ = true;
+        return {};
     }
 
     SignalHub(const SignalHub&) = delete;
@@ -260,10 +276,11 @@ private:
     std::mutex mutex_{};
     std::array<std::uint32_t, max_signal> refcount_{};
     SignalSubscription* subscriptions_ = nullptr;
+    bool initialized_ = false;
 #if !defined(_WIN32)
     int pipe_[2] = {-1, -1};
     static inline std::atomic<int> write_fd_{-1};
-    std::thread thread_{};
+    muxio::detail::NativeThread thread_{};
 #endif
 };
 

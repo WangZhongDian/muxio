@@ -29,25 +29,29 @@ muxio::task<muxio::expected<int, muxio::error_code>> child_task() {
     co_return 7;
 }
 
-auto child = muxio::spawn(child_task());   // JoinHandle<expected<int, error_code>>
-auto result = co_await std::move(child);   // expected<int, error_code>
+auto submitted = muxio::spawn(child_task()); // expected<JoinHandle<...>, error_code>
+if (!submitted) co_return muxio::fail(submitted.error());
+auto child = std::move(*submitted);
+auto result = co_await std::move(child);     // expected<int, error_code>
 if (!result) { /* 业务失败 */ }
 ```
 
 | 操作 | 语义 |
 | --- | --- |
-| `spawn(task)` | 在当前运行时接纳任务，直接返回 move-only 的 `JoinHandle<T>` |
+| `spawn(task)` | 在当前运行时尝试接纳任务，返回 `expected<JoinHandle<T>, error_code>` |
 | `co_await handle` | 等待完成，消费 handle，返回子任务的实际值 `T` |
 | `handle.cancel()` | 请求协作式取消；不强制中断 |
 | `handle.done()` | 仅查询完成状态，不消费 |
-| `detach(task)` | 放弃 join 所有权，任务继续运行；返回 `void` |
+| `detach(task)` | 尝试接纳并放弃 join 所有权；返回 `status<error_code>` |
 | 丢弃 handle | 请求取消并孤儿化子任务；运行时仍跟踪到它真正退出 |
 
-`spawn` / `detach` 在**没有活动运行时**时属于违反执行契约，会直接终止；需要显式观察外部准入失败时使用 `RuntimeHandle`，见[运行时与调度器](/guide/runtime#关闭与外部提交)。
+`spawn` / `detach` 在没有活动运行时或准入被拒绝时返回错误，拒绝的任务由 API 销毁。跨线程提交使用 `RuntimeHandle`，见[运行时与调度器](/guide/runtime#关闭与外部提交)。扇出中途提交失败时，必须先取消并 join 已接纳的子任务，再离开它们借用局部状态的作用域；丢弃 handle 只请求取消，不是等待屏障。
 
-### 执行边界不额外包错误
+### await 透明，执行入口扁平化
 
-任务值如果本身是 `expected<T, E>`，join 后仍然是同一个 `expected<T, E>`；如果任务值是 `int`，join 后就是 `int`。库不会因为经过了 `block_on` 或 `JoinHandle` 就再造一层运行时错误。取消是请求：子任务可以清理后返回成功，join 保留这个实际结果。
+任务值如果本身是 `expected<T, E>`，join 后仍然是同一个 `expected<T, E>`；如果任务值是 `int`，join 后就是 `int`。取消是请求：子任务可以清理后返回成功，join 保留这个实际结果。
+
+`block_on` 与 await 不同：普通 `T` 变成 `expected<T, error_code>`，`void` 变成 `status<error_code>`，已有 `expected<V, E>` 不嵌套，但要求 `E` 能由 `error_code` 构造。业务专用错误可在执行入口显式映射，见[错误处理](/guide/errors)。无效或已消费的 join handle 仍是诊断后终止的契约错误。
 
 ## 组合子
 

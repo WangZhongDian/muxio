@@ -2,9 +2,11 @@
 // kqueue provider (for example libkqueue on Linux) because macOS/BSD have the
 // interface in libc while Linux needs an emulation package:
 //
-//   g++ -std=c++23 -fno-exceptions -DMUXIO_IO_BACKEND_KQUEUE=1 \
-//       -I include -I<libkqueue>/include/kqueue test/kqueue_driver.cpp \
-//       -L<libkqueue>/lib -lkqueue -lpthread -o kqueue_driver_test
+/*
+   g++ -std=c++23 -fno-exceptions -DMUXIO_IO_BACKEND_KQUEUE=1 \
+       -I include -I<libkqueue>/include/kqueue test/kqueue_driver.cpp \
+       -L<libkqueue>/lib -lkqueue -lpthread -o kqueue_driver_test
+*/
 #include <muxio/io/backend/kqueue/driver.hpp>
 
 #include <atomic>
@@ -29,12 +31,41 @@ static void count_wake(void* context) noexcept {
     static_cast<std::atomic<int>*>(context)->fetch_add(1, std::memory_order_relaxed);
 }
 
+static void test_registration_poison() {
+    // This node test deliberately needs no driver.add(): libkqueue 2.3.1
+    // cannot attach both filters to one fd, unlike native macOS/BSD kqueue.
+    mx::IoRegistration registration;
+    std::atomic<int> read_wakes{0};
+    std::atomic<int> write_wakes{0};
+    const mx::Waker read_waker{&read_wakes, &count_wake};
+    const mx::Waker write_waker{&write_wakes, &count_wake};
+    CHECK(registration.arm(true, read_waker) == mx::IoArm::suspended);
+    CHECK(registration.arm(false, write_waker) == mx::IoArm::suspended);
+    const mx::error_code error = std::make_error_code(std::errc::io_error);
+    registration.set_error(error);
+    registration.notify_error();
+    CHECK(registration.error() == error);
+    CHECK(read_wakes.load(std::memory_order_relaxed) == 1);
+    CHECK(write_wakes.load(std::memory_order_relaxed) == 1);
+    CHECK(!registration.read_armed && !registration.write_armed);
+    CHECK(!registration.read_waker && !registration.write_waker);
+    for (int attempt = 0; attempt != 3; ++attempt) {
+        CHECK(registration.arm(true, read_waker) == mx::IoArm::closed);
+        CHECK(registration.arm(false, write_waker) == mx::IoArm::closed);
+        CHECK(!registration.read_armed && !registration.write_armed);
+        CHECK(!registration.read_waker && !registration.write_waker);
+    }
+    CHECK(read_wakes.load(std::memory_order_relaxed) == 1);
+    CHECK(write_wakes.load(std::memory_order_relaxed) == 1);
+}
+
 int main() {
+    test_registration_poison();
     mx::KqueueDriver driver;
     auto opened = driver.open();
     if (!opened) {
         std::printf("SKIP kqueue unavailable: %s\n", opened.error().message().c_str());
-        return 0;
+        return g_fail == 0 ? 0 : 1;
     }
 
     // Read filter: arm, write to the pipe, and let the reactor publish the

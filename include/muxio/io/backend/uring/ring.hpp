@@ -2,11 +2,13 @@
 
 #include <atomic>
 #include <cerrno>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <expected>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <linux/io_uring.h>
@@ -23,15 +25,30 @@
 namespace muxio::io::uring {
 
 /// One in-flight request. The node lives in the awaiting coroutine frame, so a
-/// completion must publish `done` (release) after copying the waker and result;
-/// the waker is exchanged first so a frame reaped by `done` can never be touched.
+/// completion publishes `done` (release) only after unlinking, copying the
+/// result and invoking its waker. This fences both kernel and waker access.
 struct Request {
     std::atomic<bool> done{false};
     int result = -EINPROGRESS;
     Waker waker{};
+    // Protected by the driver's submission lock, including CQE retirement.
+    Request* previous = nullptr;
+    Request* next = nullptr;
+    bool active = false;
+    bool cancel_queued = false;
 };
 
 namespace detail {
+
+#if defined(MUXIO_TEST_FAULTS)
+// Per-submitter injection; never changes kernel ownership or CQE retirement.
+inline thread_local int enter_error = 0;
+inline thread_local unsigned enter_failures = 0;
+inline void fail_uring_enter(int error, unsigned count = 1) noexcept {
+    enter_error = error;
+    enter_failures = count;
+}
+#endif
 
 [[nodiscard]] inline auto load_acquire(const unsigned* value) noexcept -> unsigned {
     return __atomic_load_n(value, __ATOMIC_ACQUIRE);
@@ -98,8 +115,8 @@ public:
 
     void close() noexcept {
         if (fd_ >= 0) {
-            // Closing the ring terminates every pending request before it
-            // returns; no completion can still reference a user buffer.
+            // The owner must retire every buffer-bearing CQE first. close(2)
+            // is NOT a synchronous cancellation fence for io_uring requests.
             ::close(fd_);
             fd_ = -1;
         }
@@ -131,11 +148,13 @@ public:
         sq_tail_ = nullptr;
         sq_mask_ = nullptr;
         sq_entries_ = nullptr;
+        sq_flags_ = nullptr;
         sq_array_ = nullptr;
         cq_head_ = nullptr;
         cq_tail_ = nullptr;
         cq_mask_ = nullptr;
         cq_entries_ = nullptr;
+        cq_overflow_ = nullptr;
         cqes_ = nullptr;
         queued_ = 0;
     }
@@ -144,6 +163,17 @@ public:
     [[nodiscard]] int native_handle() const noexcept { return fd_; }
     [[nodiscard]] int ring_event_fd() const noexcept { return ring_event_fd_; }
     [[nodiscard]] int wake_fd() const noexcept { return wake_fd_; }
+
+    /// Sample under the driver's submission lock. The kernel may consume SQEs
+    /// concurrently, so available capacity can only increase until publication.
+    [[nodiscard]] auto available_sqes() const noexcept -> unsigned {
+        if (!valid()) {
+            return 0;
+        }
+        const unsigned head = detail::load_acquire(sq_head_);
+        const unsigned tail = detail::load_acquire(sq_tail_);
+        return *sq_entries_ - (tail - head);
+    }
 
     /// Next free SQE, or nullptr when the submission queue is full.
     [[nodiscard]] auto next_sqe() noexcept -> io_uring_sqe* {
@@ -168,13 +198,14 @@ public:
     }
 
     [[nodiscard]] auto flush() noexcept -> status<error_code> {
-        if (queued_ == 0) {
-            return {};
-        }
-        unsigned remaining = queued_;
-        queued_ = 0;
-        while (remaining > 0) {
-            const long submitted = ::syscall(__NR_io_uring_enter, fd_, remaining, 0U, 0U,
+        while (queued_ > 0) {
+#if defined(MUXIO_TEST_FAULTS)
+            if (detail::enter_failures != 0) {
+                --detail::enter_failures;
+                return fail(error_code{detail::enter_error, std::generic_category()});
+            }
+#endif
+            const long submitted = ::syscall(__NR_io_uring_enter, fd_, queued_, 0U, 0U,
                                              nullptr, 0U);
             if (submitted < 0) {
                 if (errno == EINTR) {
@@ -185,7 +216,9 @@ public:
             if (submitted == 0) {
                 return fail(std::errc::io_error);
             }
-            remaining -= static_cast<unsigned>(submitted);
+            // Retain unsubmitted SQEs on EAGAIN/EBUSY and partial submission.
+            // The caller keeps every accepted frame alive while retrying.
+            queued_ -= static_cast<unsigned>(submitted);
         }
         return {};
     }
@@ -203,30 +236,53 @@ public:
 
     /// Drain every posted CQE. `deliver` receives the user_data and result.
     template <typename Deliver>
+        requires std::invocable<Deliver&, std::uint64_t, int>
     auto drain(Deliver&& deliver) noexcept -> bool {
         if (!valid()) {
             return false;
         }
         bool reaped = false;
-        unsigned head = detail::load_acquire(cq_head_);
-        const unsigned tail = detail::load_acquire(cq_tail_);
-        while (head != tail) {
-            io_uring_cqe* cqe = &cqes_[head & *cq_mask_];
-            deliver(static_cast<std::uint64_t>(cqe->user_data), cqe->res);
-            ++head;
-            detail::store_release(cq_head_, head);
-            reaped = true;
-        }
-        if (__atomic_load_n(cq_overflow_, __ATOMIC_ACQUIRE) != 0U) {
-            // Move overflowed completions back into the CQ ring.
-            (void)::syscall(__NR_io_uring_enter, fd_, 0U, 0U, IORING_ENTER_GETEVENTS,
-                            nullptr, 0U);
+        for (;;) {
+            unsigned head = detail::load_acquire(cq_head_);
+            const unsigned tail = detail::load_acquire(cq_tail_);
+            while (head != tail) {
+                io_uring_cqe* cqe = &cqes_[head & *cq_mask_];
+                const std::uint64_t user_data = cqe->user_data;
+                const int result = cqe->res;
+                ++head;
+                detail::store_release(cq_head_, head);
+                deliver(user_data, result);
+                reaped = true;
+            }
+            if (!no_drop_ && detail::load_acquire(cq_overflow_) != 0U) {
+                muxio::detail::fatal("io_uring lost a completion; cannot retire request buffers");
+            }
+            if ((detail::load_acquire(sq_flags_) & IORING_SQ_CQ_OVERFLOW) == 0U) {
+                break;
+            }
+            // NODROP kernels retain overflowed CQEs internally. Recover them
+            // before sleeping; failure is not a buffer-reclamation fence.
+            long result;
+            do {
+                result = ::syscall(__NR_io_uring_enter, fd_, 0U, 0U,
+                                   IORING_ENTER_GETEVENTS, nullptr, 0U);
+            } while (result < 0 && errno == EINTR);
+            if (result < 0) {
+                if (errno == EBUSY || errno == EAGAIN) {
+                    // GETEVENTS may have moved only part of the overflow. Drain
+                    // that part and retry rather than discarding CQE ownership.
+                    std::this_thread::yield();
+                    continue;
+                }
+                muxio::detail::fatal("io_uring cannot recover overflowed completions");
+            }
         }
         return reaped;
     }
 
     /// Wait up to `timeout_ms` for a completion or an external wake, then drain.
     template <typename Deliver>
+        requires std::invocable<Deliver&, std::uint64_t, int>
     auto wait(int timeout_ms, Deliver&& deliver) noexcept -> status<error_code> {
         if (!valid()) {
             if (timeout_ms > 0) {
@@ -253,6 +309,9 @@ public:
         } while (ready < 0 && errno == EINTR);
         if (ready < 0) {
             return fail(error_code{errno, std::generic_category()});
+        }
+        if (((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return fail(std::errc::io_error);
         }
         if ((fds[1].revents & POLLIN) != 0) {
             drain_eventfd(wake_fd_);
@@ -288,6 +347,8 @@ private:
         sq_mask_ = reinterpret_cast<unsigned*>(sq_bytes + params.sq_off.ring_mask);
         sq_entries_ =
             reinterpret_cast<unsigned*>(sq_bytes + params.sq_off.ring_entries);
+        sq_flags_ = reinterpret_cast<unsigned*>(sq_bytes + params.sq_off.flags);
+        no_drop_ = (params.features & IORING_FEAT_NODROP) != 0;
         sq_array_ = reinterpret_cast<unsigned*>(sq_bytes + params.sq_off.array);
 
         if (single) {
@@ -343,6 +404,7 @@ private:
     unsigned* sq_tail_ = nullptr;
     unsigned* sq_mask_ = nullptr;
     unsigned* sq_entries_ = nullptr;
+    unsigned* sq_flags_ = nullptr;
     unsigned* sq_array_ = nullptr;
     unsigned* cq_head_ = nullptr;
     unsigned* cq_tail_ = nullptr;
@@ -352,6 +414,7 @@ private:
     io_uring_cqe* cqes_ = nullptr;
     unsigned queued_ = 0;
     unsigned queued_index_ = 0;
+    bool no_drop_ = false;
 };
 
 } // namespace muxio::io::uring

@@ -105,7 +105,11 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
     if (!unix_listener) {
         co_return mx::fail(unix_listener.error());
     }
-    auto unix_server = mx::spawn(unix_echo(std::move(*unix_listener)));
+    auto unix_server_submission = mx::spawn(unix_echo(std::move(*unix_listener)));
+    if (!unix_server_submission) {
+        co_return mx::fail(unix_server_submission.error());
+    }
+    auto unix_server = std::move(*unix_server_submission);
     auto unix_client = co_await net::connect(*unix_endpoint);
     if (!unix_client) {
         co_return mx::fail(unix_client.error());
@@ -132,7 +136,11 @@ mx::task<mx::expected<bool, mx::error_code>> demo() {
         co_return mx::fail(bound.error());
     }
     const std::uint16_t port = bound->local_port();
-    auto codec_server = mx::spawn(framed_echo(std::move(*bound)));
+    auto codec_server_submission = mx::spawn(framed_echo(std::move(*bound)));
+    if (!codec_server_submission) {
+        co_return mx::fail(codec_server_submission.error());
+    }
+    auto codec_server = std::move(*codec_server_submission);
     auto stream = co_await net::connect(
         net::Endpoint{net::Ipv4Endpoint::loopback(port)});
     if (!stream) {

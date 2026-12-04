@@ -22,6 +22,16 @@ class RuntimeContext;
 
 namespace detail {
 
+/// Intrusive lifetime pin for fault cancellation of independently scheduled
+/// roots. Only root admission/completion and the exceptional fault path lock;
+/// ordinary polls and wakes never traverse this list.
+struct RuntimeTaskNode {
+    RuntimeTaskNode* previous = nullptr;
+    RuntimeTaskNode* next = nullptr;
+    void* task = nullptr;
+    void (*cancel)(void*) noexcept = nullptr;
+};
+
 /// Shared, scheduler-erased lifetime and admission controller. RuntimeContext
 /// owns the execution objects; handles own only this controller. Closing the
 /// controller therefore invalidates submissions without leaving a dangling
@@ -37,7 +47,7 @@ public:
 
     [[nodiscard]] status<error_code> activate(RuntimeContext* context) noexcept {
         std::lock_guard lock{mutex_};
-        if (closed_ || context_ != context || state_ != State::stopped) {
+        if (closed_ || failed_ || context_ != context || state_ != State::stopped) {
             return fail(std::errc::operation_not_permitted);
         }
         state_ = State::running;
@@ -56,6 +66,7 @@ public:
         if (closed_ || context_ == nullptr || state_ == State::stopped) {
             return fail(std::errc::operation_not_permitted);
         }
+        if (failed_) return fail(std::errc::operation_canceled);
         // Once draining begins, only an already-admitted runtime task may spawn
         // cooperative cleanup. RuntimeHandle remains an external admission API.
         if (state_ == State::draining && (!nested || t_runtime != context_)) {
@@ -109,11 +120,18 @@ public:
         context_ = nullptr;
     }
 
+    void fail_runtime() noexcept {
+        std::lock_guard lock{mutex_};
+        failed_ = true;
+        if (state_ == State::running) state_ = State::draining;
+    }
+
 private:
     std::mutex mutex_{};
     RuntimeContext* context_ = nullptr;
     State state_ = State::stopped;
     bool closed_ = false;
+    bool failed_ = false;
     std::atomic<std::size_t> admissions_{0};
 };
 
@@ -139,6 +157,9 @@ public:
         notify_fn_ = notify;
         prepare_fn_ = prepare;
         events_ = events;
+        events_->set_failure_handler([](void* context) noexcept {
+            static_cast<RuntimeContext*>(context)->fail_runtime();
+        }, this);
     }
 
     /// The owning Runtime installs its blocking pool. Tasks reach it through
@@ -250,6 +271,36 @@ public:
         active_tasks_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    /// Called only after a root's ownership metadata is fully initialized.
+    /// The fault lock pins every node while cancel() publishes scheduler work.
+    void register_task(detail::RuntimeTaskNode& node) noexcept {
+        std::lock_guard lock{tasks_mutex_};
+        node.next = tasks_;
+        if (tasks_ != nullptr) tasks_->previous = &node;
+        tasks_ = &node;
+        if (failed_) node.cancel(node.task);
+    }
+
+    void unregister_task(detail::RuntimeTaskNode& node) noexcept {
+        std::lock_guard lock{tasks_mutex_};
+        if (node.previous != nullptr) node.previous->next = node.next;
+        else tasks_ = node.next;
+        if (node.next != nullptr) node.next->previous = node.previous;
+    }
+
+    void fail_runtime() noexcept {
+        service_->fail_runtime();
+        {
+            std::lock_guard lock{tasks_mutex_};
+            if (failed_) return;
+            failed_ = true;
+            for (auto* task = tasks_; task != nullptr; task = task->next) {
+                task->cancel(task->task);
+            }
+        }
+        notify_external();
+    }
+
     void finish_admission() noexcept {
         service_->finish_admission();
         // A worker may have observed quiescence just before this handoff. The
@@ -329,6 +380,9 @@ private:
     std::atomic<std::size_t> pending_runnables_{0};
     std::atomic<std::uint64_t> tasks_spawned_{0};
     std::atomic<std::uint64_t> tasks_completed_{0};
+    std::mutex tasks_mutex_{};
+    detail::RuntimeTaskNode* tasks_ = nullptr;
+    bool failed_ = false;
 };
 
 inline RuntimeScope::RuntimeScope(RuntimeContext* runtime) noexcept

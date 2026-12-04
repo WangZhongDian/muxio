@@ -83,9 +83,30 @@ mx::task<bool> waiter_probe() {
     mx::sync::CancellationSource source;
     auto token = source.token();
     std::atomic<int> woken{0};
-    auto first = mx::spawn(token_waiter(token, &woken));
-    auto second = mx::spawn(token_waiter(token, &woken));
-    auto third = mx::spawn(token_waiter(token, &woken));
+    auto first_admission = mx::spawn(token_waiter(token, &woken));
+    if (!first_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", first_admission.error().message().c_str());
+        co_return false;
+    }
+    auto first = std::move(*first_admission);
+    auto second_admission = mx::spawn(token_waiter(token, &woken));
+    if (!second_admission) {
+        if (first.valid()) first.cancel();
+        if (first.valid()) (void)co_await first;
+        std::fprintf(stderr, "spawn admission failed: %s\n", second_admission.error().message().c_str());
+        co_return false;
+    }
+    auto second = std::move(*second_admission);
+    auto third_admission = mx::spawn(token_waiter(token, &woken));
+    if (!third_admission) {
+        if (first.valid()) first.cancel();
+        if (second.valid()) second.cancel();
+        if (first.valid()) (void)co_await first;
+        if (second.valid()) (void)co_await second;
+        std::fprintf(stderr, "spawn admission failed: %s\n", third_admission.error().message().c_str());
+        co_return false;
+    }
+    auto third = std::move(*third_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     source.cancel();
@@ -103,7 +124,12 @@ mx::task<bool> task_cancellation_probe() {
     mx::sync::CancellationSource source;
     auto token = source.token();
     std::atomic<int> woken{0};
-    auto waiter = mx::spawn(token_waiter(token, &woken));
+    auto waiter_admission = mx::spawn(token_waiter(token, &woken));
+    if (!waiter_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     waiter.cancel();
@@ -160,7 +186,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result) {
+        if (!result || !*result) {
             std::fprintf(stderr, "cancellation token probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

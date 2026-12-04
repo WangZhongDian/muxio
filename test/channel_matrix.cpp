@@ -90,8 +90,19 @@ mx::task<bool> unbounded_multi_producer_probe() {
     for (int producer = 0; producer < 4; ++producer) {
         auto cloned = sender.clone();
         CHECK(cloned.has_value());
-        producers[producer] = mx::spawn(
+        auto admission = mx::spawn(
             unbounded_produce(std::move(*cloned), producer * 1000));
+        if (!admission) {
+            for (auto& accepted : producers) {
+                if (accepted.valid()) accepted.cancel();
+            }
+            for (auto& accepted : producers) {
+                if (accepted.valid()) (void)co_await accepted;
+            }
+            std::fprintf(stderr, "spawn admission failed: %s\n", admission.error().message().c_str());
+            co_return false;
+        }
+        producers[producer] = std::move(*admission);
     }
     for (int producer = 0; producer < 4; ++producer) {
         auto joined = co_await std::move(producers[producer]);
@@ -124,7 +135,12 @@ mx::task<bool> unbounded_cancel_receive_probe() {
     auto& sender = made->sender;
     auto& receiver = made->receiver;
 
-    auto waiter = mx::spawn(unbounded_recv_once(receiver));
+    auto waiter_admission = mx::spawn(unbounded_recv_once(receiver));
+    if (!waiter_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     waiter.cancel();
@@ -175,7 +191,12 @@ mx::task<bool> unbounded_close_probe() {
 mx::task<bool> unbounded_close_waiter_probe() {
     auto made = mx::channel::make_unbounded<int>();
     CHECK(made.has_value());
-    auto waiter = mx::spawn(unbounded_recv_once(made->receiver));
+    auto waiter_admission = mx::spawn(unbounded_recv_once(made->receiver));
+    if (!waiter_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto closed = made->sender.close();
@@ -243,9 +264,30 @@ mx::task<bool> watch_probe() {
     auto receiver_c = receiver.clone();
     CHECK(receiver_a.has_value() && receiver_b.has_value() &&
           receiver_c.has_value());
-    auto first = mx::spawn(watch_waiter(*receiver_a, &woken));
-    auto second = mx::spawn(watch_waiter(*receiver_b, &woken));
-    auto third = mx::spawn(watch_waiter(*receiver_c, &woken));
+    auto first_admission = mx::spawn(watch_waiter(*receiver_a, &woken));
+    if (!first_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", first_admission.error().message().c_str());
+        co_return false;
+    }
+    auto first = std::move(*first_admission);
+    auto second_admission = mx::spawn(watch_waiter(*receiver_b, &woken));
+    if (!second_admission) {
+        if (first.valid()) first.cancel();
+        if (first.valid()) (void)co_await first;
+        std::fprintf(stderr, "spawn admission failed: %s\n", second_admission.error().message().c_str());
+        co_return false;
+    }
+    auto second = std::move(*second_admission);
+    auto third_admission = mx::spawn(watch_waiter(*receiver_c, &woken));
+    if (!third_admission) {
+        if (first.valid()) first.cancel();
+        if (second.valid()) second.cancel();
+        if (first.valid()) (void)co_await first;
+        if (second.valid()) (void)co_await second;
+        std::fprintf(stderr, "spawn admission failed: %s\n", third_admission.error().message().c_str());
+        co_return false;
+    }
+    auto third = std::move(*third_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto next = sender.send(3);
@@ -272,7 +314,12 @@ mx::task<bool> watch_close_waiter_probe() {
     auto made = mx::channel::make_watch<int>(0);
     CHECK(made.has_value());
     std::atomic<int> woken{0};
-    auto waiter = mx::spawn(watch_waiter(made->receiver, &woken));
+    auto waiter_admission = mx::spawn(watch_waiter(made->receiver, &woken));
+    if (!waiter_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto closed = made->sender.close();
@@ -364,7 +411,12 @@ mx::task<bool> broadcast_probe() {
     CHECK(retained.has_value() && *retained == 7);
 
     // A cancelled receive keeps the position untouched for the next receive.
-    auto waiter = mx::spawn(broadcast_recv_once(first));
+    auto waiter_admission = mx::spawn(broadcast_recv_once(first));
+    if (!waiter_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     waiter.cancel();
@@ -389,7 +441,12 @@ mx::task<bool> broadcast_probe() {
 mx::task<bool> broadcast_close_waiter_probe() {
     auto made = mx::channel::make_broadcast<int>(4);
     CHECK(made.has_value());
-    auto waiter = mx::spawn(broadcast_recv_once(made->receiver));
+    auto waiter_admission = mx::spawn(broadcast_recv_once(made->receiver));
+    if (!waiter_admission) {
+        std::fprintf(stderr, "spawn admission failed: %s\n", waiter_admission.error().message().c_str());
+        co_return false;
+    }
+    auto waiter = std::move(*waiter_admission);
     auto started = co_await mx::sleep_for(ms(5));
     CHECK(started.has_value());
     auto closed = made->sender.close();
@@ -452,7 +509,7 @@ bool run_suite(Runtime& runtime, const char* name) {
     bool ok = true;
     for (const auto& probe : probes) {
         auto result = runtime.block_on(probe.fn());
-        if (!result) {
+        if (!result || !*result) {
             std::fprintf(stderr, "channel matrix probe failed: %s (%s)\n",
                          probe.label, name);
             ok = false;

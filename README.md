@@ -56,8 +56,8 @@ supported while the runtime is active.
 The default is cooperative M:N work stealing. `worker_threads = 0` selects
 `std::thread::hardware_concurrency()`, falling back to one worker when the value
 cannot be detected. This count includes the caller as worker zero; peers are
-created with the Runtime and stay parked between `block_on` sessions, so
-repeated runs do not recreate OS threads. A separate reactor thread handles
+started fallibly by `start()` or the first `block_on` and stay parked between
+`block_on` sessions, so repeated runs do not recreate OS threads. A separate reactor thread handles
 timers and I/O. Owners normally pop local LIFO for locality, keep a single LIFO
 slot for ping-pong wakeups, and every 16 turns include separate injection-queue
 and oldest-local-work slots so busy producers or repeatedly yielding tasks
@@ -154,26 +154,72 @@ that has already been destroyed.
   `task<std::expected<T, E>>`; system APIs spell their standard error result as
   `task<muxio::expected<T, muxio::error_code>>`, while user APIs may choose any
   error type `E`.
-- `spawn(task)` returns a move-only `JoinHandle<T>` directly; `detach(task)`
-  returns `void` and relinquishes join ownership without cancelling the task.
+- `spawn(task<T>)` returns `expected<JoinHandle<T>, error_code>`; check
+  admission before moving out the handle. `detach(task)` returns
+  `status<error_code>` and relinquishes join ownership on success.
 - Both `co_await handle` and `co_await std::move(handle)` consume the handle and
   yield the child's task value unchanged. `done()` is only a completion query,
   and `cancel()` after completion is a no-op.
 - Dropping a `JoinHandle` or its awaiter requests cooperative cancellation and
   orphans the child. Runtime tracking continues until that child actually exits.
-- `block_on(task<T>)`, `spawn(task<T>)` and joins never wrap the task value in a
-  second runtime `expected`. A task that already has an error channel keeps that
-  one channel; misuse such as an invalid task or no active runtime is a fatal
-  contract violation.
+  On partial fan-out failure, cancel and join accepted children before destroying
+  any local state they borrow.
+- `block_on(task<T>)` is a fallible execution entry, not a transparent await:
+  plain `T` becomes `expected<T, error_code>`, `void` becomes
+  `status<error_code>`, and `expected<V, E>` stays `expected<V, E>`.
+  For the last form, `E` must be constructible from `error_code`; no nested
+  runtime `expected` is introduced.
+
+```cpp
+auto submitted = muxio::spawn(child_task());
+if (!submitted) co_return muxio::fail(submitted.error());
+auto child = std::move(*submitted);
+auto value = co_await std::move(child); // the child's T, unchanged
+```
 
 Root tasks allocate one pooled block containing both the coroutine frame and
 its `TaskControl`; nested frames reserve the same layout but reuse the parent's
 control. `detail::FramePool` caches blocks per thread and size class, so a
 steady spawn/finish rate does not call the system allocator.
 
-The free `spawn` and `detach` functions use the active runtime context. Calling
-them outside an active runtime, or after admission is no longer possible, is a
-fatal contract violation; the rejected task is destroyed by the API.
+The free `spawn` and `detach` functions use the active runtime context. Missing
+runtime context or rejected admission returns an error and destroys the rejected
+task. `block_on` also reports startup, invalid-root and concurrent-entry failures
+in its single result. `runtime.start()` is optional: call it to observe native
+worker/reactor thread or backend startup errors before submitting the root.
+
+The first backend fault is sticky: it poisons the Runtime until destruction,
+closes admission, and requests cancellation of every registered root task,
+including tasks waiting on channels or events. Timer waits report the fault;
+a timeout interrupted by that fault is not reported as an ordinary expiry.
+Readiness backends keep servicing descriptor-removal commands while draining.
+After quiescence, `block_on` returns the backend fault even if its root succeeded;
+subsequent `start()` / `block_on` calls report the sticky fault.
+
+Draining is cooperative, never forced frame destruction. Uncooperative CPU work,
+foreign awaiters or shielded waits may prevent completion. Completion-backed I/O
+must retain requests and buffers until safe retirement; there is no universal
+recovery promise if the kernel cannot retire them. OOM, internal invariants, and
+invalid/consumed join handles remain diagnosed fatal failures, not fabricated
+task results.
+
+A business-only error domain can stay inside ordinary tasks and joins; map it
+explicitly at the execution entry:
+
+```cpp
+struct EntryError {
+    std::variant<AppError, muxio::error_code> cause;
+    explicit EntryError(AppError e) : cause(std::move(e)) {}
+    explicit EntryError(muxio::error_code e) : cause(e) {}
+};
+
+auto result = runtime.block_on(
+    muxio::flow(business_task()) // task<expected<Value, AppError>>
+        .map_error([](AppError e) { return EntryError{std::move(e)}; })
+        .run());                // expected<Value, EntryError>
+// If AppError cannot be constructed from error_code, this is ill-formed:
+// runtime.block_on(business_task());
+```
 
 `runtime.handle()` returns a copyable, type-erased `RuntimeHandle`. Its
 `spawn(task)` and `spawn_detached(task)` are the explicitly fallible external
@@ -184,8 +230,8 @@ shutdown/draining return `std::errc::operation_canceled`.
 
 `Runtime::shutdown()` and `RuntimeHandle::shutdown()` stop new foreign admission
 but let accepted work finish, including nested and detached cleanup submitted
-by already-admitted runtime tasks during draining. The next `block_on` reopens
-a reusable Runtime. Handles retain only a shared admission controller, not the
+by already-admitted runtime tasks during ordinary shutdown draining. The next
+`block_on` reopens a reusable Runtime unless a sticky backend fault poisoned it. Handles retain only a shared admission controller, not the
 scheduler or event services; dereferencing a handle never keeps those services
 alive, and calls after Runtime destruction fail without accessing them.
 
@@ -258,8 +304,8 @@ after exit; call `shutdown()` when the awaited cancellation barrier is required.
 
 A task whose value is `std::expected<T, E>` (including `muxio::status<E>`)
 can be lifted into a lazy `flow`. Every flow finishes as an ordinary
-`task<...>`, so `block_on`, `co_await`, `spawn`, `detach`, `timeout` and
-cancellation compose unchanged. Flows are the preferred error-handling API;
+`task<...>`, so ordinary await and admission APIs apply; execution entries and
+`timeout` require runtime-capable error domains. Flows are the preferred error-handling API;
 coroutine bodies use explicit checks when loops or branching are needed.
 
 | Method | Continuation | Result |
@@ -465,8 +511,10 @@ copy construction because each consumer receives an independent value.
 Runtime's `BlockingPool` and returns `BlockingJoinHandle<R>` directly. Awaiting
 the handle yields one result layer: a plain value becomes
 `expected<R, error_code>`, a callable returning `expected<U, E>` keeps that
-domain, and `void` becomes `status<error_code>`. Submitting outside an active
-runtime is a fatal contract violation.
+domain, and `void` becomes `status<error_code>`. `E` must be constructible from
+`error_code`. Submission failures, including missing runtime context or native
+worker startup failure, are stored in the handle and returned when awaited;
+there is no fatal submission unwrap.
 
 ```cpp
 auto work = muxio::spawn_blocking([] { return compute_checksum(); });

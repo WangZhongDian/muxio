@@ -75,7 +75,17 @@ bool run_mutex_contention(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            handles.push_back(mx::spawn(contended_mutex_worker(mtx, loops_per_coro, counter)));
+            auto submitted = mx::spawn(contended_mutex_worker(mtx, loops_per_coro, counter));
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
@@ -144,7 +154,17 @@ bool run_semaphore_stress(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            handles.push_back(mx::spawn(semaphore_worker(sem, active, peak_active, completed)));
+            auto submitted = mx::spawn(semaphore_worker(sem, active, peak_active, completed));
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
@@ -234,9 +254,19 @@ bool run_rwlock_stress(const char* label,
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            handles.push_back(mx::spawn(rwlock_worker(rw, i, ops_per_coro, write_every,
+            auto submitted = mx::spawn(rwlock_worker(rw, i, ops_per_coro, write_every,
                                              active_readers, writer_active,
-                                             shared_value, observed_sum)));
+                                             shared_value, observed_sum));
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);
@@ -287,7 +317,17 @@ bool run_event_broadcast_stress(const char* label, mx::Runtime<S>& runtime, std:
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(waiters);
         for (std::size_t i = 0; i < waiters; ++i) {
-            handles.push_back(mx::spawn(waiter_fn()));
+            auto submitted = mx::spawn(waiter_fn());
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
         auto y = co_await mx::yield_now();
         if (!y) {
@@ -352,7 +392,17 @@ bool run_lazy_single_flight_stress(const char* label, mx::Runtime<S>& runtime, s
         std::vector<mx::JoinHandle<mx::status<mx::error_code>>> handles;
         handles.reserve(coros);
         for (std::size_t i = 0; i < coros; ++i) {
-            handles.push_back(mx::spawn(reader_coro()));
+            auto submitted = mx::spawn(reader_coro());
+            if (!submitted) {
+                for (auto& child : handles) {
+                    child.cancel();
+                }
+                for (auto& child : handles) {
+                    (void)co_await std::move(child);
+                }
+                co_return mx::fail(submitted.error());
+            }
+            handles.push_back(std::move(*submitted));
         }
         for (std::size_t i = 0; i < coros; ++i) {
             auto r = co_await std::move(handles[i]);

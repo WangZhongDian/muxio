@@ -142,6 +142,11 @@ namespace detail {
 /// returned endpoints are concrete IP addresses ready for connect().
 [[nodiscard]] inline auto resolve_sync(std::string host, std::uint16_t port)
     -> expected<std::vector<Endpoint>, error_code> {
+#if defined(_WIN32)
+    if (auto initialized = pal::ensure_winsock(); !initialized) {
+        return fail(initialized.error());
+    }
+#endif
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;

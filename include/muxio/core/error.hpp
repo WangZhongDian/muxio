@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <exception>
 #include <expected>
+#include <source_location>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -85,10 +86,12 @@ template <typename Result>
     }
 }
 
-[[noreturn]] inline void fatal(const char* message) noexcept {
-    std::fputs("muxio fatal: ", stderr);
-    std::fputs(message, stderr);
-    std::fputc('\n', stderr);
+[[noreturn]] inline void fatal(
+    const char* message,
+    std::source_location location = std::source_location::current()) noexcept {
+    std::fprintf(stderr, "muxio fatal: %s\n  at %s:%u (%s)\n", message,
+                 location.file_name(), location.line(), location.function_name());
+    std::fflush(stderr);
     std::terminate();
 }
 
