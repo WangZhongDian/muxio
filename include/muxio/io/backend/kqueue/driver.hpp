@@ -1,5 +1,12 @@
 #pragma once
 
+// kqueue-only backend. Editors and indexers may parse this header with a
+// Linux compile command; keep the body inert unless kqueue is the selected
+// platform or an explicit libkqueue build asks for it.
+#if defined(MUXIO_IO_BACKEND_KQUEUE) || defined(__APPLE__) || \
+    defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
+    defined(__DragonFly__)
+
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -381,3 +388,5 @@ using backend_driver = KqueueDriver;
 // Serialize descriptor registration retirement with event-batch dispatch. A
 // foreign close must not release udata storage while kevent's batch holds it.
 #define MUXIO_IO_COMMANDS 1
+
+#endif // kqueue platform

@@ -1,5 +1,9 @@
 #pragma once
 
+// POSIX socket primitives are shared by the epoll, kqueue and io_uring
+// backends. Keep the body inert when an editor parses this header on Windows.
+#if !defined(_WIN32)
+
 #include <cerrno>
 #include <fcntl.h>
 #include <cstddef>
@@ -88,3 +92,5 @@ namespace muxio::io::detail {
 }
 
 } // namespace muxio::io::detail
+
+#endif // !defined(_WIN32)

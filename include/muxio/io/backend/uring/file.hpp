@@ -1,5 +1,11 @@
 #pragma once
 
+// io_uring-only backend. Editors and indexers may parse this header with the
+// default epoll compile command; keep the body inert unless the completion
+// backend is selected.
+#if defined(__linux__) && \
+    (defined(MUXIO_IO_BACKEND_URING) || defined(MUXIO_IO_URING))
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -233,3 +239,5 @@ inline auto uring_file_sync(pal::NativeFile fd) noexcept -> task<status<error_co
 }
 
 } // namespace muxio::io::detail
+
+#endif // io_uring backend

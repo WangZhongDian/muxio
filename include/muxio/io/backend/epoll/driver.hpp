@@ -1,5 +1,9 @@
 #pragma once
 
+// Linux-only readiness driver. Keep the body inert when an editor parses this
+// header on another platform.
+#if defined(__linux__)
+
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -342,3 +346,5 @@ using backend_driver = EpollDriver;
 #define MUXIO_IO_COMMANDS 1
 
 } // namespace muxio
+
+#endif // defined(__linux__)

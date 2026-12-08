@@ -1,5 +1,9 @@
 #pragma once
 
+// Linux-only io_uring ring. Keep the body inert when an editor parses this
+// header on another platform.
+#if defined(__linux__)
+
 #include <atomic>
 #include <cerrno>
 #include <concepts>
@@ -418,3 +422,5 @@ private:
 };
 
 } // namespace muxio::io::uring
+
+#endif // defined(__linux__)

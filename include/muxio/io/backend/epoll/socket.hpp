@@ -1,5 +1,11 @@
 #pragma once
 
+// Linux readiness backend. Editors and indexers may parse this header with a
+// completion-backend compile command; keep the body inert unless epoll is the
+// selected backend.
+#if defined(__linux__) && !defined(MUXIO_IO_BACKEND_URING) && \
+    !defined(MUXIO_IO_BACKEND_KQUEUE) && !defined(MUXIO_IO_URING)
+
 #include <concepts>
 #include <cstddef>
 #include <coroutine>
@@ -522,3 +528,5 @@ template <net::IovecSlice Slice>
 }
 
 } // namespace muxio::io::detail
+
+#endif // epoll backend

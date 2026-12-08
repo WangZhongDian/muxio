@@ -1,5 +1,12 @@
 #pragma once
 
+// kqueue-only backend. Editors and indexers may parse this header with a
+// Linux compile command; keep the body inert unless kqueue is the selected
+// platform or an explicit libkqueue build asks for it.
+#if defined(MUXIO_IO_BACKEND_KQUEUE) || defined(__APPLE__) || \
+    defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
+    defined(__DragonFly__)
+
 #include <concepts>
 #include <cstddef>
 #include <coroutine>
@@ -513,3 +520,5 @@ template <net::IovecSlice Slice>
 }
 
 } // namespace muxio::io::detail
+
+#endif // kqueue platform

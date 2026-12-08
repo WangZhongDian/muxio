@@ -1,5 +1,9 @@
 #pragma once
 
+// POSIX-only PAL. Keep the body inert when an editor parses this header on
+// Windows.
+#if !defined(_WIN32)
+
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -131,3 +135,5 @@ inline void close_file(NativeFile file) noexcept {
 }
 
 } // namespace muxio::pal
+
+#endif // !defined(_WIN32)

@@ -23,6 +23,7 @@
 #  include <sys/wait.h>
 #  include <unistd.h>
 
+#  include <muxio/api/runtime.hpp>
 #  include <muxio/core/error.hpp>
 #  include <muxio/coro/task.hpp>
 #  include <muxio/io/fd.hpp>

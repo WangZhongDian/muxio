@@ -1,5 +1,9 @@
 #pragma once
 
+// Linux-only completion backend. Keep the body inert when an editor parses
+// this header on another platform.
+#if defined(__linux__)
+
 #include <atomic>
 #include <concepts>
 #include <cstddef>
@@ -420,3 +424,5 @@ namespace muxio {
 using backend_driver = io::uring::UringDriver;
 
 } // namespace muxio
+
+#endif // defined(__linux__)

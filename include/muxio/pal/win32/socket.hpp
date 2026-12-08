@@ -1,5 +1,9 @@
 #pragma once
 
+// Windows-only PAL. Keep the body inert when an editor parses this header on
+// another platform.
+#if defined(_WIN32)
+
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
@@ -529,3 +533,5 @@ inline void close_socket(NativeSocket fd) noexcept {
 }
 
 } // namespace muxio::pal
+
+#endif // defined(_WIN32)

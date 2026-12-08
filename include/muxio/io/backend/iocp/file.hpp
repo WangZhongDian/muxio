@@ -1,5 +1,10 @@
 #pragma once
 
+// Windows-only completion backend. Editors and indexers may parse this header
+// with a non-Windows compile command; keep the body inert there instead of
+// diagnosing Windows APIs against the selected POSIX driver.
+#if defined(_WIN32)
+
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -216,3 +221,5 @@ inline auto iocp_file_write(std::shared_ptr<pal::FileState> state,
 }
 
 } // namespace muxio::io::detail
+
+#endif // defined(_WIN32)

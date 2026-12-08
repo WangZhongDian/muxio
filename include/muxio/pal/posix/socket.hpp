@@ -1,5 +1,9 @@
 #pragma once
 
+// POSIX-only PAL. Keep the body inert when an editor parses this header on
+// Windows.
+#if !defined(_WIN32)
+
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -465,3 +469,5 @@ inline void close_socket(NativeSocket fd) noexcept {
 }
 
 } // namespace muxio::pal
+
+#endif // !defined(_WIN32)
