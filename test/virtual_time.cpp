@@ -218,10 +218,48 @@ void timer_callback_retirement() {
     reactor.join();
 }
 
+void no_advance_during_poll() {
+    mx::ManualClock clock;
+    mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = 3}};
+    runtime.set_clock(clock);
+    struct PollGate : mx::Runnable {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> released{false};
+        PollGate() { run_fn_ = [](mx::Runnable* node) noexcept {
+            auto& gate = *static_cast<PollGate*>(node);
+            gate.entered.store(true, std::memory_order_release);
+            gate.released.wait(false, std::memory_order_acquire);
+        }; }
+    } gate;
+    // Test-only blocked poll. Production blocking jobs still use spawn_blocking.
+    const auto driver = [&]() -> mx::task<bool> {
+        mx::t_runtime->enqueue(&gate);
+        auto slept = co_await mx::sleep_for(10ms);
+        co_return slept.has_value();
+    };
+    bool result = false;
+    std::thread runner{[&] {
+        const auto completed = runtime.block_on(driver());
+        result = completed && *completed;
+    }};
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!gate.entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool entered = gate.entered.load(std::memory_order_acquire);
+    std::this_thread::sleep_for(10ms);
+    const bool stationary = clock.now_ns() == 0;
+    gate.released.store(true, std::memory_order_release);
+    gate.released.notify_all();
+    runner.join();
+    CHECK(entered && stationary && result);
+    CHECK(clock.now_ns() == ms_ns(10));
+}
+
 } // namespace
 
 int main() {
     timer_callback_retirement();
+    no_advance_during_poll();
     {
         mx::ManualClock clock;
         mx::LocalRuntime runtime;

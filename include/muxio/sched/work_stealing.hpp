@@ -23,8 +23,8 @@ struct WorkStealingOptions {
 /// M:N cooperative scheduler with a persistent worker pool. Threads are created
 /// by start() and stay parked between block_on sessions, so repeated runs
 /// do not pay OS thread creation. Owners normally pop LIFO for locality, but a
-/// single LIFO slot accelerates request/response ping-pong and every 16 turns
-/// service injection and the oldest local work for fairness.
+/// single LIFO slot accelerates request/response ping-pong. Separate turns in
+/// each 16-selection cycle prioritize external, injection and oldest local work.
 class WorkStealingScheduler {
 public:
     static constexpr bool background_events = true;
@@ -78,6 +78,16 @@ public:
 
     [[nodiscard]] std::size_t worker_count() const noexcept { return worker_count_; }
 
+#if defined(MUXIO_TEST_FAULTS)
+    /// Install only between run sessions. The hook gates the former lost-wake
+    /// window: ready_ was empty, but wake_epoch_ has not yet been sampled.
+    void set_test_parking_hook(void (*hook)(void*, std::size_t) noexcept,
+                               void* context = nullptr) noexcept {
+        test_parking_hook_ = hook;
+        test_parking_context_ = context;
+    }
+#endif
+
     /// Approximate depth of each worker's local deque for RuntimeMetrics.
     [[nodiscard]] std::vector<std::size_t> queue_depths() const {
         std::vector<std::size_t> depths;
@@ -99,6 +109,9 @@ public:
             Worker& worker = *workers_[t_worker_index];
             if (worker.lifo_slot == nullptr) {
                 worker.lifo_slot = r;
+                // Only this already-running owner can consume the private
+                // slot. Waking a parked peer cannot make this work progress.
+                return;
             } else if (!worker.queue.push(r)) {
                 injection_.push(r);
             }
@@ -182,6 +195,11 @@ private:
         Worker& worker = *workers_[index];
         const std::size_t turn = worker.turn++ % 16;
         Runnable* r = nullptr;
+        // Reserve an independent injection opportunity: an external backlog
+        // together with a busy local deque must not starve budget reentries.
+        if (turn == 4 && (r = injection_.pop()) != nullptr) {
+            return take(r);
+        }
         // A task that wakes itself or hands work to the same worker resumes from
         // the single LIFO slot without touching the shared queue. Skip the slot
         // on fairness turns so a yield loop cannot monopolize the worker.
@@ -245,6 +263,7 @@ private:
     void worker_session(std::size_t index) noexcept {
         RuntimeScope runtime_scope{runtime_};
         WorkerScope worker_scope{this, index};
+        const bool virtual_time = runtime_->virtual_time();
         while (!shutdown_.load(std::memory_order_acquire) &&
                session_active_.load(std::memory_order_acquire)) {
             if (runtime_->quiescent()) {
@@ -255,9 +274,9 @@ private:
                 break;
             }
             if (Runnable* r = next(index); r != nullptr) {
-                running_.fetch_add(1, std::memory_order_acq_rel);
+                if (virtual_time) running_.fetch_add(1, std::memory_order_acq_rel);
                 runtime_->execute(r);
-                running_.fetch_sub(1, std::memory_order_acq_rel);
+                if (virtual_time) running_.fetch_sub(1, std::memory_order_acq_rel);
                 continue;
             }
             // Virtual time advances only while the whole executor is idle: no
@@ -268,7 +287,7 @@ private:
             // others park; the re-check under the lock prevents a driver that
             // lost the race from skipping past tasks woken by an earlier
             // deadline.
-            if (runtime_->virtual_time() &&
+            if (virtual_time &&
                 ready_.load(std::memory_order_acquire) == 0 &&
                 running_.load(std::memory_order_acquire) == 0 &&
                 runtime_->ready_runnables() == 0 &&
@@ -285,10 +304,21 @@ private:
                 std::this_thread::yield();
                 continue;
             }
-            // Snapshot before the final exit checks. A publication or session
-            // end after the snapshot changes the value, so the wait cannot lose
-            // the corresponding notification.
+#if defined(MUXIO_TEST_FAULTS)
+            if (test_parking_hook_ != nullptr) {
+                test_parking_hook_(test_parking_context_, index);
+            }
+#endif
+            // A producer may publish after the empty check above and increment
+            // the epoch before this snapshot. Re-check ready_ after acquiring
+            // the epoch so that publication cannot be hidden by the snapshot.
+            // A later publication changes the epoch, preventing the wait from
+            // sleeping through its notification.
             const std::uint32_t observed = wake_epoch_.load(std::memory_order_acquire);
+            if (ready_.load(std::memory_order_acquire) != 0) {
+                std::this_thread::yield();
+                continue;
+            }
             if (runtime_->quiescent()) {
                 end_session();
                 break;
@@ -376,6 +406,10 @@ private:
     std::atomic<std::uint32_t> wake_epoch_{0};
     std::atomic<std::size_t> running_{0};
     std::atomic_flag virtual_lock_ = ATOMIC_FLAG_INIT;
+#if defined(MUXIO_TEST_FAULTS)
+    void (*test_parking_hook_)(void*, std::size_t) noexcept = nullptr;
+    void* test_parking_context_ = nullptr;
+#endif
 };
 
 } // namespace muxio

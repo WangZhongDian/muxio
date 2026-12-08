@@ -25,7 +25,8 @@ public:
 
     [[nodiscard]] virtual auto now_ns() const noexcept -> std::uint64_t = 0;
     virtual void sleep_until_ns(std::uint64_t ns) noexcept = 0;
-    /// Virtual sources never block: the executor moves time instead.
+    /// Virtual sources never block: the executor moves time instead. The mode
+    /// must remain stable while installed in a Runtime, including run sessions.
     [[nodiscard]] virtual bool virtual_time() const noexcept { return false; }
     /// Jump forward to `ns`. Only called on a virtual source with no runnable
     /// work; implementations must ignore requests in the past.

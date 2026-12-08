@@ -231,10 +231,10 @@ public:
     [[nodiscard]] Runnable* next_external() noexcept { return external_runnables_.pop(); }
 
     void execute(Runnable* r) noexcept {
-        // Queue accounting remains after the poll: before run(), the task's own
-        // active count is the only thing preventing a premature drain. Keep the
-        // service alive because a detached control may be reclaimed in run().
-        auto keep_alive = service_;
+        // Keep queue accounting through the poll, even if a detached root
+        // reclaims its frame/control in run(). The context owns service_ until
+        // Runtime destruction, and the scheduler joins the session before that
+        // destruction; a per-poll shared_ptr retain adds no lifetime protection.
 #if MUXIO_DIAGNOSTICS
         const auto task = r->diagnostics_ != nullptr ? r->diagnostics_->snapshot()
                                                     : diagnostics::TaskSnapshot{};
