@@ -108,6 +108,16 @@ public:
             return false;
         }
         submitted_ = true;
+#if MUXIO_DIAGNOSTICS
+        diagnostics::WaitKind wait = diagnostics::WaitKind::none;
+        switch (kind_) {
+        case Kind::open: wait = diagnostics::WaitKind::file_open; break;
+        case Kind::read: wait = diagnostics::WaitKind::file_read; break;
+        case Kind::write: wait = diagnostics::WaitKind::file_write; break;
+        case Kind::sync: wait = diagnostics::WaitKind::file_sync; break;
+        }
+        control_->diagnostics.update_wait(wait, static_cast<std::uintptr_t>(fd_));
+#endif
         return true;
     }
 

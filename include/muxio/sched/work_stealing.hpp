@@ -194,7 +194,9 @@ private:
         if (turn == 0) {
             r = runtime_->next_external();
             if (r != nullptr) {
+#if MUXIO_DIAGNOSTICS
                 runtime_->record_external_run();
+#endif
                 return take(r);
             }
             if ((r = injection_.pop()) != nullptr) {
@@ -202,7 +204,9 @@ private:
             }
         } else if (turn == 8) {
             if ((r = worker.queue.steal()) != nullptr) {
+#if MUXIO_DIAGNOSTICS
                 runtime_->record_steal();
+#endif
                 return take(r);
             }
         }
@@ -210,7 +214,9 @@ private:
             return take(r);
         }
         if ((r = runtime_->next_external()) != nullptr) {
+#if MUXIO_DIAGNOSTICS
             runtime_->record_external_run();
+#endif
             return take(r);
         }
         if ((r = injection_.pop()) != nullptr) {
@@ -219,7 +225,9 @@ private:
         for (std::size_t offset = 1; r == nullptr && offset < worker_count_; ++offset) {
             const std::size_t victim = (index + offset) % worker_count_;
             if ((r = workers_[victim]->queue.steal()) != nullptr) {
+#if MUXIO_DIAGNOSTICS
                 runtime_->record_steal();
+#endif
                 return take(r);
             }
         }

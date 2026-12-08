@@ -49,6 +49,7 @@ Muxio 的 socket 上层签名不出现任何后端类型。选择发生在编译
        │    └─ EAGAIN -> 存 read_waker，arm
        └─ write 等待: 同理
 就绪事件 -> 唤醒对应方向的 waker -> 协程重试 syscall
+   └─ 再次 EAGAIN -> 重新 arm 并挂起，不能把 would-block 作为操作结果返回
 描述符关闭 -> remove(registration)
 ```
 
@@ -61,6 +62,17 @@ Muxio 的 socket 上层签名不出现任何后端类型。选择发生在编译
   - `busy`：同一方向已有在途操作 → 上层返回 `operation_in_progress`。
   - `closed`：描述符已关闭。
 - 稳态读写**不产生** `epoll_ctl`。取消时回滚 arm 并唤醒，不留下第二个等待者。
+
+epoll/kqueue 共用 `backend/readiness_socket.hpp`。`SocketAwaitable` 在 syscall
+之前独占对应方向，避免第二个操作抢走数据、覆盖 waker 或在析构时 disarm
+第一个操作。就绪不代表 syscall 一定成功：worker 先调用 `TaskControl` 的
+内部 resume-poll 钩子，只有获得终态结果才恢复协程；EAGAIN 重新等待，连续
+锁存事件按 cooperative budget 让出。没有逐 I/O 分配，也不在 reactor 执行
+用户 syscall。完成后取消不能抹掉已经消费的字节或已接收 fd。
+
+`RuntimeMetrics::pending_readiness_io` 是跨 worker 的有符号余额之和，统计
+已挂起但尚未完成的就绪操作；取消、关闭、错误与成功都必须清零。诊断构建
+同时记录 `TaskSnapshot::wait_kind` 和 descriptor，普通构建不启用诊断锁。
 
 epoll 与 kqueue 的注册变更均通过 `MUXIO_IO_COMMANDS` 在 reactor 上串行处理。
 即使平台允许跨线程修改过滤器，关闭也必须等待已取出的事件批次退役，才能释放 `udata` 指向的注册对象。

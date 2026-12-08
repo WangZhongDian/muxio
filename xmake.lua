@@ -43,13 +43,23 @@ option("io_driver")
     set_description("Linux I/O backend: epoll (readiness) or uring (completion)")
 option_end()
 
+option("diagnostics")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Compile opt-in task diagnostics, poll timing and counters")
+option_end()
+
 target("libmuxio")
     set_kind("headeronly")
+    -- Includes the shared epoll/kqueue backend/readiness_socket.hpp boundary.
     add_headerfiles("include/(muxio/**.hpp)")
     -- Includes pal/thread.hpp: native thread startup reports errors without exceptions.
     add_installfiles("LICENSE", {prefixdir = "share/licenses/muxio"})
     add_includedirs("include", {public = true})
     add_cxflags(muxio_no_exceptions)
+    if has_config("diagnostics") then
+        add_defines("MUXIO_DIAGNOSTICS=1", {public = true})
+    end
     if get_config("io_driver") == "uring" then
         add_defines("MUXIO_IO_BACKEND_URING=1", {public = true})
     end

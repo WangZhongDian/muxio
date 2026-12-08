@@ -141,6 +141,16 @@ public:
         return out;
     }
 
+    /// Runtime-scoped task view; never includes another runtime's roots.
+    /// Safe concurrently with block_on, but not with Runtime destruction.
+    [[nodiscard]] auto diagnostic_tasks() const -> std::vector<diagnostics::TaskSnapshot> {
+        return diagnostics::live_tasks(reinterpret_cast<std::uintptr_t>(&context_));
+    }
+
+    [[nodiscard]] auto diagnostic_task_count() const -> std::size_t {
+        return diagnostics::live_task_count(reinterpret_cast<std::uintptr_t>(&context_));
+    }
+
     /// Stop new foreign submissions while allowing admitted tasks to finish,
     /// including cooperative cleanup spawned from their runtime context. The
     /// next block_on reopens the runtime.
@@ -173,11 +183,6 @@ public:
         }
         if (auto started = start_services(); !started) {
             return detail::fail_result<Result>(started.error());
-        }
-        if constexpr (requires(const S& s) { s.worker_count(); }) {
-            context_.set_worker_count(scheduler_.worker_count());
-        } else {
-            context_.set_worker_count(1);
         }
         RunGuard run{context_};
         if (!run.activated()) {
@@ -251,6 +256,13 @@ private:
         context_.set_blocking_pool(&blocking_);
         context_.set_clock(clock_);
         events_.set_clock(clock_);
+        // Publish immutable metric slots during construction, before any
+        // external snapshot or worker can race first-block_on initialization.
+        if constexpr (requires(const S& s) { s.worker_count(); }) {
+            context_.set_worker_count(scheduler_.worker_count());
+        } else {
+            context_.set_worker_count(1);
+        }
     }
 
     S scheduler_{};
@@ -347,9 +359,16 @@ public:
                 h_.promise().cancel();
                 // Even an already-sticky parent waits for actual child exit.
             }
-            return h_.promise().control().arm_completion(this, [](void* ctx) noexcept {
+            const bool suspended = h_.promise().control().arm_completion(this, [](void* ctx) noexcept {
                 static_cast<Awaiter*>(ctx)->parent_.wake();
             });
+#if MUXIO_DIAGNOSTICS
+            if (suspended) {
+                parent.promise().control().diagnostics.update_wait(
+                    diagnostics::WaitKind::join, h_.promise().control().diagnostics.id);
+            }
+#endif
+            return suspended;
         }
 
         [[nodiscard]] result_type await_resume() {
@@ -633,6 +652,9 @@ public:
             return false;
         }
         submitted_ = true;
+#if MUXIO_DIAGNOSTICS
+        control_->diagnostics.update_wait(diagnostics::WaitKind::timer, entry_.deadline_ns);
+#endif
         runtime_->add_timer(&entry_);
         return true;
     }

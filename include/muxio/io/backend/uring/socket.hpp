@@ -65,9 +65,6 @@ inline Socket::Socket(pal::NativeSocket native) noexcept {
 
 namespace muxio::io::detail {
 
-template <typename P>
-concept SocketPromise = PromiseWithWaker<P> && PromiseWithCancellation<P>;
-
 [[nodiscard]] inline auto would_block(error_code error) noexcept -> bool {
     return error == std::errc::operation_would_block ||
            error == std::errc::resource_unavailable_try_again;
@@ -166,6 +163,9 @@ protected:
             return false;
         }
         submitted_ = true;
+#if MUXIO_DIAGNOSTICS
+        control_->diagnostics.update_wait(diagnostic_kind_, static_cast<std::uintptr_t>(fd_));
+#endif
         return true;
     }
 
@@ -230,6 +230,9 @@ protected:
     bool has_sync_result_ = false;
     bool submitted_ = false;
     bool cancelled_ = false;
+#if MUXIO_DIAGNOSTICS
+    diagnostics::WaitKind diagnostic_kind_ = diagnostics::WaitKind::none;
+#endif
 };
 
 /// Plain read/write on a byte stream.
@@ -239,6 +242,9 @@ public:
                      std::size_t size) noexcept
         : read_(read) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = read ? diagnostics::WaitKind::read : diagnostics::WaitKind::write;
+#endif
         buffer_ = buffer;
         size_ = size;
     }
@@ -286,6 +292,9 @@ public:
                     std::span<const net::IoSlice> write_buffers) noexcept
         : read_(read), read_buffers_(read_buffers), write_buffers_(write_buffers) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = read ? diagnostics::WaitKind::read : diagnostics::WaitKind::write;
+#endif
     }
 
     ~UringVectoredOp() { release(); }
@@ -343,6 +352,9 @@ class UringAcceptOp final : public UringOperationBase {
 public:
     explicit UringAcceptOp(std::shared_ptr<SocketStateBase> state) noexcept {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::accept;
+#endif
     }
 
     ~UringAcceptOp() {
@@ -391,6 +403,9 @@ class UringConnectOp final : public UringOperationBase {
 public:
     explicit UringConnectOp(std::shared_ptr<SocketStateBase> state) noexcept {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::connect;
+#endif
     }
 
     template <SocketPromise Promise>
@@ -424,6 +439,9 @@ public:
                     std::size_t size, net::Endpoint* peer) noexcept
         : buffer_(buffer), size_(size), peer_(peer) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::read;
+#endif
     }
 
     ~UringRecvFromOp() { release(); }
@@ -495,6 +513,9 @@ public:
                   std::size_t size, const net::Endpoint& peer) noexcept
         : buffer_(buffer), size_(size) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::write;
+#endif
         native_ = pal::to_native(peer);
     }
 
@@ -548,6 +569,9 @@ public:
     UringReadableOp(std::shared_ptr<SocketStateBase> state, short events) noexcept
         : events_(events) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::readiness;
+#endif
     }
 
     template <SocketPromise Promise>

@@ -167,7 +167,18 @@ std::printf("tasks: %llu completed, %zu active\n",
             metrics.active_tasks);
 ```
 
-`RuntimeMetrics` 提供聚合值与每 worker 明细（poll 次数/耗时、窃取次数、预算让出、队列深度等）。每个 worker 的计数器独占一个 cache line、单写者，热路径无争用。
+默认 `MUXIO_DIAGNOSTICS=0`。只有显式设为 `1` 才编译任务注册表、poll 计时、
+slow-poll 回调和每 worker 诊断计数；关闭时不存在诊断锁、诊断计数槽、读钟或
+运行时开关检查。`metrics().diagnostics_enabled` 用来区分“未采集”和真实零值。
+关闭后诊断字段为零、workers 为空；active_tasks / ready_runnables 是执行器正确性
+所必需的已有计数，队列深度只在调用 metrics() 时读取，不受此开关影响。
+
+开启：`xmake f --diagnostics=y`，或给**所有包含 Muxio 的编译单元**一致定义
+`-DMUXIO_DIAGNOSTICS=1`（含使用 Muxio 的静态库）。此宏改变类型布局，不能混用。
+生产构建用 `xmake f --diagnostics=n`。诊断构建会改变时序，不用于性能验收。
+
+开启后 `RuntimeMetrics` 提供聚合值与每 worker 明细（poll 次数/耗时、窃取次数、
+预算让出、队列深度等）；计数槽仍为每 worker 单写者，不增加共享热计数器。
 
 慢 poll 检测：
 
@@ -178,7 +189,41 @@ runtime.set_slow_poll_hook(std::chrono::milliseconds{5},
                            });
 ```
 
-任务级诊断（创建位置等）需要编译期开启 `MUXIO_DIAGNOSTICS`，普通构建不会付出这部分开销。
+慢 poll 的 `info.task` 是 **poll 入口时复制**的任务身份、标签和上次 await 位置；
+不是栈回溯，也不保证指向本次慢操作。任务可能在本次 poll 中自销毁，回调不访问
+已销毁的 frame。回调里不要同步日志；需要输出时交给消费端的非阻塞队列。
+
+### 消费端按需查询
+
+```cpp
+auto child = muxio::spawn(muxio::diagnostics::annotate(work(), "http.connection", 42));
+// 检查 child 的准入结果；标签不会创建 wrapper coroutine 或额外挂起。
+auto tasks = runtime.diagnostic_tasks();       // 只含该 runtime 的独立调度根任务
+auto count = runtime.diagnostic_task_count();  // 不构造 vector
+// muxio::diagnostics::live_tasks() / live_task_count() 仍提供进程全局视图
+```
+
+快照拥有标签副本（最多 47 字节，截断后 NUL 结尾）和 correlation_id，可安全在
+任务退出后格式化/导出。快照包含创建位置、当前嵌套 await 位置、last_worker、
+polls、polling 和 runtime_id；不是每个嵌套协程一个独立任务。
+可从外部线程按需拉取，不需要插入检查点、启动采样线程或增加生产轮询。
+Runtime 必须活到查询完成。各次指标/任务快照不是跨组件原子事务。
+
+`wait_kind_name()` 返回稳定文本；`resource` 的含义取决于 wait_kind：
+
+| wait_kind | resource |
+| --- | --- |
+| read/write/accept/connect/readiness | native socket/descriptor，覆盖 readiness 和完成式后端 |
+| timer | runtime 时钟域中的绝对 deadline（ns） |
+| join | 被等待的根任务 ID |
+| blocking | blocking job 状态的 opaque identity |
+| synchronization / channel | 同步原语 / channel 状态的 opaque identity |
+| file_open/read/write/sync | native file handle（open 时可能是平台 sentinel） |
+
+这些身份不能解引用；fd 可以复用，必须同时关联任务 ID。`none` 不代表任务就绪，
+只表示自定义或未标注 await，查看 awaited；`polling` 也不是精确的 runnable 状态。
+IOCP/io_uring 标注完成请求等待，但 `pending_readiness_io` 仍**只统计 epoll/kqueue**，
+不能用它当作跨后端 pending-I/O 总量。blocking fallback 的文件/DNS 等待显示 blocking。
 
 ## 线程规则速查
 

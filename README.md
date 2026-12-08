@@ -673,11 +673,25 @@ xmake service --disconnect
 
 ## Observability and deterministic time
 
-Every runtime samples its own workers with cache-line-padded counters, so the
+With `MUXIO_DIAGNOSTICS=1`, runtimes record worker metrics using cache-line-padded counters, so the
 poll path never contends on a shared metrics cache line. `Runtime::metrics()`
 returns a point-in-time `RuntimeMetrics` snapshot with task counts, per-worker
 queue depths, steal/external-injection counts, poll time totals and maximums,
 cooperative-budget yields and slow polls:
+
+Diagnostics default to **off**, including poll timing and metrics counters.
+Use `xmake f --diagnostics=y` to opt in; `--diagnostics=n` for production.
+All translation units, including consumer static libraries, must agree on this
+layout-affecting macro. With it unset or `0`, no registry, diagnostic payload,
+counter slots, clock reads or slow-poll branches remain on the poll path.
+`metrics().diagnostics_enabled` distinguishes unavailable counters from zero.
+Only correctness-critical active/queued task counts and on-demand queue depths
+remain available. Diagnostic builds perturb timing; benchmark production builds.
+
+`pending_readiness_io` counts outstanding epoll/kqueue socket waits (including
+re-armed spurious readiness), not io_uring/IOCP completion requests. Its
+per-worker signed balances allow a wait to finish on a different worker;
+the aggregate is approximate while workers are running and zero after drain.
 
 ```cpp
 muxio::LocalRuntime runtime;
@@ -717,6 +731,19 @@ for (const auto& task : muxio::diagnostics::live_tasks()) {
                 task.awaited.file_name(), task.awaited.line());
 }
 ```
+
+`runtime.diagnostic_tasks()` / `diagnostic_task_count()` isolate that runtime.
+`diagnostics::annotate(task, "business.name", correlation_id)` attaches an owned,
+47-byte bounded label without a wrapper coroutine or extra checkpoint. Snapshots
+also expose the last worker, poll count and whether a poll is in flight.
+`wait_kind` covers socket waits on all backends, timers, joins, blocking jobs,
+sync/channel waits and native file completions. `resource` is a descriptor,
+deadline, joined task ID or opaque identity according to the kind; never
+dereference it. `none` means unannotated, not runnable. See
+[the runtime guide](docs/guide/runtime.md) for the resource contract.
+These are source-location snapshots, not full coroutine backtraces.
+Slow-poll hooks receive a task snapshot copied at poll entry, safe even when
+that poll completes and destroys a detached task.
 
 `muxio::ManualClock` turns a runtime into a deterministic simulator. Time only
 moves when the executor has no runnable work and a timer is armed, so timeouts,

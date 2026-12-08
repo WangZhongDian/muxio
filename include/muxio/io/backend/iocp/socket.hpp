@@ -89,9 +89,6 @@ inline Socket::Socket(pal::NativeSocket native) noexcept {
 
 namespace muxio::io::detail {
 
-template <typename P>
-concept SocketPromise = PromiseWithWaker<P> && PromiseWithCancellation<P>;
-
 using ConnectExFn = BOOL(WSAAPI*)(SOCKET, const struct sockaddr*, int, PVOID, DWORD,
                                   LPDWORD, LPOVERLAPPED);
 using AcceptExFn = BOOL(WSAAPI*)(SOCKET, SOCKET, PVOID, DWORD, DWORD, DWORD, LPDWORD,
@@ -218,6 +215,11 @@ protected:
         if (!submitted_) {
             sync_result_ = fail(pal::wsa_error(error));
         }
+#if MUXIO_DIAGNOSTICS
+        if (submitted_) {
+            control_->diagnostics.update_wait(diagnostic_kind_, static_cast<std::uintptr_t>(fd_));
+        }
+#endif
         return submitted_;
     }
 
@@ -291,6 +293,9 @@ protected:
     pal::NativeSocket fd_ = pal::invalid_socket;
     bool submitted_ = false;
     bool cancelled_ = false;
+#if MUXIO_DIAGNOSTICS
+    diagnostics::WaitKind diagnostic_kind_ = diagnostics::WaitKind::none;
+#endif
 };
 
 class IocpReadWriteOp final : public IocpOperationBase {
@@ -299,6 +304,9 @@ public:
                     std::size_t size) noexcept
         : read_(read), buffer_(buffer), size_(size) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = read ? diagnostics::WaitKind::read : diagnostics::WaitKind::write;
+#endif
     }
 
     template <SocketPromise Promise>
@@ -340,6 +348,9 @@ public:
                    std::span<const net::IoSlice> write_buffers) noexcept
         : read_(read), read_buffers_(read_buffers), write_buffers_(write_buffers) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = read ? diagnostics::WaitKind::read : diagnostics::WaitKind::write;
+#endif
     }
 
     template <SocketPromise Promise>
@@ -397,6 +408,9 @@ class IocpAcceptOp final : public IocpOperationBase {
 public:
     explicit IocpAcceptOp(std::shared_ptr<SocketStateBase> state) noexcept {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::accept;
+#endif
     }
 
     ~IocpAcceptOp() {
@@ -465,6 +479,9 @@ public:
                   const net::Endpoint& peer) noexcept
         : address_(pal::to_native(peer)) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::connect;
+#endif
     }
 
     template <SocketPromise Promise>
@@ -512,6 +529,9 @@ public:
                    std::size_t size, net::Endpoint* peer) noexcept
         : buffer_(buffer), size_(size), peer_(peer) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::read;
+#endif
     }
 
     template <SocketPromise Promise>
@@ -561,6 +581,9 @@ public:
                  std::size_t size, const net::Endpoint& peer) noexcept
         : buffer_(buffer), size_(size), address_(pal::to_native(peer)) {
         state_ = std::move(state);
+#if MUXIO_DIAGNOSTICS
+        diagnostic_kind_ = diagnostics::WaitKind::write;
+#endif
     }
 
     template <SocketPromise Promise>

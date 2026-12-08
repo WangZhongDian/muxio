@@ -320,7 +320,7 @@ static mx::task<mx::expected<bool, mx::error_code>> ready_read_budget_probe(
     const int observed = state.observed_peer_at.load(std::memory_order_acquire);
     const bool fairness =
         observed >= 0 && observed < static_cast<int>(payload.size());
-#if defined(_WIN32)
+#if defined(_WIN32) || !MUXIO_DIAGNOSTICS
     // IOCP always submits an overlapped operation, even when data is already
     // buffered, so every read is a scheduler suspension and there is no
     // always-ready syscall fast path to charge against the budget.

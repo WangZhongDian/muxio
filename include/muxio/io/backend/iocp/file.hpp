@@ -120,6 +120,13 @@ public:
         if (!submitted_) {
             sync_result_ = fail(pal::win32_error(error));
         }
+#if MUXIO_DIAGNOSTICS
+        if (submitted_) {
+            control_->diagnostics.update_wait(
+                kind_ == Kind::read ? diagnostics::WaitKind::file_read : diagnostics::WaitKind::file_write,
+                reinterpret_cast<std::uintptr_t>(file_));
+        }
+#endif
         return submitted_;
     }
 

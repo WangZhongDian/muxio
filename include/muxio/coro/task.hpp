@@ -93,6 +93,11 @@ struct TaskControl : Runnable, CancellationState {
     RuntimeContext* runtime = nullptr;
     std::coroutine_handle<> root{};
     std::coroutine_handle<> current{};
+    // A built-in awaiter may need another readiness wait before its coroutine
+    // can consume a result. Re-poll it on this task's existing intrusive node,
+    // never on the reactor and never through an extra coroutine allocation.
+    void* resume_context = nullptr;
+    bool (*resume_ready)(void*) noexcept = nullptr;
     void (*completion_fn)(void*) noexcept = nullptr;
     void* completion_ctx = nullptr;
     std::atomic<std::uint8_t> state{0};
@@ -100,7 +105,9 @@ struct TaskControl : Runnable, CancellationState {
     bool detached = false;
     bool tracked = false;
     detail::PollBudget budget{};
+#if MUXIO_DIAGNOSTICS
     detail::TaskDiagnostics diagnostics{};
+#endif
     RuntimeTaskNode runtime_node{};
 
     TaskControl() noexcept { run_fn_ = &run; }
@@ -108,6 +115,19 @@ struct TaskControl : Runnable, CancellationState {
     static void run(Runnable* r) noexcept { static_cast<TaskControl*>(r)->execute(); }
 
     static void wake(void* p) noexcept { static_cast<TaskControl*>(p)->schedule(); }
+
+    void set_resume_poll(void* context, bool (*ready)(void*) noexcept) noexcept {
+        assert(resume_ready == nullptr);
+        resume_context = context;
+        resume_ready = ready;
+    }
+
+    void clear_resume_poll(void* context) noexcept {
+        if (resume_context == context) {
+            resume_context = nullptr;
+            resume_ready = nullptr;
+        }
+    }
 
     void enqueue_reason(std::uint8_t reason) noexcept {
         auto previous = state.load(std::memory_order_acquire);
@@ -232,7 +252,9 @@ struct TaskControl : Runnable, CancellationState {
         acquire();
         runtime->unregister_task(runtime_node);
         finish_task();
+#if MUXIO_DIAGNOSTICS
         diagnostics.unregister_task();
+#endif
         // Publish completion and retire running/scheduled in one transition.
         // A wake that won scheduled_bit before this CAS had already decided not
         // to publish (it observed running), and its request is discarded with
@@ -259,6 +281,9 @@ struct TaskControl : Runnable, CancellationState {
 
     void execute() noexcept {
         state.fetch_xor(scheduled_bit | running_bit, std::memory_order_acq_rel);
+#if MUXIO_DIAGNOSTICS
+        diagnostics.begin_poll(t_worker_index);
+#endif
         fair_.store(false, std::memory_order_relaxed);
         budget.reset();
         detail::PollBudgetScope budget_scope{budget};
@@ -272,13 +297,25 @@ struct TaskControl : Runnable, CancellationState {
         const auto reasons = state.fetch_and(~resume_bit, std::memory_order_acq_rel);
         RuntimeContext* context = runtime;
         if ((reasons & resume_bit) != 0) {
-            current.resume();
+            if (resume_ready == nullptr || resume_ready(resume_context)) {
+                resume_context = nullptr;
+                resume_ready = nullptr;
+#if MUXIO_DIAGNOSTICS
+                diagnostics.update_wait(diagnostics::WaitKind::none, 0);
+#endif
+                current.resume();
+            }
         }
         if (budget.exhausted) {
+#if MUXIO_DIAGNOSTICS
             context->record_budget_yield();
+#endif
             // Re-queue behind other work instead of reusing the LIFO slot.
             fair_.store(true, std::memory_order_relaxed);
         }
+#if MUXIO_DIAGNOSTICS
+        diagnostics.end_poll();
+#endif
         // No frame access after resume: nested awaits transfer symmetrically.
         if (root_done.load(std::memory_order_acquire)) {
             finish_completed();
@@ -347,6 +384,9 @@ struct TaskPromiseBase : TaskResultStorage<T> {
     std::coroutine_handle<> continuation_{};
     TaskControl* control_ = nullptr;
     CancellationState* cancellation_root_ = nullptr;
+#if MUXIO_DIAGNOSTICS
+    diagnostics::TaskLabel diagnostic_label_{};
+#endif
 
     [[nodiscard]] task<T> get_return_object() noexcept {
         return task<T>{Handle::from_promise(*static_cast<Derived*>(this))};
@@ -361,7 +401,13 @@ struct TaskPromiseBase : TaskResultStorage<T> {
         control_->root = Handle::from_promise(*static_cast<Derived*>(this));
         control_->current = control_->root;
         control_->tracked = tracked;
-        control_->diagnostics.register_task(created);
+#if MUXIO_DIAGNOSTICS
+        control_->diagnostics.register_task(created, reinterpret_cast<std::uintptr_t>(runtime),
+                                            diagnostic_label_);
+        control_->diagnostics_ = &control_->diagnostics;
+#else
+        (void)created;
+#endif
         if (tracked) {
             runtime->add_task();
         }
@@ -394,10 +440,10 @@ struct TaskPromiseBase : TaskResultStorage<T> {
 
     std::suspend_always initial_suspend() noexcept { return {}; }
 
-#if defined(MUXIO_DIAGNOSTICS)
+#if MUXIO_DIAGNOSTICS
     /// Diagnostic builds record the await site before the awaiter runs. The
     /// awaiter is forwarded unchanged: no wrapper, no extra suspension.
-    template <typename Awaiter>
+    template <Awaitable Awaiter>
     decltype(auto) await_transform(
         Awaiter&& awaiter,
         std::source_location location = std::source_location::current()) noexcept {
@@ -693,6 +739,31 @@ public:
 private:
     Handle h_{};
 };
+
+namespace diagnostics {
+
+/// Label a lazy root before spawn/detach/block_on. No wrapper coroutine, no
+/// extra await/checkpoint; disabled builds simply move the original task.
+template <TaskValue T>
+[[nodiscard]] inline auto annotate(task<T> value, std::string_view name,
+                                  std::uint64_t correlation_id = 0) noexcept -> task<T> {
+#if MUXIO_DIAGNOSTICS
+    if (value.valid()) {
+        auto& label = value.handle().promise().diagnostic_label_;
+        label = {};
+        label.correlation_id = correlation_id;
+        for (std::size_t i = 0; i < name.size() && i + 1 < sizeof(label.name); ++i) {
+            label.name[i] = name[i];
+        }
+    }
+#else
+    (void)name;
+    (void)correlation_id;
+#endif
+    return value;
+}
+
+} // namespace diagnostics
 
 
 using ChainConceptProbe = std::expected<int, error_code>;

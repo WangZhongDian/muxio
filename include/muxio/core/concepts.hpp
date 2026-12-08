@@ -40,6 +40,25 @@ struct TaskControl;
 struct CancellationState;
 }
 
+namespace io::detail {
+
+template <typename P>
+concept SocketPromise = requires(P& promise) {
+    { promise.waker() } -> std::convertible_to<Waker>;
+    { promise.runtime() } -> std::same_as<RuntimeContext*>;
+    { promise.control() } -> std::same_as<muxio::detail::TaskControl&>;
+    { promise.cancellation_root() } -> std::same_as<muxio::detail::CancellationState&>;
+};
+
+// NativeSocket is an integral platform handle; spelling the contract with its
+// actual invocation argument keeps this core header independent of the PAL.
+template <typename Attempt, typename Native>
+concept SocketAttemptFor = std::integral<Native> && requires(Attempt& attempt, Native fd) {
+    { attempt(fd) } -> std::same_as<expected<std::size_t, error_code>>;
+};
+
+} // namespace io::detail
+
 namespace detail {
 
 template <typename T>

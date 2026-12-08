@@ -255,6 +255,15 @@ public:
         }
 
         const bool suspend = !static_cast<Derived*>(this)->enqueue_or_acquire();
+#if MUXIO_DIAGNOSTICS
+        if constexpr (requires { h.promise().control().diagnostics; }) {
+            if (suspend) {
+                h.promise().control().diagnostics.update_wait(
+                    diagnostics::WaitKind::synchronization,
+                    reinterpret_cast<std::uintptr_t>(&owner_));
+            }
+        }
+#endif
         // Callback/completion/destruction fences this registration tail. LAST
         // node access: after this store a different worker may destroy it.
         node->registration_in_flight.store(false, std::memory_order_release);

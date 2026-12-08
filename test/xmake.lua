@@ -32,6 +32,22 @@ for _, sanitized in ipairs({false, true}) do
 end
 
 for _, sanitized in ipairs({false, true}) do
+    target(sanitized and "readiness_retry_sanitize_test" or "readiness_retry_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("readiness_retry.cpp")
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions)
+        if sanitized then
+            add_cxflags(muxio_sanitize_cxflags())
+            add_ldflags(muxio_sanitize_ldflags())
+            add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+            add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        end
+        add_tests("default", {group = sanitized and "sanitize" or "lifecycle", run_timeout = 120000})
+end
+
+for _, sanitized in ipairs({false, true}) do
     target(sanitized and "readiness_failures_sanitize_test" or "readiness_failures_test")
         set_kind("binary")
         set_default(false)
@@ -46,6 +62,18 @@ for _, sanitized in ipairs({false, true}) do
         end
         add_tests("default", {group = sanitized and "sanitize" or "lifecycle", run_timeout = 120000})
 end
+
+target("readiness_retry_diagnostics_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("readiness_retry.cpp")
+    add_deps("libmuxio")
+    add_defines("MUXIO_DIAGNOSTICS=1")
+    add_cxflags(muxio_no_exceptions, muxio_sanitize_cxflags())
+    add_ldflags(muxio_sanitize_ldflags())
+    add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+    add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    add_tests("default", {group = "sanitize", run_timeout = 120000})
 
 target("scheduler_sanitize_test")
     set_kind("binary")
@@ -523,6 +551,7 @@ for _, item in ipairs(observability_tests) do
         set_kind("binary")
         set_default(false)
         add_files(item[2])
+        add_defines("MUXIO_DIAGNOSTICS=1")
         add_deps("libmuxio")
         add_cxflags(muxio_no_exceptions)
         add_tests("default", {group = "observability", run_timeout = 120000})
@@ -533,6 +562,7 @@ for _, item in ipairs(observability_tests) do
         set_kind("binary")
         set_default(false)
         add_files(item[2])
+        add_defines("MUXIO_DIAGNOSTICS=1")
         add_deps("libmuxio")
         add_cxflags(muxio_no_exceptions, muxio_sanitize_cxflags())
         add_ldflags(muxio_sanitize_ldflags())
@@ -549,6 +579,21 @@ target("diagnostics_test")
     add_defines("MUXIO_DIAGNOSTICS=1")
     add_cxflags(muxio_no_exceptions)
     add_tests("default", {group = "observability", run_timeout = 120000})
+
+if not has_config("diagnostics") then
+    for _, explicit_zero in ipairs({false, true}) do
+        target(explicit_zero and "diagnostics_zero_test" or "diagnostics_disabled_test")
+            set_kind("binary")
+            set_default(false)
+            add_files("diagnostics_disabled.cpp")
+            add_deps("libmuxio")
+            if explicit_zero then
+                add_defines("MUXIO_DIAGNOSTICS=0")
+            end
+            add_cxflags(muxio_no_exceptions)
+            add_tests("default", {group = "observability", run_timeout = 120000})
+    end
+end
 
 target("diagnostics_sanitize_test")
     set_kind("binary")

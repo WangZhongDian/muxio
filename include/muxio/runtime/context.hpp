@@ -235,8 +235,13 @@ public:
         // active count is the only thing preventing a premature drain. Keep the
         // service alive because a detached control may be reclaimed in run().
         auto keep_alive = service_;
+#if MUXIO_DIAGNOSTICS
+        const auto task = r->diagnostics_ != nullptr ? r->diagnostics_->snapshot()
+                                                    : diagnostics::TaskSnapshot{};
         const auto begin = std::chrono::steady_clock::now();
+#endif
         r->run();
+#if MUXIO_DIAGNOSTICS
         const auto elapsed_ns = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - begin)
@@ -247,10 +252,11 @@ public:
             elapsed_ns > metrics_.slow_poll_threshold_ns) {
             metrics_.record_slow_poll(worker);
             if (metrics_.slow_poll_hook != nullptr) {
-                const SlowPollInfo info{elapsed_ns, worker};
+                const SlowPollInfo info{elapsed_ns, worker, task};
                 metrics_.slow_poll_hook(metrics_.slow_poll_context, info);
             }
         }
+#endif
         if (pending_runnables_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             // Retiring the last queued control can enable quiescence without a
             // scheduler publication. Wake once on that edge, not per completion.
@@ -259,15 +265,35 @@ public:
     }
 
     void record_budget_yield() noexcept {
+#if MUXIO_DIAGNOSTICS
         metrics_.record_budget_yield(t_worker_index);
+#endif
     }
 
-    void record_steal() noexcept { metrics_.record_steal(t_worker_index); }
+    void record_steal() noexcept {
+#if MUXIO_DIAGNOSTICS
+        metrics_.record_steal(t_worker_index);
+#endif
+    }
 
-    void record_external_run() noexcept { metrics_.record_external_run(t_worker_index); }
+    void record_external_run() noexcept {
+#if MUXIO_DIAGNOSTICS
+        metrics_.record_external_run(t_worker_index);
+#endif
+    }
+
+    void record_readiness_wait(std::int64_t delta) noexcept {
+#if MUXIO_DIAGNOSTICS
+        metrics_.record_readiness_wait(t_worker_index, delta);
+#else
+        (void)delta;
+#endif
+    }
 
     void add_task() noexcept {
+#if MUXIO_DIAGNOSTICS
         tasks_spawned_.fetch_add(1, std::memory_order_relaxed);
+#endif
         active_tasks_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -310,7 +336,9 @@ public:
     }
 
     void finish_task() noexcept {
+#if MUXIO_DIAGNOSTICS
         tasks_completed_.fetch_add(1, std::memory_order_relaxed);
+#endif
         active_tasks_.fetch_sub(1, std::memory_order_acq_rel);
         // execute() observes the corresponding last-runnable edge and performs
         // the final wake after both counters have been updated.
@@ -334,8 +362,10 @@ public:
 
     [[nodiscard]] RuntimeMetrics metrics_snapshot() const noexcept {
         RuntimeMetrics out = metrics_.snapshot();
+#if MUXIO_DIAGNOSTICS
         out.tasks_spawned = tasks_spawned_.load(std::memory_order_relaxed);
         out.tasks_completed = tasks_completed_.load(std::memory_order_relaxed);
+#endif
         out.active_tasks = active_tasks_.load(std::memory_order_relaxed);
         out.ready_runnables = pending_runnables_.load(std::memory_order_relaxed);
         return out;
@@ -373,13 +403,15 @@ private:
     EventLoop* events_ = nullptr;
     BlockingPool* blocking_pool_ = nullptr;
     ClockSource* clock_ = &default_clock();
-    detail::RuntimeMetricsState metrics_{};
+    [[no_unique_address]] detail::RuntimeMetricsState metrics_{};
     detail::MpscQueue<Runnable> external_runnables_{};
     std::shared_ptr<detail::RuntimeService> service_;
     std::atomic<std::size_t> active_tasks_{0};
     std::atomic<std::size_t> pending_runnables_{0};
+#if MUXIO_DIAGNOSTICS
     std::atomic<std::uint64_t> tasks_spawned_{0};
     std::atomic<std::uint64_t> tasks_completed_{0};
+#endif
     std::mutex tasks_mutex_{};
     detail::RuntimeTaskNode* tasks_ = nullptr;
     bool failed_ = false;

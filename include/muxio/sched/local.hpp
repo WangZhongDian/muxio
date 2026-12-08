@@ -37,9 +37,11 @@ public:
             Runnable* r = queue_.pop();
             if (r == nullptr) {
                 r = runtime.next_external();
+#if MUXIO_DIAGNOSTICS
                 if (r != nullptr) {
                     runtime.record_external_run();
                 }
+#endif
             }
             if (r != nullptr) {
                 runtime.execute(r);

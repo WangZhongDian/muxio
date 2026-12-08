@@ -351,6 +351,10 @@ public:
             return false;
         }
         state_->waker = handle.promise().waker();
+#if MUXIO_DIAGNOSTICS
+        control_->diagnostics.update_wait(diagnostics::WaitKind::blocking,
+                                          reinterpret_cast<std::uintptr_t>(state_.get()));
+#endif
         return true;
     }
 

@@ -59,6 +59,8 @@ void slow_poll_hook(void* context, const mx::SlowPollInfo& info) noexcept {
 } // namespace
 
 int main() {
+    std::printf("diagnostics: %s (enable with xmake f --diagnostics=y)\n",
+                mx::diagnostics::enabled ? "enabled" : "compiled out");
     mx::ManualClock clock;
     mx::LocalRuntime runtime;
     runtime.set_clock(clock);

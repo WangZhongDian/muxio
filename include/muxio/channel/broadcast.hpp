@@ -320,6 +320,12 @@ public:
         }
         const bool suspend = state_->begin_receive(
             node_, next_->load(std::memory_order_relaxed));
+#if MUXIO_DIAGNOSTICS
+        if (suspend) {
+            handle.promise().control().diagnostics.update_wait(
+                diagnostics::WaitKind::channel, reinterpret_cast<std::uintptr_t>(state_));
+        }
+#endif
         node_.registration_in_flight.store(false, std::memory_order_release);
         if (!suspend && !muxio::detail::poll_budget_consume()) {
             handle.promise().waker().wake();

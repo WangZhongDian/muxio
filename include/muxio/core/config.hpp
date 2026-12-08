@@ -1,5 +1,10 @@
 #pragma once
 
+// All translation units using Muxio must agree on this layout-affecting option.
+#ifndef MUXIO_DIAGNOSTICS
+#  define MUXIO_DIAGNOSTICS 0
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <version>

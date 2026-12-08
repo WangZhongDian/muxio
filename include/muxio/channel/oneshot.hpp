@@ -578,6 +578,14 @@ public:
         }
 
         const bool suspend = derived().enqueue_or_acquire();
+#if MUXIO_DIAGNOSTICS
+        if constexpr (requires { h.promise().control().diagnostics; }) {
+            if (suspend) {
+                h.promise().control().diagnostics.update_wait(
+                    diagnostics::WaitKind::channel, reinterpret_cast<std::uintptr_t>(state_));
+            }
+        }
+#endif
         node.registration_in_flight.store(false, std::memory_order_release);
         if (!suspend && !muxio::detail::poll_budget_consume()) {
             // Keep the granted operation and re-enter through the scheduler so

@@ -8,12 +8,15 @@
 #include <vector>
 
 #include <muxio/core/config.hpp>
+#include <muxio/runtime/diagnostics.hpp>
 
 namespace muxio {
 
 struct SlowPollInfo {
     std::uint64_t elapsed_ns = 0;
     std::size_t worker = 0;
+    /// Captured before run(): the task may self-destroy during this poll.
+    diagnostics::TaskSnapshot task{};
 };
 
 /// Invoked on the worker thread, without allocation, when a single poll exceeds
@@ -32,6 +35,8 @@ struct WorkerMetrics {
     std::uint64_t budget_yields = 0;
     std::uint64_t slow_polls = 0;
     std::size_t queue_depth = 0;
+    // Signed because an operation can start and finish on different workers.
+    std::int64_t readiness_io_balance = 0;
 };
 
 /// Point-in-time snapshot of the runtime's observability counters. Aggregate
@@ -41,6 +46,8 @@ struct RuntimeMetrics {
     std::uint64_t tasks_completed = 0;
     std::size_t active_tasks = 0;
     std::size_t ready_runnables = 0;
+    /// Approximate outstanding epoll/kqueue socket waits, not completion requests.
+    std::size_t pending_readiness_io = 0;
 
     std::uint64_t polls = 0;
     std::uint64_t poll_time_ns_total = 0;
@@ -53,10 +60,13 @@ struct RuntimeMetrics {
     std::vector<WorkerMetrics> workers;
     /// Approximate queue depth per worker, filled when the scheduler exposes it.
     std::vector<std::size_t> worker_queue_depths;
+    /// False means diagnostic counters were not collected, not measured zero.
+    bool diagnostics_enabled = diagnostics::enabled;
 };
 
 namespace detail {
 
+#if MUXIO_DIAGNOSTICS
 /// One per-worker counter block. Kept on its own cache line so concurrent
 /// workers never invalidate each other's counters.
 struct alignas(cache_line_size) WorkerMetricsSlot {
@@ -67,7 +77,10 @@ struct alignas(cache_line_size) WorkerMetricsSlot {
     std::atomic<std::uint64_t> external_runs{0};
     std::atomic<std::uint64_t> budget_yields{0};
     std::atomic<std::uint64_t> slow_polls{0};
+    std::atomic<std::int64_t> readiness_io_balance{0};
 };
+
+static_assert(sizeof(WorkerMetricsSlot) == cache_line_size);
 
 class RuntimeMetricsState {
 public:
@@ -121,6 +134,12 @@ public:
         }
     }
 
+    void record_readiness_wait(std::size_t worker, std::int64_t delta) noexcept {
+        if (auto* slot = at(worker); slot != nullptr) {
+            slot->readiness_io_balance.fetch_add(delta, std::memory_order_relaxed);
+        }
+    }
+
     void set_slow_poll(std::uint64_t threshold_ns, SlowPollHook hook,
                        void* context) noexcept {
         slow_poll_threshold_ns = threshold_ns;
@@ -130,6 +149,7 @@ public:
 
     [[nodiscard]] RuntimeMetrics snapshot() const noexcept {
         RuntimeMetrics out;
+        std::int64_t readiness_io = 0;
         out.workers.resize(slot_count_);
         for (std::size_t i = 0; i < slot_count_; ++i) {
             const auto& slot = slots_[i];
@@ -144,6 +164,8 @@ public:
             worker.budget_yields =
                 slot.budget_yields.load(std::memory_order_relaxed);
             worker.slow_polls = slot.slow_polls.load(std::memory_order_relaxed);
+            worker.readiness_io_balance = slot.readiness_io_balance.load(std::memory_order_relaxed);
+            readiness_io += worker.readiness_io_balance;
 
             out.polls += worker.polls;
             out.poll_time_ns_total += worker.poll_time_ns;
@@ -154,6 +176,7 @@ public:
             out.budget_yields += worker.budget_yields;
             out.slow_polls += worker.slow_polls;
         }
+        out.pending_readiness_io = readiness_io > 0 ? static_cast<std::size_t>(readiness_io) : 0;
         return out;
     }
 
@@ -169,6 +192,22 @@ private:
     std::unique_ptr<WorkerMetricsSlot[]> slots_{};
     std::size_t slot_count_ = 0;
 };
+
+#else
+
+/// No slots, atomics, hook storage or runtime enablement branch in production.
+class RuntimeMetricsState {
+public:
+    void set_worker_count(std::size_t) noexcept {}
+    void record_budget_yield(std::size_t) noexcept {}
+    void record_steal(std::size_t) noexcept {}
+    void record_external_run(std::size_t) noexcept {}
+    void record_readiness_wait(std::size_t, std::int64_t) noexcept {}
+    void set_slow_poll(std::uint64_t, SlowPollHook, void*) noexcept {}
+    [[nodiscard]] auto snapshot() const noexcept -> RuntimeMetrics { return {}; }
+};
+
+#endif
 
 } // namespace detail
 

@@ -63,6 +63,19 @@ void slow_poll_hook(void* context, const mx::SlowPollInfo& info) noexcept {
 
 int main() {
     {
+        // A wait admitted on worker 0 may retire on worker 1. Never clamp
+        // individual slots: the signed balances must cancel in the aggregate.
+        mx::detail::RuntimeMetricsState state;
+        state.set_worker_count(2);
+        state.record_readiness_wait(0, 1);
+        CHECK(state.snapshot().pending_readiness_io == 1);
+        state.record_readiness_wait(1, -1);
+        const auto metrics = state.snapshot();
+        CHECK(metrics.pending_readiness_io == 0);
+        CHECK(metrics.workers[0].readiness_io_balance == 1);
+        CHECK(metrics.workers[1].readiness_io_balance == -1);
+    }
+    {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(workload());
         CHECK(result.has_value());
