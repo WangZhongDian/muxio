@@ -219,9 +219,62 @@ mx::task<bool> injected_wakeup_while_yielding() {
     co_return awakened.load(std::memory_order_acquire);
 }
 
+// Keep this storage outside the root frame: an erroneous early timer must not
+// destroy a runnable that is still queued. Re-enqueue-before-retirement keeps
+// RuntimeContext's pending count positive across private and between-poll gaps.
+struct PrivateClockChain : mx::Runnable {
+    mx::ManualClock& clock;
+    std::atomic<unsigned int> polls{0};
+    std::atomic<bool> stationary{true};
+    std::atomic<bool> finished{false};
+    static constexpr unsigned int limit = 4096;
+
+    explicit PrivateClockChain(mx::ManualClock& source) : clock(source) {
+        run_fn_ = [](mx::Runnable* node) noexcept {
+            auto& self = *static_cast<PrivateClockChain*>(node);
+            if (self.clock.now_ns() != 0) {
+                self.stationary.store(false, std::memory_order_release);
+            }
+            if (self.polls.fetch_add(1, std::memory_order_acq_rel) + 1 < limit) {
+                mx::t_runtime->enqueue(&self);
+            } else {
+                self.finished.store(true, std::memory_order_release);
+            }
+        };
+    }
+};
+
+mx::task<bool> queued_private_clock(PrivateClockChain& chain) {
+    // The root has not published any other local work: start in its empty slot.
+    mx::t_runtime->enqueue(&chain);
+    const auto slept = co_await mx::sleep_for(10ms);
+    co_return slept && chain.finished.load(std::memory_order_acquire);
+}
+
+void no_advance_with_private_work() {
+    for (std::size_t workers : {1U, 4U}) {
+        mx::ManualClock clock;
+        mx::DefaultRuntime runtime{mx::WorkStealingOptions{.worker_threads = workers}};
+        runtime.set_clock(clock);
+        for (int repetition = 0; repetition != 4; ++repetition) {
+            clock.set_ns(0);
+            PrivateClockChain chain{clock};
+            const auto result = runtime.block_on(queued_private_clock(chain));
+            CHECK(result && *result);
+            CHECK(chain.finished.load(std::memory_order_acquire));
+            CHECK(chain.stationary.load(std::memory_order_acquire));
+            CHECK(chain.polls.load(std::memory_order_acquire) == PrivateClockChain::limit);
+            CHECK(clock.now_ns() == 10'000'000);
+            CHECK(runtime.metrics().active_tasks == 0);
+            CHECK(runtime.metrics().ready_runnables == 0);
+        }
+    }
+}
+
 struct CustomScheduler : mx::LocalScheduler {};
 
 int main() {
+    no_advance_with_private_work();
     {
         mx::LocalRuntime runtime;
         auto result = runtime.block_on(answer());

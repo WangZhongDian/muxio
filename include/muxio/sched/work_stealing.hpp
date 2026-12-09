@@ -80,7 +80,7 @@ public:
 
 #if defined(MUXIO_TEST_FAULTS)
     /// Install only between run sessions. The hook gates the former lost-wake
-    /// window: ready_ was empty, but wake_epoch_ has not yet been sampled.
+    /// window: shared_ready_ was empty, but wake_epoch_ has not yet been sampled.
     void set_test_parking_hook(void (*hook)(void*, std::size_t) noexcept,
                                void* context = nullptr) noexcept {
         test_parking_hook_ = hook;
@@ -99,8 +99,6 @@ public:
     }
 
     void schedule(Runnable* r) noexcept {
-        // Account before publication: a thief may consume the node immediately.
-        ready_.fetch_add(1, std::memory_order_release);
         // A cooperative-budget re-entry must not reuse the LIFO slot: push it
         // through the shared injection lane so peers and older local work run
         // first. exchange() clears the flag before the node is visible again.
@@ -110,12 +108,17 @@ public:
             if (worker.lifo_slot == nullptr) {
                 worker.lifo_slot = r;
                 // Only this already-running owner can consume the private
-                // slot. Waking a parked peer cannot make this work progress.
+                // slot. It is not shared-ready work, and waking a parked peer
+                // cannot make it progress. RuntimeContext still counts it.
                 return;
-            } else if (!worker.queue.push(r)) {
+            }
+            // Count before shared publication: a thief may consume immediately.
+            shared_ready_.fetch_add(1, std::memory_order_release);
+            if (!worker.queue.push(r)) {
                 injection_.push(r);
             }
         } else {
+            shared_ready_.fetch_add(1, std::memory_order_release);
             injection_.push(r);
         }
         wake_one();
@@ -123,7 +126,7 @@ public:
 
     /// Count before the intrusive node becomes visible to a consumer.
     void prepare_schedule(Runnable*) noexcept {
-        ready_.fetch_add(1, std::memory_order_release);
+        shared_ready_.fetch_add(1, std::memory_order_release);
     }
 
     /// Foreign runnables live in RuntimeContext's MPSC lane. One worker is
@@ -171,7 +174,7 @@ private:
     /// reactor timer callback has finished publishing its wakes.
     [[nodiscard]] static bool virtual_idle(void* context) noexcept {
         auto* self = static_cast<WorkStealingScheduler*>(context);
-        return self->ready_.load(std::memory_order_acquire) == 0 &&
+        return self->shared_ready_.load(std::memory_order_acquire) == 0 &&
                self->running_.load(std::memory_order_acquire) == 0 &&
                self->runtime_->ready_runnables() == 0;
     }
@@ -186,7 +189,7 @@ private:
 
     [[nodiscard]] Runnable* take(Runnable* r) noexcept {
         if (r != nullptr) {
-            ready_.fetch_sub(1, std::memory_order_acq_rel);
+            shared_ready_.fetch_sub(1, std::memory_order_acq_rel);
         }
         return r;
     }
@@ -204,8 +207,7 @@ private:
         // the single LIFO slot without touching the shared queue. Skip the slot
         // on fairness turns so a yield loop cannot monopolize the worker.
         if (turn != 0 && turn != 8 && worker.lifo_slot != nullptr) {
-            r = std::exchange(worker.lifo_slot, nullptr);
-            return take(r);
+            return std::exchange(worker.lifo_slot, nullptr);
         }
         // Separate slots ensure neither a busy injector nor an endlessly
         // yielding LIFO task can starve the oldest local peer (even with M=1).
@@ -252,8 +254,7 @@ private:
         // Fairness turns skip the slot up front, but a task left there must
         // still run when no shared queue has work.
         if (worker.lifo_slot != nullptr) {
-            r = std::exchange(worker.lifo_slot, nullptr);
-            return take(r);
+            return std::exchange(worker.lifo_slot, nullptr);
         }
         return nullptr;
     }
@@ -281,14 +282,14 @@ private:
             }
             // Virtual time advances only while the whole executor is idle: no
             // queued runnable, no external-lane publication, and no poll in
-            // flight anywhere. ready_ alone misses runnables that were just
-            // handed to RuntimeContext's external lane by a reactor callback.
+            // flight anywhere. shared_ready_ omits private slots and selected
+            // nodes; RuntimeContext counts all of them through poll retirement.
             // The try-lock keeps exactly one worker as clock driver while the
             // others park; the re-check under the lock prevents a driver that
             // lost the race from skipping past tasks woken by an earlier
             // deadline.
             if (virtual_time &&
-                ready_.load(std::memory_order_acquire) == 0 &&
+                shared_ready_.load(std::memory_order_acquire) == 0 &&
                 running_.load(std::memory_order_acquire) == 0 &&
                 runtime_->ready_runnables() == 0 &&
                 !virtual_lock_.test_and_set(std::memory_order_acquire)) {
@@ -299,7 +300,7 @@ private:
                     continue;
                 }
             }
-            if (ready_.load(std::memory_order_acquire) != 0) {
+            if (shared_ready_.load(std::memory_order_acquire) != 0) {
                 // A producer is publishing, or another consumer won a race.
                 std::this_thread::yield();
                 continue;
@@ -310,12 +311,12 @@ private:
             }
 #endif
             // A producer may publish after the empty check above and increment
-            // the epoch before this snapshot. Re-check ready_ after acquiring
-            // the epoch so that publication cannot be hidden by the snapshot.
+            // the epoch before this snapshot. Re-check shared_ready_ after
+            // acquiring the epoch so publication cannot be hidden by the snapshot.
             // A later publication changes the epoch, preventing the wait from
             // sleeping through its notification.
             const std::uint32_t observed = wake_epoch_.load(std::memory_order_acquire);
-            if (ready_.load(std::memory_order_acquire) != 0) {
+            if (shared_ready_.load(std::memory_order_acquire) != 0) {
                 std::this_thread::yield();
                 continue;
             }
@@ -396,7 +397,8 @@ private:
     detail::InjectionQueue injection_{};
     std::vector<detail::NativeThread> threads_{};
     RuntimeContext* runtime_ = nullptr;
-    std::atomic<std::size_t> ready_{0};
+    // Shared queues only; private slots remain in RuntimeContext's pending count.
+    std::atomic<std::size_t> shared_ready_{0};
     std::atomic<std::size_t> parked_{0};
     std::atomic<std::size_t> started_{0};
     std::atomic<std::size_t> entered_{0};
