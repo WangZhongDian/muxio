@@ -51,7 +51,7 @@ option_end()
 
 target("libmuxio")
     set_kind("headeronly")
-    -- Includes the shared epoll/kqueue backend/readiness_socket.hpp boundary.
+    -- Includes NativeHandle PAL, Fd/FdWatch facades and selected readiness/uring/IOCP helpers.
     add_headerfiles("include/(muxio/**.hpp)")
     -- Includes pal/thread.hpp: native thread startup reports errors without exceptions.
     add_installfiles("LICENSE", {prefixdir = "share/licenses/muxio"})

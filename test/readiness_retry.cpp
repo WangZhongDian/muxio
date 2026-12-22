@@ -1,7 +1,9 @@
 #include <muxio/muxio.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <utility>
 
 #if defined(MUXIO_IO_EPOLL) || defined(MUXIO_IO_KQUEUE)
@@ -188,6 +190,83 @@ mx::task<bool> close_after_spurious_wake() {
     co_return ok && !result && result.error() == std::errc::bad_file_descriptor && state.attempts == attempts;
 }
 
+mx::task<bool> probe_close_reuse_fence() {
+    RetryState state;
+    if (!state.open()) co_return false;
+    int replacement[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, replacement) != 0) co_return false;
+    net::Socket fresh_source{replacement[0]};
+    net::Socket fresh_peer{replacement[1]};
+    for (const int fd : replacement) {
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) co_return false;
+    }
+    const int old_native = state.socket.native_handle();
+    if (::write(state.peer.native_handle(), "o", 1) != 1 ||
+        ::write(fresh_peer.native_handle(), "n", 1) != 1) co_return false;
+    std::atomic<bool> in_probe{false};
+    std::atomic<bool> close_attempted{false};
+    std::atomic<bool> probe_finished{false};
+    std::atomic<bool> close_returned{false};
+    std::atomic<bool> early_close{false};
+    std::atomic<bool> reused{false};
+    std::atomic<bool> controller_saw_probe{false};
+    bool probe_saw_controller = false;
+    char probed_byte = 0;
+    const auto wait_flag = [](const std::atomic<bool>& flag) noexcept {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!flag.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    // Only already-obtained state/operation overlaps close. No Socket public
+    // object access or lifetime operation races the controller.
+    auto shared_state = state.socket.state();
+    std::thread closer{[&, shared_state] {
+        controller_saw_probe = wait_flag(in_probe);
+        close_attempted.store(true, std::memory_order_release);
+        if (!controller_saw_probe) return;
+        shared_state->close();
+        early_close.store(!probe_finished.load(std::memory_order_acquire), std::memory_order_release);
+        const bool duplicated = ::dup2(replacement[0], old_native) == old_native;
+        reused.store(duplicated, std::memory_order_release);
+        close_returned.store(true, std::memory_order_release);
+    }};
+    auto operation = io::SocketAwaitable{
+        shared_state, io::SocketOperation::read,
+        [&](mx::pal::NativeSocket native) noexcept -> mx::expected<std::size_t, mx::error_code> {
+            in_probe.store(true, std::memory_order_release);
+            probe_saw_controller = wait_flag(close_attempted);
+            // A bounded synchronous fixture deliberately holds the syscall
+            // probe. No sleep guesses operation arming: both controllers have
+            // crossed explicit gates. A correct close cannot return until this
+            // invocation releases its state gate; the former race returns and
+            // dup2 exposes the replacement byte to this stale descriptor probe.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+            while (!close_returned.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            const auto result = io::read_socket(native, &probed_byte, 1);
+            probe_finished.store(true, std::memory_order_release);
+            return result;
+        }};
+    const auto result = co_await operation;
+    // Probe is already released, so close can finish even on LocalRuntime.
+    while (!close_returned.load(std::memory_order_acquire) && controller_saw_probe) {
+        if (!co_await mx::yield_now()) break;
+    }
+    closer.join();
+    // Take ownership of the forced replacement only after the controller joins.
+    net::Socket replacement_owner{reused.load(std::memory_order_acquire) ? old_native : -1};
+    char replacement_byte = 0;
+    const auto fresh_read = reused ? io::read_socket(old_native, &replacement_byte, 1)
+                                  : mx::expected<std::size_t, mx::error_code>{mx::fail(std::errc::bad_file_descriptor)};
+    co_return controller_saw_probe && probe_saw_controller && !early_close && reused &&
+              result && *result == 1 && probed_byte == 'o' &&
+              fresh_read && *fresh_read == 1 && replacement_byte == 'n';
+}
+
 mx::task<bool> duplicate_direction() {
     RetryState state;
     if (!state.open()) co_return false;
@@ -286,6 +365,7 @@ int run_cases(mx::Runtime<S>& runtime) {
     check("terminal error", runtime.block_on(error_after_wake()));
     check("cancellation", runtime.block_on(cancel_after_spurious_wake()));
     check("close", runtime.block_on(close_after_spurious_wake()));
+    check("probe close/reuse fence", runtime.block_on(probe_close_reuse_fence()));
     check("duplicate direction", runtime.block_on(duplicate_direction()));
     check("read success versus cancellation", runtime.block_on(completed_result_survives_cancellation(false)));
     check("accepted fd versus cancellation", runtime.block_on(completed_result_survives_cancellation(true)));

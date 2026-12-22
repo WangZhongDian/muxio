@@ -3,62 +3,68 @@
 #include <cstddef>
 #include <expected>
 #include <memory>
-#include <string_view>
 #include <utility>
 
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
-#include <muxio/io/backend.hpp>
-#include <muxio/io/net/socket.hpp>
-#include <muxio/pal/socket.hpp>
+#include <muxio/io/backend/fd.hpp>
+#include <muxio/pal/handle.hpp>
 
 namespace muxio::io {
 
-/// Owning asynchronous descriptor. Unlike `net::Socket` it makes no protocol
-/// assumption: pipes, pidfds and signalfds use the same read/write/readiness
-/// boundary as sockets.
+/// Owning asynchronous native handle, selected at compile time (int / HANDLE).
+/// POSIX descriptors must be nonblocking. Windows native handles must be byte-
+/// stream named pipes opened with FILE_FLAG_OVERLAPPED; sockets must be adopted
+/// with pal::from_socket(socket), HandleKind::socket. Neither kind may already be
+/// bound to another IOCP or use skip-completion notification modes. Disk files
+/// belong to muxio::fs; other native Windows resources do not support I/O here.
+/// Object access/move/reset requires external synchronization; close may race
+/// operations already obtained from this object. Buffers live until completion.
 class Fd {
 public:
     Fd() noexcept = default;
-    explicit Fd(pal::NativeSocket native) noexcept {
-        if (native != pal::invalid_socket) {
-            state_ = std::make_shared<detail::SocketState>(native);
-        }
-    }
+    explicit Fd(pal::NativeHandle native,
+                pal::HandleKind kind = pal::HandleKind::native) noexcept
+        : state_(detail::make_fd_state(native, kind)), kind_(kind) {}
 
     Fd(Fd&&) noexcept = default;
-    Fd& operator=(Fd&&) noexcept = default;
+    Fd& operator=(Fd&& other) noexcept {
+        if (this != &other) {
+            reset();
+            state_ = std::move(other.state_);
+            kind_ = other.kind_;
+        }
+        return *this;
+    }
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
     ~Fd() { reset(); }
 
     [[nodiscard]] bool valid() const noexcept {
-        return state_ != nullptr &&
-               state_->fd.load(std::memory_order_acquire) != pal::invalid_socket;
+        return pal::valid_handle(native_handle(), kind_);
     }
 
-    [[nodiscard]] pal::NativeSocket native_handle() const noexcept {
-        return state_ != nullptr ? state_->fd.load(std::memory_order_acquire)
-                                 : pal::invalid_socket;
+    [[nodiscard]] pal::NativeHandle native_handle() const noexcept {
+        return detail::fd_native(state_);
     }
 
-    /// Atomically take ownership of the descriptor and close it. Once this
-    /// returns, no other operation can observe or reuse the descriptor through
-    /// this handle; concurrent waiters holding the shared state see it closed.
+    [[nodiscard]] pal::HandleKind kind() const noexcept { return kind_; }
+
+    /// Stop admission and close the native resource, waking pending operations.
+    /// On completion backends every accepted request and its final wake retire
+    /// before the OS handle is closed. An already-obtained awaiter keeps state alive.
     void close() noexcept {
-        if (state_ != nullptr) {
-            std::exchange(state_, nullptr)->close();
-        }
+        detail::fd_close(std::exchange(state_, nullptr));
     }
 
     void reset() noexcept { close(); }
 
     [[nodiscard]] auto read(void* buffer, std::size_t size) const noexcept {
-        return detail::submit_read(state_, buffer, size);
+        return detail::fd_read(state_, buffer, size);
     }
 
     [[nodiscard]] auto write(const void* buffer, std::size_t size) const noexcept {
-        return detail::submit_write(state_, buffer, size);
+        return detail::fd_write(state_, buffer, size);
     }
 
     [[nodiscard]] auto read_exactly(void* buffer, std::size_t size) const
@@ -100,11 +106,12 @@ public:
     /// Wait until the descriptor is readable. The operation itself is left to
     /// the caller (pidfds are not read as data).
     [[nodiscard]] auto readable() const noexcept {
-        return detail::submit_readable(state_);
+        return detail::fd_readable(state_);
     }
 
 private:
-    std::shared_ptr<detail::SocketStateBase> state_{};
+    std::shared_ptr<detail::FdState> state_{};
+    pal::HandleKind kind_ = pal::HandleKind::native;
 };
 
 } // namespace muxio::io

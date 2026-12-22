@@ -138,3 +138,102 @@ yield storm 为 10000 个协程各 yield 100 次。同机 CPU 0–15 限制下�
 
 仍需在原生 macOS/BSD 上验证。Windows 完整 DNS 门禁的既有 Fake-IP 环境问题
 不在本次更改范围；没有修改 Windows DNS、代理或系统 perf 权限。
+
+## 后续：私有 LIFO 与共享就绪计数分离
+
+以 `4bac999` 为本轮基线。原 `ready_` 同时统计共享队列和不可窃取的私有
+LIFO 槽：其他 worker 找不到可执行任务时，仍可能因为私有任务而反复扫描、
+`yield`。现在 `shared_ready_` 只统计本地可窃取 deque、injection、external
+及其发布过程。私有槽存取不再对该计数做增减，省去每次私有交接的一对
+调度器全局原子 RMW；这不意味着整个 poll 不再有全局原子操作。
+
+共享任务仍在发布前计数，external 的 `prepare_schedule()`、epoch 快照后的
+二次检查以及 ready-positive 重试保持不变。没有增加闲置 worker 计数、
+自旋策略、批量出队、生产诊断字段或分支，三队列公平性不变。
+
+不能只靠 `running_` 说明虚拟时间安全：它在选择任务之后才增加，poll 之间
+也会归零。未改动的 `RuntimeContext::pending_runnables_` 在每次 enqueue
+之前增加、poll 返回之后才退休，覆盖私有排队、已选中以及执行中的任务。
+虚拟空闲的两次检查和 session quiescence 都保留该计数；owner 的 `next()`
+也不会在自己的私有槽非空时返回空，因此其他 worker 可以停车而不会搁置
+这个 owner 的任务。
+
+### 新回归与验证
+
+- `scheduler_parking.cpp` 在私有发布后才 arm，动态识别 owner，丢弃每个
+  peer 的首次回调以排除发布前已通过空检查的旧回调。2/4 worker 各四次
+  session 都要求其他 worker 在 owner 仍被测试 gate 持有、child 未运行且
+  pending 为 2 时再次到达停车检查点。它证明停车资格，不证明内核实际睡眠。
+- 临时 overlay 仅恢复旧私有计数域及对应取出减计数，原停车漏唤醒测试仍
+  通过，新用例在释放 owner 前记录 `eligible=0x0 peers=0x1` 并失败（exit 1）；
+  候选同参数构建 exit 0。失败之后才释放、排空，没有用 rescue 伪装进展。
+- 普通 `scheduler.cpp` 在 1/4 worker、各四次 session 中运行 4096 次私有
+  raw-runnable 重入；每次 poll 要求 ManualClock 仍为 0，排空之后 timer 才到
+  10ms。存储位于 root frame 外；它覆盖重复间隙，正确性仍依据上述计数生命期，
+  不声称强制了特定间隙交错。
+- Linux epoll 全量 diagnostics off **293/293**、on **291/291**，包含
+  ASan/UBSan；配置恢复 off。io_uring + diagnostics 的七个真实 ASan/UBSan
+  程序通过：scheduler、parking、fairness、virtual_time、runtime_handle、
+  tcp_io、event_lifecycle。下游 mj **5/5**，安装头文件与候选核对一致。
+- Windows MSVC/IOCP 相关 tests 在 diagnostics off/on 各 **17/17**；新普通
+  scheduler 虚拟时间用例和停车用例均实际执行。sanitize 命名目标不是 Windows
+  ASan/UBSan。完整 DNS 门禁和原生 macOS/BSD 的既有限制仍在。
+
+命令、退出状态、原始日志、负向 mutation、保存的同参数二进制及复现脚本均在
+`/tmp/opencode/muxio-private-ready/`。Linux/Windows 首次 diagnostics-on 编译
+均被 host 的 120 秒后台任务预算中断，保留日志但不算通过；扩大预算后续跑并
+检查实际测试汇总，全量源代码未因此更改。
+
+### 本轮性能与保留边界
+
+双方从同一份 mj/llhttp 源码重建，GCC 13/C++23/`-O3 -fno-exceptions`，
+`MUXIO_DIAGNOSTICS=0`；区别只有 Muxio 头文件。先在相同八个物理核 mask
+上做不逐线程 pin 的交错 A/B，client 使用独立十二核、wrk 十二线程。
+
+| 初轮条件 | QPS 中位数变化 | CPU/请求变化 | baseline P99.9 各轮 µs | candidate P99.9 各轮 µs |
+| --- | ---: | ---: | --- | --- |
+| 4w/400c，3×12s | -2.71% | +0.94% | 790/720/1125 | 767/700/1086 |
+| 8w/400c，3×12s | -0.32% | +0.32% | 2899/1857/2462 | 2663/2883/2697 |
+| 4w/32c，2×8s | -0.24% | +1.00% | 369/313 | 206/368 |
+| 4w/1600c，2×8s | -0.61% | +0.71% | 2339/3313 | 2225/4844 |
+| 1w/400c，2×8s | -1.16% | +1.17% | 1697/1836 | 1829/1783 |
+
+每轮均新进程、预热三秒。初轮 **不是 HTTP 优化证据**；候选有吞吐和
+CPU/请求不利结果，1600c 第二轮尾部也更差，不剔除。8-worker client
+约 1170–1186%/1200%，仍不能当作服务器上限。
+
+4-worker 初轮存在 worker CPU 时间及抢占差异，故限定追加三轮双方同等逐
+线程 pin，再追加三轮反转起始顺序的不 pin 对照。查看追加结果之前固定
+实用判据：若持续复现约 2–3% 吞吐损失、CPU/请求恶化超过 2% 或可重复
+错误/尾部回退则暂停/撤回；这不是有统计功效的非劣性检验，也不覆盖初轮。
+
+| 4w/400c 复核 | baseline → candidate QPS | CPU µs/请求 | QPS 变化 | CPU/请求变化 |
+| --- | --- | --- | ---: | ---: |
+| 同等逐线程 pin，3×15s | 1062385 → 1059999 | 4.375 → 4.388 | -0.22% | +0.28% |
+| 不 pin 独立重复，3×12s | 1029484 → 1043459 | 4.365 → 4.438 | +1.36% | +1.67% |
+
+没有稳定复现初轮 2–3% 吞吐损失，但也没有证明 HTTP 吞吐或 CPU 效率提升；
+不能用 pin 结果抹掉不 pin 的不利样本，单 worker 结果也不能归因于 peer
+停车。全部 36 个初轮/复核正式样本及预热 connect/read/write/status/timeout
+错误为零。完整 P99/P99.9 各轮值、响应核对和配置区别保存在临时报告，不混合
+两种 pin 条件，也不合并 percentile。
+
+同参数构建、三轮交错的调度微基准中位数：
+
+| 指标 | baseline ns | candidate ns | 变化 |
+| --- | ---: | ---: | ---: |
+| 单 owner yield，1 worker | 47.336 | 40.457 | -14.53% |
+| 单 owner yield，4 workers | 49.010 | 42.587 | -13.11% |
+| 单 owner yield，8 workers | 50.886 | 44.438 | -12.67% |
+| 10000×100 yield storm，1 worker | 50.7 | 45.3 | -10.65% |
+| 10000×100 yield storm，2 workers | 118.3 | 76.1 | -35.67% |
+| 10000×100 yield storm，4 workers | 111.8 | 81.3 | -27.28% |
+| Local wake/schedule/resume | 169.71 | 170.62 | +0.54% |
+| TCP 1-byte RTT | 7954 | 7796 | -1.99% |
+| flow delta/op | 14.6 | 15.6 | +1ns |
+
+四个 `xmake run muxio_bench*` 对应目标均成功，无数量级回退。保留此最小
+改动的理由限于：负向回归证明无效共享就绪条件被消除、私有交接少一对全局
+RMW、调度密集场景有可重复收益。**不宣称 HTTP 提速或长尾根治**，也不继续
+加入未经证实的批量通知或调度策略。复现与全部数据见临时目录的 `RESULTS.md`、
+`README.md`、`summary.json`、`recheck-summary.json`、`micro/summary.json`。

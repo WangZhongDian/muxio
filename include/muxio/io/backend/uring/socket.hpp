@@ -14,6 +14,7 @@
 #include <cstring>
 #include <expected>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <system_error>
 #include <thread>
@@ -34,8 +35,16 @@
 
 namespace muxio::io::detail {
 
-/// Completion-backend socket state. There is no persistent readiness
-/// registration: every operation owns its SQE and completion.
+// Separate from the driver's intrusive list: the state owns admission/close,
+// while only the driver owns kernel request retirement. Nodes live in awaiters.
+struct UringPending {
+    uring::Request* request = nullptr;
+    EventLoop* events = nullptr;
+    UringPending* next = nullptr;
+};
+
+/// Completion-backend descriptor state. The per-descriptor gate fences native
+/// probes and SQE admission against close, without a runtime-global lock.
 class SocketState final : public SocketStateBase {
 public:
     explicit SocketState(pal::NativeSocket native) noexcept : SocketStateBase(native) {}
@@ -43,12 +52,30 @@ public:
     ~SocketState() override { close(); }
 
     void close() noexcept override {
+        std::lock_guard lock{operation};
         const pal::NativeSocket native =
             fd.exchange(pal::invalid_socket, std::memory_order_acq_rel);
-        if (native != pal::invalid_socket) {
-            pal::close_socket(native);
+        if (native == pal::invalid_socket) return;
+        for (auto* node = pending; node != nullptr; node = node->next) {
+            if (!node->request->done.load(std::memory_order_acquire)) {
+                (void)node->events->driver().cancel(node->request);
+                retire(*node);
+            }
+        }
+        // Every target's completion and final wake retired before descriptor
+        // reuse. Completion never acquires operation or unlinks these nodes.
+        pal::close_socket(native);
+    }
+
+    static void retire(UringPending& node) noexcept {
+        while (!node.request->done.load(std::memory_order_acquire)) {
+            if (!node.events->background()) (void)node.events->poll_inline();
+            else std::this_thread::yield();
         }
     }
+
+    std::mutex operation{};
+    UringPending* pending = nullptr;
 };
 
 } // namespace muxio::io::detail
@@ -100,6 +127,12 @@ public:
     [[nodiscard]] bool await_ready() const noexcept { return false; }
 
 protected:
+    [[nodiscard]] std::unique_lock<std::mutex> lock_state() noexcept {
+        if (auto* state = static_cast<SocketState*>(state_.get()); state != nullptr)
+            return std::unique_lock<std::mutex>{state->operation};
+        return {};
+    }
+
     template <SocketPromise Promise>
     [[nodiscard]] bool bind(std::coroutine_handle<Promise> h) noexcept {
         auto* state = static_cast<SocketState*>(state_.get());
@@ -163,6 +196,11 @@ protected:
             return false;
         }
         submitted_ = true;
+        auto* state = static_cast<SocketState*>(state_.get());
+        pending_.request = &request_;
+        pending_.events = events_;
+        pending_.next = state->pending;
+        state->pending = &pending_;
 #if MUXIO_DIAGNOSTICS
         control_->diagnostics.update_wait(diagnostic_kind_, static_cast<std::uintptr_t>(fd_));
 #endif
@@ -171,55 +209,52 @@ protected:
 
     [[nodiscard]] auto completion_result() noexcept -> expected<std::size_t, error_code> {
         (void)cancellation_.disarm();
-        // A synchronous probe that already succeeded (or failed with a real
-        // error) survives a cancellation racing it. For reads the bytes are
-        // already in the caller's buffer; for accept the descriptor is owned.
-        if (has_sync_result_) {
-            return std::move(sync_result_);
-        }
-        if (cancelled_ || (control_ != nullptr && control_->cancellation_pending())) {
-            return fail(std::errc::operation_canceled);
-        }
-        if (!submitted_) {
-            return std::move(sync_result_);
-        }
-        // The driver retires the CQE and finishes its wake before publishing
-        // done (release). A cancellation/spurious wake cannot release the frame
-        // or its TaskControl while the completion callback still touches them.
-        while (!request_.done.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-        const int result = request_.result;
-        request_.result = -EINPROGRESS;
-        if (result < 0) {
-            return fail(error_code{-result, std::generic_category()});
-        }
-        return static_cast<std::size_t>(result);
+        auto result = [this]() noexcept -> expected<std::size_t, error_code> {
+            // Irreversible synchronous results survive cancellation racing them.
+            if (has_sync_result_) return std::move(sync_result_);
+            if (!submitted_) {
+                if (cancelled_ || (control_ != nullptr && control_->cancellation_pending()))
+                    return fail(std::errc::operation_canceled);
+                return std::move(sync_result_);
+            }
+            // Only the target CQE grants readiness. Join its final wake before
+            // consuming the result. A successful read/write/accept owns its
+            // result even when cancellation raced kernel completion.
+            while (!request_.done.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            const int completed = std::exchange(request_.result, -EINPROGRESS);
+            if (completed < 0)
+                return fail(error_code{-completed, std::generic_category()});
+            return static_cast<std::size_t>(completed);
+        }();
+        release();
+        return result;
     }
 
     void release() noexcept {
+        // Includes cancellation's retained owner pointer: a consumed awaiter
+        // may be destroyed after both its TaskControl and Runtime are gone.
+        if (std::exchange(released_, true)) return;
         (void)cancellation_.disarm();
+        control_ = nullptr;
         if (!submitted_) {
             return;
         }
+        auto gate = lock_state();
+        if (!request_.done.load(std::memory_order_acquire)) {
+            (void)events_->driver().cancel(&request_);
+            SocketState::retire(pending_);
+        }
+        auto* state = static_cast<SocketState*>(state_.get());
+        auto** link = &state->pending;
+        while (*link != nullptr && *link != &pending_) link = &(*link)->next;
+        if (*link == &pending_) *link = pending_.next;
         submitted_ = false;
-        if (events_ == nullptr || request_.done.load(std::memory_order_acquire)) {
-            return;
-        }
-        auto& driver = events_->driver();
-        (void)driver.cancel(&request_);
-        const bool inline_reactor = !events_->background();
-        while (!request_.done.load(std::memory_order_acquire)) {
-            if (inline_reactor) {
-                (void)events_->poll_inline();
-            } else {
-                std::this_thread::yield();
-            }
-        }
     }
 
     std::shared_ptr<SocketStateBase> state_{};
     uring::Request request_{};
+    UringPending pending_{};
     RuntimeContext* runtime_ = nullptr;
     EventLoop* events_ = nullptr;
     muxio::detail::TaskControl* control_ = nullptr;
@@ -230,6 +265,7 @@ protected:
     bool has_sync_result_ = false;
     bool submitted_ = false;
     bool cancelled_ = false;
+    bool released_ = false;
 #if MUXIO_DIAGNOSTICS
     diagnostics::WaitKind diagnostic_kind_ = diagnostics::WaitKind::none;
 #endif
@@ -253,6 +289,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
@@ -301,6 +338,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
@@ -373,6 +411,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
@@ -410,6 +449,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
@@ -425,6 +465,9 @@ public:
         if (!polled) {
             return polled;
         }
+        auto gate = lock_state();
+        if (state_->fd.load(std::memory_order_acquire) != fd_)
+            return fail(std::errc::bad_file_descriptor);
         auto finished = pal::finish_connect(fd_);
         if (!finished) {
             return fail(finished.error());
@@ -448,6 +491,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
@@ -523,6 +567,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
@@ -576,6 +621,7 @@ public:
 
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
+        auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }

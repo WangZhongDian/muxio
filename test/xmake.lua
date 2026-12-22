@@ -75,6 +75,122 @@ target("readiness_retry_diagnostics_test")
     add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     add_tests("default", {group = "sanitize", run_timeout = 120000})
 
+-- Keep aligned with fd_watch.cpp's stable --case selectors. The two ordering
+-- probes need LocalRuntime; the other cases run on local and 1/4-worker runtimes.
+local fd_watch_cases = {
+    "ownership_flags",
+    "writable_without_new_edge",
+    "readable_level_and_rearm",
+    "mask_isolation_and_any",
+    "pipe_directions",
+    "invalid_masks",
+    "move_cleanup",
+    "duplicate_wait",
+    "cancellation_reuse",
+    "readiness_cancel_race",
+    "combined_second_wake",
+    "reset_fd_reuse",
+    "destruction_fd_reuse",
+    "foreign_thread_reset",
+    "prepared_start_reset_race",
+    "duplicate_watch_registration",
+    "many_socket_waits",
+    "fd_alias_registration",
+    "socket_alias_registration",
+    "peer_shutdown_buffered",
+    "timeout_composition",
+    "cross_runtime",
+    "runtime_teardown",
+    "runtime_address_reuse",
+    "runtime_reset_race",
+    "stored_awaiter_lifetime",
+    "poller_failure"
+}
+local function add_fd_watch_case_tests(group, timeout_ms)
+    for _, scheduler in ipairs({"local", "1", "4"}) do
+        for _, case_name in ipairs(fd_watch_cases) do
+            add_tests(scheduler .. "_" .. case_name, {
+                group = group,
+                runargs = {"--scheduler=" .. scheduler, "--case=" .. case_name},
+                run_timeout = timeout_ms
+            })
+        end
+    end
+    for _, case_name in ipairs({"cancel_before_start", "ready_wait_fairness"}) do
+        add_tests("local_" .. case_name, {
+            group = group,
+            runargs = {"--scheduler=local", "--case=" .. case_name},
+            run_timeout = timeout_ms
+        })
+    end
+end
+
+for _, variant in ipairs({"normal", "sanitize", "diagnostics"}) do
+    target(variant == "normal" and "fd_watch_test" or "fd_watch_" .. variant .. "_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("fd_watch.cpp")
+        add_headerfiles("handle_test.hpp")
+        add_deps("libmuxio")
+        add_defines("MUXIO_TEST_FAULTS=1")
+        add_cxflags(muxio_no_exceptions)
+        if variant == "diagnostics" then
+            add_defines("MUXIO_DIAGNOSTICS=1")
+        end
+        -- Compatibility target names remain stable on Windows, where these
+        -- flags are unavailable: those runs are lifecycle, not sanitizer proof.
+        if variant ~= "normal" and not is_plat("windows") then
+            add_cxflags(muxio_sanitize_cxflags())
+            add_ldflags(muxio_sanitize_ldflags())
+            add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+            add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        end
+        add_fd_watch_case_tests((variant == "normal" or is_plat("windows")) and "lifecycle" or "sanitize",
+                               variant == "normal" and 60000 or 120000)
+end
+
+-- Fd uses the same bounded selector/scheduler matrix on POSIX and Windows.
+local fd_cases = {
+    "invalid_and_unsupported",
+    "native_stream_bytes",
+    "cancel_buffer_lifetime",
+    "close_pending_replacement",
+    "foreign_thread_close",
+    "move_ownership",
+    "socket_io_and_close",
+    "native_pipe_directions",
+    "stored_awaiter_lifetime"
+}
+for _, variant in ipairs({"normal", "sanitize", "diagnostics"}) do
+    target(variant == "normal" and "fd_test" or "fd_" .. variant .. "_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("fd.cpp")
+        add_headerfiles("handle_test.hpp")
+        add_deps("libmuxio")
+        add_cxflags(muxio_no_exceptions)
+        if variant == "diagnostics" then
+            add_defines("MUXIO_DIAGNOSTICS=1")
+        end
+        -- MSVC gets real ordinary/diagnostic runs, not fake ASan/UBSan claims.
+        if variant ~= "normal" and not is_plat("windows") then
+            add_cxflags(muxio_sanitize_cxflags())
+            add_ldflags(muxio_sanitize_ldflags())
+            add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+            add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        end
+        for _, scheduler in ipairs({"local", "1", "4"}) do
+            for _, case_name in ipairs(fd_cases) do
+                add_tests(scheduler .. "_" .. case_name, {
+                    group = variant == "normal" and "lifecycle" or
+                            (is_plat("windows") and "lifecycle" or "sanitize"),
+                    runargs = {"--scheduler=" .. scheduler, "--case=" .. case_name},
+                    run_timeout = variant == "normal" and 60000 or 120000
+                })
+            end
+        end
+end
+
 target("scheduler_sanitize_test")
     set_kind("binary")
     set_default(false)

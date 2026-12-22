@@ -60,6 +60,14 @@ xmake test -g sync -j1
 xmake test -g sanitize -j1
 ```
 
+外部描述符等待的契约测试可单独运行：
+
+```sh
+xmake test 'fd_watch_*/*' -j1
+```
+
+这些目标覆盖普通、sanitizer、诊断构建，使用 Local 和 1/4 worker 验证非拥有语义、重复就绪、取消、注销及句柄复用。Windows 运行真实 socket 等待测试，而非整文件跳过；POSIX 专属操作采用对应能力测试或明确说明限制。Windows 当前 sanitizer 编译参数为空，不能把这些目标称为 Windows ASan/UBSan 证据。拥有型句柄的读写、取消与关闭另有 `fd_*` 目标。
+
 ### Sanitizer
 
 sanitizer 测试是独立的 target，编译时带：
@@ -118,7 +126,7 @@ xmake run example_task_basics
 xmake build example_*          # 全部示例
 ```
 
-`example_tcp_echo`、`example_echo_chain`、`example_udp_echo` 只使用可移植公开 API；`example_network_stack` 使用 Unix 域套接字，仅 POSIX。
+`example_tcp_echo`、`example_echo_chain`、`example_udp_echo` 只使用可移植公开 API；`example_network_stack` 使用 Unix 域套接字，仅 POSIX。跨平台的 `example_fd_watch` 展示外部非阻塞状态机保留原生 socket 控制权，只借用就绪等待，不依赖数据库驱动。
 
 ## 文档站
 

@@ -99,6 +99,23 @@ epoll 与 kqueue 的注册变更均通过 `MUXIO_IO_COMMANDS` 在 reactor 上串
 - 消费者 acquire 读取 `done` 后才能回收请求；复制 `Waker` 不会延长 `TaskControl` 的生命周期，因此不能先标记 done 再访问 waker。
 - 取消的等待是**真正的内核完成**，不是“请求已提交”。
 
+## 外部描述符就绪等待
+
+`io::FdWatch` 是非拥有型注册边界，供项目外的驱动适配层使用。公共接口通过 `pal::NativeHandle`（POSIX `int` / Windows `HANDLE`）与小型 `HandleKind` 标签区分原生资源和 socket；具体系统调用和转换只在 PAL/后端。它不复用拥有型 `SocketState` 的关闭语义：共享状态只保活注册/请求，不保活外部句柄。调用者必须先 `reset()` 或销毁 Watch，等退役完成后才能关闭或替换句柄。
+
+与普通网络操作不同，外部驱动的 syscall 不经过 Muxio，因此不能靠内部读写的 `EAGAIN` 来维护缓存就绪位：
+
+- epoll/kqueue 使用固定允许方向的持久注册。每次等待检查当前就绪，结合原子挂起及通知处理检查/挂起竞态；不能把旧的锁存边沿直接当成当前就绪。必要的零超时探测只属于外部等待路径，不增加普通 TCP 读写的探测系统调用。
+- 读写组合等待只有一个逻辑完成，不向两个方向分别安装独立任务唤醒。事件到达、任务取消及注销必须串行确定终态，避免迟到的第二次唤醒进入后续无关 await。
+- io_uring 使用单次 `POLL_ADD` 请求及组合方向掩码。取消仍只请求内核取消，由目标 CQE 提供唤醒；`Request::done` 是最后的请求/唤醒退役屏障。
+- Windows socket 使用 Runtime 所有、惰性启动的集中 `WSAPoll` 等待线程与控制 socket；不将外部资源关联到框架的 IOCP，不修改模式或网络事件订阅。请求与通知退役后才能释放借用或复用句柄；正常等待不逐操作分配。原生非 socket HANDLE 没有通用读写就绪契约，直接报告不支持。
+- 注销必须覆盖已排队注册、已取出的事件批次、在途探测/提交以及尚未退役的完成请求。Local inline reactor 也必须与外部线程的注销串行，不能仅凭“没有后台线程”就释放注册节点。
+- Runtime 生命周期和注册绑定必须分离。空闲 Watch 可以晚于 Runtime 析构，但不能用悬空的事件循环指针进行清理，也不能因内存地址复用而绑定另一个 Runtime。
+
+测试必须同时覆盖“数据只消费一部分后再等待”与“消费到 would-block 后再等待”，以及持续可写、单向管道、组合事件、取消后复用、外部线程注销和注销后 fd 数字复用。纯就绪提示不读取数据，不消费 socket 错误，也不更改原生阻塞模式。
+
+`io::Fd` 则是拥有型边界。POSIX 复用现有描述符操作；Windows socket 通过 Winsock overlapped 操作，原生命名管道通过零偏移 `ReadFile` / `WriteFile`，完成均走 IOCP。接管 Windows 异步句柄要求调用者正确配置 overlapped 与完成通知，不能冒用其他完成端口。关闭必须停止准入、取消并排空在途操作，再按资源类别调用原生关闭函数；不能只保活共享状态就提前关闭正在被内核使用的句柄。
+
 ## 事件循环的职责
 
 `EventLoop` 是驱动和定时器的唯一所有者：
@@ -110,7 +127,7 @@ epoll 与 kqueue 的注册变更均通过 `MUXIO_IO_COMMANDS` 在 reactor 上串
 - `add` / `remove` / `wait` / `notify` / `detach_all` 构成驱动契约。
 - `ReactorScope` 标记当前线程是否就是 reactor。
 - 外部线程不能直接操作驱动；通过 MPSC 命令节点 + eventfd 唤醒。
-- `stop()` 先停止接受新命令，再 detach 所有注册，最后 join reactor 线程。
+- `stop()` 与借用注册的 setup/reset 串行，先请求停止并唤醒、join reactor，再 detach 注册并使借用的事件循环关联失效。
 
 删除注册是唯一可能阻塞的注册操作：必须等 reactor 处理完 add，避免描述符释放后驱动仍引用节点。
 

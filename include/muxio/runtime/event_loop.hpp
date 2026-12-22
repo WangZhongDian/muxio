@@ -4,11 +4,16 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <thread>
 
 #include <muxio/core/clock.hpp>
 #include <muxio/core/error.hpp>
 #include <muxio/pal/thread.hpp>
+#include <muxio/pal/handle.hpp>
+#if defined(_WIN32)
+#  include <muxio/io/backend/iocp/poller.hpp>
+#endif
 #include <muxio/runtime/execution_context.hpp>
 #include <muxio/sched/queue.hpp>
 #include <muxio/sched/timer.hpp>
@@ -16,12 +21,31 @@
 
 namespace muxio {
 
+namespace detail {
+/// Borrowed registrations retain this identity, never a bare Runtime address.
+/// Only setup/reset/teardown acquire the gate; ordinary waits do not.
+struct BorrowedFdClaim {
+    BorrowedFdClaim* next = nullptr;
+    pal::NativeHandle handle = pal::invalid_handle;
+};
+struct BorrowedIoLifetime {
+    std::mutex mutex{};
+    EventLoop* events = nullptr;
+    BorrowedFdClaim* claims = nullptr;
+};
+}
+
 /// The only owner of the timer heap and platform I/O driver. Command nodes are
 /// embedded in their registrations: no submission allocation and no temporary
 /// command can be reclaimed while the reactor still references it.
 class EventLoop {
 public:
-    EventLoop() noexcept = default;
+    EventLoop() noexcept : borrowed_(std::make_shared<detail::BorrowedIoLifetime>()) {
+        borrowed_->events = this;
+    }
+
+    [[nodiscard]] const std::shared_ptr<detail::BorrowedIoLifetime>&
+    borrowed_lifetime() const noexcept { return borrowed_; }
     EventLoop(const EventLoop&) = delete;
     EventLoop& operator=(const EventLoop&) = delete;
     ~EventLoop() { stop(); }
@@ -54,7 +78,7 @@ public:
     [[nodiscard]] status<error_code> register_io(IoRegistration* registration,
                                                   pal::NativeSocket fd) noexcept {
 #if defined(MUXIO_IO_COMMANDS)
-        if (t_reactor_thread || !thread_.joinable()) {
+        if (t_event_consumer == this) {
             return driver_.add(registration, fd);
         }
         registration->fd = fd;
@@ -63,6 +87,12 @@ public:
         registration->set_error({});
         io_commands_.push(registration);
         notify();
+        // Local historically publishes setup/errors synchronously. Retain that
+        // contract while acquiring real per-loop consumer ownership.
+        if (!background_) {
+            wait(*registration);
+            if (auto error = registration->error(); error) return fail(error);
+        }
         return {};
 #else
         // A backend without queued registrations owns its own retirement fence.
@@ -72,12 +102,15 @@ public:
 
     void remove_io(IoRegistration* registration) noexcept {
 #if defined(MUXIO_IO_COMMANDS)
-        if (t_reactor_thread || !thread_.joinable()) {
-            ReactorScope scope;
+        if (t_event_consumer == this) {
             retire_commands(*registration);
             driver_.remove(registration);
             return;
         }
+        // Publish intent before waking a Local consumer. It must not reenter
+        // an unbounded kernel wait while a foreign remover waits for ownership.
+        local_requests_.fetch_add(1, std::memory_order_acq_rel);
+        notify();
         // Descriptor teardown is the only blocking registration operation. It
         // waits for a queued add so the reactor cannot reference the node after
         // the socket state is released.
@@ -87,10 +120,15 @@ public:
         io_commands_.push(registration);
         notify();
         wait(*registration);
+        local_requests_.fetch_sub(1, std::memory_order_release);
 #else
         driver_.remove(registration);
 #endif
     }
+#endif
+
+#if defined(MUXIO_IO_COMMANDS)
+    void wait_io_setup(IoRegistration& registration) noexcept { wait(registration); }
 #endif
 
     [[nodiscard]] status<error_code> start(bool background) noexcept {
@@ -104,13 +142,14 @@ public:
             return result;
         }
 #endif
+        background_ = background;
         stopping_.store(false, std::memory_order_relaxed);
         if (!background) {
             return {};
         }
         auto started = thread_.start([](void* context) noexcept {
             auto* self = static_cast<EventLoop*>(context);
-            ReactorScope scope;
+            ConsumerScope scope{*self};
             while (!self->stopping_.load(std::memory_order_acquire)) {
                 (void)self->poll();
             }
@@ -119,6 +158,7 @@ public:
     }
 
     void stop() noexcept {
+        std::lock_guard lifetime_lock{borrowed_->mutex};
         stopping_.store(true, std::memory_order_release);
         notify();
         if (thread_.joinable()) {
@@ -130,10 +170,18 @@ public:
             registration->command_done_.store(true, std::memory_order_release);
         }
 #endif
+#if defined(_WIN32)
+        watch_poller_.stop();
+#endif
 #if defined(MUXIO_HAS_IO_DRIVER)
         driver_.detach_all();
 #endif
+        borrowed_->events = nullptr;
     }
+
+#if defined(_WIN32)
+    [[nodiscard]] io::detail::WatchPoller& watch_poller() noexcept { return watch_poller_; }
+#endif
 
     [[nodiscard]] error_code io_error() const noexcept {
         return failed_.load(std::memory_order_acquire) ? io_error_ : error_code{};
@@ -149,7 +197,8 @@ public:
 #endif
 
     [[nodiscard]] status<error_code> poll_inline() noexcept {
-        ReactorScope scope;
+        ConsumerScope scope{*this, true};
+        if (!scope.active()) { notify(); return {}; }
         process_commands();
         check_injected_failure();
 #if defined(MUXIO_IO_REGISTRATIONS)
@@ -171,7 +220,7 @@ public:
     }
 
     [[nodiscard]] status<error_code> wait_inline() noexcept {
-        ReactorScope scope;
+        ConsumerScope scope{*this};
         if (!clock_->virtual_time()) {
             return poll();
         }
@@ -240,6 +289,29 @@ public:
 #endif
 
 private:
+    // One per-loop Local consumer owns kernel batches and command retirement.
+    // Background reactors retain their existing exclusive-consumer fast path.
+    class ConsumerScope {
+    public:
+        explicit ConsumerScope(EventLoop& loop, bool try_only = false) noexcept
+            : previous_(t_event_consumer) {
+            if (!loop.background_ && previous_ != &loop) {
+                lock_ = std::unique_lock<std::mutex>{loop.consumer_mutex_, std::defer_lock};
+                if (try_only) (void)lock_.try_lock();
+                else lock_.lock();
+                active_ = lock_.owns_lock();
+            }
+            if (active_) t_event_consumer = &loop;
+        }
+        ~ConsumerScope() { if (active_) t_event_consumer = previous_; }
+        [[nodiscard]] bool active() const noexcept { return active_; }
+    private:
+        EventLoop* previous_;
+        bool active_ = true;
+        std::unique_lock<std::mutex> lock_{};
+        ReactorScope reactor_{};
+    };
+
 #if defined(MUXIO_IO_COMMANDS)
     template <detail::MpscNode Entry>
     void retire_commands(Entry& entry) noexcept {
@@ -253,11 +325,22 @@ private:
     }
 
     template <detail::MpscNode Entry>
-    static void wait(Entry& entry) noexcept {
-        // The acknowledgement is a lifetime fence, not a scheduling primitive.
+    void wait(Entry& entry) noexcept {
+        local_requests_.fetch_add(1, std::memory_order_acq_rel);
+        notify();
+        // Local may be idle, so a foreign teardown can become the consumer.
+        // notify-before-lock plus local_requests_ prevents a second blocking
+        // poll from overtaking this request after its first wake is consumed.
         while (!entry.command_done_.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
+            if (!background_) {
+                notify();
+                ConsumerScope scope{*this};
+                process_commands();
+            } else {
+                std::this_thread::yield();
+            }
         }
+        local_requests_.fetch_sub(1, std::memory_order_release);
     }
 
 #endif
@@ -336,6 +419,7 @@ private:
             }
         }
 #if defined(MUXIO_HAS_IO_DRIVER)
+        if (local_requests_.load(std::memory_order_acquire) != 0) timeout_ms = 0;
         const auto result = driver_.wait(timeout_ms);
         if (!result) (void)record_result(result);
         process_commands();
@@ -360,6 +444,9 @@ private:
             io_error_ = result.error();
             failed_.store(true, std::memory_order_release);
             driver_.fail_all(io_error_);
+#if defined(_WIN32)
+            watch_poller_.fail_all(io_error_);
+#endif
             if (failure_fn_ != nullptr) failure_fn_(failure_context_);
             timers_.fail_all(io_error_);
         }
@@ -375,6 +462,13 @@ private:
 #endif
     }
 
+#if defined(_WIN32)
+    io::detail::WatchPoller watch_poller_{};
+#endif
+    std::shared_ptr<detail::BorrowedIoLifetime> borrowed_;
+    std::mutex consumer_mutex_{};
+    std::atomic<unsigned> local_requests_{0};
+    bool background_ = false;
     TimerShards timers_{};
     ClockSource* clock_ = &default_clock();
     std::mutex virtual_mutex_{};

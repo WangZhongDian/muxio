@@ -46,8 +46,9 @@
 #  include <muxio/io/net/socket_options.hpp>
 #  include <muxio/io/net/tcp.hpp>
 #  include <muxio/io/net/udp.hpp>
+#  include <muxio/io/fd.hpp>
+#  include <muxio/io/fd_watch.hpp>
 #  if !defined(_WIN32)
-#    include <muxio/io/fd.hpp>
 #    include <muxio/io/net/unix.hpp>
 #  endif
 #  if defined(__linux__)

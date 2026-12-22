@@ -6,6 +6,7 @@
 namespace muxio {
 
 class RuntimeContext;
+class EventLoop;
 namespace detail {
 class RuntimeService;
 }
@@ -14,6 +15,8 @@ inline thread_local RuntimeContext* t_runtime = nullptr;
 inline thread_local void* t_scheduler = nullptr;
 inline thread_local std::size_t t_worker_index = static_cast<std::size_t>(-1);
 inline thread_local bool t_reactor_thread = false;
+// Unlike the legacy reactor flag, identifies the exact event-batch consumer.
+inline thread_local EventLoop* t_event_consumer = nullptr;
 
 class ReactorScope {
 public:

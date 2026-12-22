@@ -42,6 +42,12 @@ struct IoRegistration {
     bool remove_command_ = false;
     int fd = -1;
     error_code submit_error{};
+    // Borrowed watches use exactly one route for a combined interest mask.
+    // The wake is published under lock: disarm also fences copied task wakers.
+    Waker combined_waker{};
+    unsigned combined_mask = 0;
+    unsigned allowed_mask = 3;
+    bool borrowed = false;
     Waker read_waker{};
     Waker write_waker{};
     bool read_armed = false;
@@ -116,6 +122,15 @@ struct IoRegistration {
         Waker read_wake{};
         Waker write_wake{};
         lock();
+        if (borrowed) {
+            const unsigned mask = (readable ? 1u : 0u) | (writable ? 2u : 0u);
+            if ((combined_mask & mask) != 0) {
+                combined_mask = 0;
+                std::exchange(combined_waker, Waker{}).wake();
+            }
+            unlock();
+            return;
+        }
         if (readable) {
             if (read_armed) {
                 read_wake = std::exchange(read_waker, Waker{});
@@ -150,6 +165,8 @@ struct IoRegistration {
         read_ready = false;
         write_ready = false;
         closed.store(true, std::memory_order_release);
+        combined_mask = 0;
+        std::exchange(combined_waker, Waker{}).wake();
         unlock();
         read_wake.wake();
         write_wake.wake();
@@ -235,18 +252,26 @@ public:
         if (auto opened = open(); !opened) {
             return opened;
         }
+        for (auto* existing = registrations_; existing != nullptr;
+             existing = existing->registered_next_) {
+            if (existing->fd == fd) return fail(std::errc::operation_in_progress);
+        }
         // One filter per call keeps the registration portable across kqueue
         // implementations; it runs once per socket, never on the I/O path.
         struct kevent change{};
         EV_SET(&change, fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, registration);
-        if (::kevent(kq_, &change, 1, nullptr, 0, nullptr) < 0) {
+        if ((registration->allowed_mask & 1) != 0 &&
+            ::kevent(kq_, &change, 1, nullptr, 0, nullptr) < 0) {
             return fail(pal::last_error());
         }
         EV_SET(&change, fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, registration);
-        if (::kevent(kq_, &change, 1, nullptr, 0, nullptr) < 0) {
+        if ((registration->allowed_mask & 2) != 0 &&
+            ::kevent(kq_, &change, 1, nullptr, 0, nullptr) < 0) {
             const error_code error = pal::last_error();
-            EV_SET(&change, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
-            (void)::kevent(kq_, &change, 1, nullptr, 0, nullptr);
+            if ((registration->allowed_mask & 1) != 0) {
+                EV_SET(&change, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+                (void)::kevent(kq_, &change, 1, nullptr, 0, nullptr);
+            }
             return fail(error);
         }
         registration->fd = fd;
@@ -263,10 +288,14 @@ public:
             return;
         }
         struct kevent change{};
-        EV_SET(&change, registration->fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
-        (void)::kevent(kq_, &change, 1, nullptr, 0, nullptr);
-        EV_SET(&change, registration->fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
-        (void)::kevent(kq_, &change, 1, nullptr, 0, nullptr);
+        if ((registration->allowed_mask & 1) != 0) {
+            EV_SET(&change, registration->fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+            (void)::kevent(kq_, &change, 1, nullptr, 0, nullptr);
+        }
+        if ((registration->allowed_mask & 2) != 0) {
+            EV_SET(&change, registration->fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+            (void)::kevent(kq_, &change, 1, nullptr, 0, nullptr);
+        }
         registration->registered.store(false, std::memory_order_release);
         registration->fd = -1;
         IoRegistration** link = &registrations_;
@@ -302,6 +331,8 @@ public:
              registration = registration->registered_next_) {
             registration->registered.store(false, std::memory_order_release);
             registration->command_done_.store(true, std::memory_order_release);
+            registration->combined_mask = 0;
+            registration->combined_waker = {};
             registration->read_armed = false;
             registration->write_armed = false;
             registration->read_waker = {};

@@ -86,6 +86,10 @@ public:
     std::atomic_flag write_busy = ATOMIC_FLAG_INIT;
 
 private:
+    template <typename Attempt>
+        requires SocketAttemptFor<Attempt, pal::NativeSocket>
+    friend class SocketAwaitable;
+
     std::mutex setup_mutex_{};
     EventLoop* events_ = nullptr;
 };
@@ -168,17 +172,13 @@ public:
     }
 
     [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
-        (void)cancellation_.disarm();
         release();
         // EAGAIN is handled by worker-side re-polling before resume. This
         // function only consumes a terminal result; it never spins or retries.
         return std::move(result_);
     }
 
-    ~SocketAwaitable() {
-        (void)cancellation_.disarm();
-        release();
-    }
+    ~SocketAwaitable() { release(); }
 
 private:
     bool suspend_unless(bool ready) noexcept {
@@ -230,12 +230,16 @@ private:
 
     bool poll() noexcept {
         if (completed_) return true;
+        auto* state = socket_state();
+        // Serialize descriptor snapshots, nonblocking probes and readiness arms
+        // with close's remove-and-close fence. Reactor/cancellation callbacks
+        // only take the registration lock, never this state gate.
+        std::lock_guard gate{state->setup_mutex_};
         const bool notified = submitted_;
         disarm_wait();
         if (cancelled_ || control_->cancellation_pending()) {
             return finish(fail(std::errc::operation_canceled));
         }
-        auto* state = socket_state();
         const auto native = state->fd.load(std::memory_order_acquire);
         if (native == pal::invalid_socket ||
             state->registration.closed.load(std::memory_order_acquire)) {
@@ -291,11 +295,16 @@ private:
     }
 
     void release() noexcept {
+        // A stored awaiter may outlive its completed task and runtime. Include
+        // CancellationNode's retained owner in the one-shot teardown fence.
+        if (std::exchange(released_, true)) return;
+        (void)cancellation_.disarm();
         disarm_wait();
 #if MUXIO_DIAGNOSTICS
         end_wait();
 #endif
-        if (control_ != nullptr) control_->clear_resume_poll(this);
+        if (auto* control = std::exchange(control_, nullptr); control != nullptr)
+            control->clear_resume_poll(this);
         if (owned_) {
             owned_ = false;
             busy_flag().clear(std::memory_order_release);
@@ -350,6 +359,7 @@ private:
     bool cancelled_ = false;
     bool completed_ = false;
     bool owned_ = false;
+    bool released_ = false;
 #if MUXIO_DIAGNOSTICS
     bool waiting_ = false;
 #endif

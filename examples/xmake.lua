@@ -35,7 +35,7 @@ local has_networking = posix_networking or is_plat("windows")
 if has_networking then
     -- These examples use only the portable public network API.
     for _, name in ipairs({"example_tcp_echo", "example_echo_chain",
-                           "example_udp_echo"}) do
+                           "example_udp_echo", "example_fd_watch"}) do
         target(name)
             set_kind("binary")
             set_default(false)
@@ -45,8 +45,7 @@ if has_networking then
     end
 end
 
--- The network-stack demo uses Unix-domain sockets and unlink(2), so it is
--- intentionally POSIX-only.
+-- The network-stack demo uses Unix-domain sockets and unlink(2).
 if posix_networking then
     target("example_network_stack")
         set_kind("binary")

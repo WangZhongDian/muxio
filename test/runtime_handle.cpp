@@ -90,6 +90,25 @@ static mx::task<mx::expected<bool, mx::error_code>> local_external_root(mx::Runt
     co_return true;
 }
 
+static mx::task<mx::expected<bool, mx::error_code>> local_yielding_external_root(
+    mx::RuntimeHandle handle, unsigned phase) {
+    for (unsigned turn = 0; turn < phase; ++turn) (void)co_await mx::yield_now();
+    std::atomic<int> count{0};
+    auto child = mx::expected<mx::JoinHandle<void>, mx::error_code>{
+        mx::fail(std::errc::operation_in_progress)};
+    // Publication completes while this root owns the sole scheduler thread.
+    // The child is definitely in the foreign lane before any following yield.
+    std::thread producer{[&]() noexcept { child = handle.spawn(increment(count)); }};
+    producer.join();
+    if (!child) co_return mx::fail(child.error());
+    for (unsigned turn = 0; turn < 8; ++turn) (void)co_await mx::yield_now();
+    // This root has continuously requeued locally, never quiesced or waited on
+    // the child. External progress must not depend on draining the local queue.
+    const bool progressed = count.load(std::memory_order_acquire) == 1;
+    co_await std::move(*child); // Always drain, including the old starvation case.
+    co_return progressed;
+}
+
 static mx::task<mx::expected<bool, mx::error_code>> drain_root(mx::RuntimeHandle handle, std::atomic<int>& count,
                                                Submission& submission) {
     std::thread producer{[&]() noexcept {
@@ -203,6 +222,11 @@ int main() {
         Submission submission;
         auto result = runtime.block_on(local_external_root(handle, event, count, submission));
         CHECK(result && *result && count.load(std::memory_order_acquire) == 1);
+    }
+    for (unsigned phase = 0; phase < 4; ++phase) {
+        mx::LocalRuntime runtime;
+        const auto result = runtime.block_on(local_yielding_external_root(runtime.handle(), phase));
+        CHECK(result && *result);
     }
     {
         auto live = std::make_shared<std::atomic<int>>(0);

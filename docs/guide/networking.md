@@ -258,6 +258,85 @@ struct MyCodec {
 
 `decode` 消费恰好一个完整帧，或返回 `std::nullopt` 表示需要更多字节；`encode` 向 `out` 追加一个线上帧。
 
+## 原生句柄与外部驱动
+
+`io::Fd` 与 `io::FdWatch` 共用一层原生句柄包装，不要求第三方驱动使用 Muxio 的网络流或协议层：
+
+| 接口 | 作用 |
+| --- | --- |
+| `pal::NativeHandle` | POSIX 编译为 `int`，Windows 编译为 `HANDLE` |
+| `pal::HandleKind::native` / `socket` | 指定原生资源的操作与关闭方式；默认 `native` |
+| `pal::from_socket` / `to_socket` | 原生 socket 与统一句柄之间的无截断转换 |
+| `io::Fd` | 接管句柄所有权，提供异步读写与关闭 |
+| `io::FdWatch` | 借用句柄，只等待就绪，不接管资源 |
+
+平台差异在 PAL 和 I/O 后端处理，调度器仍只处理 `Runnable` / `Waker`。统一表示不意味着任意资源都支持读写：不支持的资源与操作组合返回 `operation_not_supported`。
+
+### 拥有型 Fd
+
+```cpp
+// native_handle 的所有权交给 Fd；析构或 reset() 负责关闭。
+muxio::io::Fd fd{native_handle, muxio::pal::HandleKind::native};
+auto n = co_await fd.read(buffer.data(), buffer.size());
+```
+
+POSIX 可以接管非阻塞管道、socket 等描述符。Windows 的 `native` 读写初期支持**以 `FILE_FLAG_OVERLAPPED` 创建/打开的字节模式命名管道**，`socket` 支持重叠 socket I/O；文件的偏移读写继续使用 `muxio::fs`。事件等非字节流句柄可由 Fd 持有并关闭，但不能进行读写。
+
+接管异步可用句柄是调用者的前置条件：POSIX 读写必须非阻塞；Windows 管道和 socket 必须支持 overlapped，不能已关联其他 IOCP，也不能启用会抑制所需完成包的通知设置。框架不替外部驱动修改这些设置，不承诺检测所有前置条件误用。Windows 管道操作不使用普通文件偏移。
+
+`close()` / `reset()` 先停止提交，再取消并退役待决操作，最后关闭资源；完成后才可安全复用原生句柄。io_uring 和 IOCP 必须等到真实完成及其最终唤醒退役，不把发出取消请求当成取消完成。与取消竞态的成功读写仍返回已完成的字节数。对象访问需外部同步，但已经取得的单次读写 awaiter 可以与其他线程的关闭并发；缓冲区必须保留至等待完成。
+
+### 借用型 FdWatch
+
+`muxio::io::FdWatch` 用于将外部非阻塞驱动接入 Runtime：驱动负责协议和原生读写，Muxio 只等待就绪。它不包含数据库或 TLS 适配，也不接管描述符所有权。
+
+```cpp
+#include <muxio/io/fd_watch.hpp>
+
+namespace io = muxio::io;
+
+// native_socket 仍由外部驱动拥有；创建时固定允许等待的方向。
+io::FdWatch watch{muxio::pal::from_socket(native_socket),
+    io::Interest::readable | io::Interest::writable,
+    muxio::pal::HandleKind::socket};
+
+auto ready = co_await watch.wait(io::Interest::readable);
+if (!ready) co_return muxio::fail(ready.error());
+// 再次推进驱动：就绪不保证操作成功，也不会替驱动消费数据。
+
+watch.reset(); // 注销并等待事件退役，不关闭 native_socket
+```
+
+### 等待与结果
+
+- `wait(Interest)` 产生 `expected<ReadyEvents, error_code>`。`readable | writable` 表示**任一**方向就绪，不是等待两个方向同时满足。
+- `ReadyEvents` 是位掩码，包含 `readable`、`writable`、`error`、`hangup`。错误和挂断是供驱动处理的提示；挂断时仍可能有未读取的数据。
+- 同一个 Watch 最多一个逻辑等待，第二个并发等待返回 `operation_in_progress`。它不是 stream 的 `split()`，不提供两个独立等待槽。
+- 空掩码、未知位以及超出创建时允许方向的请求返回 `invalid_argument`；空对象或 moved-from 对象返回 `bad_file_descriptor`。在 `reset()` 前取得、之后才执行的等待返回 `operation_canceled`；在 `reset()` 后新建的等待返回 `bad_file_descriptor`。
+- 首次等待绑定 Runtime，不允许换到另一个 Runtime。绑定不因一次 `block_on` 结束而解除。
+- 重复等待会重新检查就绪；部分读取后仍有数据，或 socket 持续可写时，不要求驱动等待一个新的边沿。
+- 超时复用 `muxio::timeout`：先用普通 `task<expected<ReadyEvents, error_code>>` 包装一次等待，再组合。超时或任务取消只取消等待，不会关闭 fd 或停止外部协议操作。
+
+### 生命周期
+
+`FdWatch` 可移动、不可复制。它拥有注册资源，**不关闭、复制 fd，也不改变阻塞模式等属性**；原生非阻塞操作及其错误解释由外部驱动负责。
+
+调用者必须按这个顺序清理：
+
+1. 调用 `reset()` 或销毁 Watch，等待注册/内核请求退役；挂起等待得到取消结果。
+2. 确保使用外部驱动的任务不再访问其状态。
+3. 关闭、替换 fd 或销毁外部驱动。
+
+不要先关闭 fd 再注销：fd 数字可能立即复用，框架无法从数字判断它是否还是原来的对象。也不要为同一个 Runtime 中的同一 fd 创建竞争性的注册，或同时交给拥有型 `io::Fd` / 网络流操作。
+
+已经获得的等待操作可以与其他线程的 `reset()` 并发；创建等待、移动及析构 Watch 对象本身仍需调用者同步。任务取消后可以在同一 Runtime 中重新等待尚未 reset 的 Watch。空闲 Watch 可以比 Runtime 活得更久，其后续析构不会访问已销毁的事件循环；这不允许在任务仍执行时并发销毁 Runtime。
+
+此能力支持 Linux epoll / io_uring、macOS/BSD kqueue 与 Windows socket。POSIX 可等待后端支持的管道等原生描述符；Windows 只有 `HandleKind::socket` 提供可读/可写等待，普通 `HANDLE` 的这类等待返回 `operation_not_supported`，不把对象的 signaled 状态冒充可读写。完整的跨平台、无第三方依赖示例：`examples/example_fd_watch.cpp`（`xmake run example_fd_watch`）。
+
+Windows 后端在首次需要挂起时惰性启动一个 Runtime 所有的 `WSAPoll` 等待线程，集中等待多个 socket，不为每个连接创建线程，也不阻塞调度 worker。等待有线性扫描成本，挂起提交和取消会获取该 Runtime 的等待器锁；立即就绪的探测不走这条路径。通知、取消和注销通过控制 socket 唤醒并完成退役；控制通知丢失时由 100 ms 的轮询超时兜底，因此存在周期性唤醒和额外退役延迟。它不调用 `WSAEventSelect`，不改变阻塞模式、原有网络事件订阅或第三方 IOCP 关联，也不读取数据或消费 `SO_ERROR`。当前系统的就绪结果只是重试提示，连接成功与失败仍由第三方驱动判断。
+
+epoll/kqueue 会拒绝与现有拥有型句柄竞争同一 fd 的注册；完成后端只检查多个 Watch 之间的重复借用，不检测与普通网络完成请求的混用。无论后端如何，适配层都应保证同一连接只有一个协议状态机负责推进。
+
 ## I/O 后端
 
 | 平台 | 后端 | 选择方式 |

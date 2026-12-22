@@ -30,19 +30,23 @@ public:
         // This thread is the sole reactor for Local: task suspension and
         // cancellation may update registrations directly, before the next poll.
         ReactorScope reactor_scope;
+        bool external_first = false;
         while (!runtime.quiescent()) {
             // A backend fault broadcasts cancellation; keep polling runnable
             // cleanup until every accepted task and request has retired.
             (void)runtime.events().poll_inline();
-            Runnable* r = queue_.pop();
-            if (r == nullptr) {
-                r = runtime.next_external();
+            auto next_external = [&runtime]() noexcept {
+                auto* external = runtime.next_external();
 #if MUXIO_DIAGNOSTICS
-                if (r != nullptr) {
-                    runtime.record_external_run();
-                }
+                if (external != nullptr) runtime.record_external_run();
 #endif
-            }
+                return external;
+            };
+            // A continuously yielding local task must not hide foreign wakes;
+            // an external flood must likewise leave turns for the local queue.
+            Runnable* r = external_first ? next_external() : queue_.pop();
+            if (r == nullptr) r = external_first ? queue_.pop() : next_external();
+            external_first = !external_first;
             if (r != nullptr) {
                 runtime.execute(r);
                 continue;

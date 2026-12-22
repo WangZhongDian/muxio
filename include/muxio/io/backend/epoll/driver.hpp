@@ -40,6 +40,12 @@ struct IoRegistration {
     bool remove_command_ = false;
     int fd = -1;
     error_code submit_error{};
+    // Borrowed watches use exactly one route for a combined interest mask.
+    // The wake is published under lock: disarm also fences copied task wakers.
+    Waker combined_waker{};
+    unsigned combined_mask = 0;
+    unsigned allowed_mask = 3;
+    bool borrowed = false;
     Waker read_waker{};
     Waker write_waker{};
     bool read_armed = false;
@@ -122,6 +128,16 @@ struct IoRegistration {
         Waker read_wake{};
         Waker write_wake{};
         lock();
+        if (borrowed) {
+            const unsigned mask = ((events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) ? 1u : 0u) |
+                                  ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) ? 2u : 0u);
+            if ((combined_mask & mask) != 0) {
+                combined_mask = 0;
+                std::exchange(combined_waker, Waker{}).wake();
+            }
+            unlock();
+            return;
+        }
         if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0) {
             if (read_armed) {
                 read_wake = std::exchange(read_waker, Waker{});
@@ -159,6 +175,8 @@ struct IoRegistration {
         read_ready = false;
         write_ready = false;
         closed.store(true, std::memory_order_release);
+        combined_mask = 0;
+        std::exchange(combined_waker, Waker{}).wake();
         unlock();
         read_wake.wake();
         write_wake.wake();
@@ -233,9 +251,12 @@ public:
             return r_open;
         }
         epoll_event ev{};
-        ev.events = EPOLLET | EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+        ev.events = EPOLLET;
+        if ((r->allowed_mask & 1) != 0) ev.events |= EPOLLIN | EPOLLRDHUP;
+        if ((r->allowed_mask & 2) != 0) ev.events |= EPOLLOUT;
         ev.data.ptr = r;
         if (::epoll_ctl(fd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            if (errno == EEXIST) return fail(std::errc::operation_in_progress);
             return fail(pal::last_error());
         }
         r->fd = fd;
@@ -287,6 +308,8 @@ public:
         for (IoRegistration* r = registrations_; r != nullptr; r = r->registered_next_) {
             r->registered.store(false, std::memory_order_release);
             r->command_done_.store(true, std::memory_order_release);
+            r->combined_mask = 0;
+            r->combined_waker = {};
             r->read_armed = false;
             r->write_armed = false;
             r->read_waker = {};
