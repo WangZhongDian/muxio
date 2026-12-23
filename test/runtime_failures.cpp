@@ -155,6 +155,11 @@ static void test_blocking_failure() {
     auto result = runtime.block_on(blocking_rejection());
     CHECK(result && *result);
     CHECK(runtime.blocking_pool().queued_jobs() == 0);
+    // completed_ is incremented by the worker after job->run() publishes the
+    // wake; the resumed coroutine may reach this check first. Wait boundedly.
+    for (int i = 0; i < 1000 && runtime.blocking_pool().completed_jobs() != 1; ++i) {
+        std::this_thread::yield();
+    }
     CHECK(runtime.blocking_pool().completed_jobs() == 1);
 }
 
