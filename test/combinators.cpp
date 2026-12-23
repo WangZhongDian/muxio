@@ -1,8 +1,12 @@
 #include <muxio/muxio.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -282,6 +286,79 @@ mx::task<bool> select_probe() {
     co_return true;
 }
 
+mx::task<int> clobber_stack_then_sleep(int value, std::chrono::nanoseconds delay) {
+    volatile std::uint64_t scratch[8192]{};
+    for (auto& word : scratch) {
+        word = 0xdeadbeefcafebabeULL;
+    }
+    auto slept = co_await mx::sleep_for(delay);
+    (void)slept;
+    co_return value;
+}
+
+mx::task<bool> select_factory_lifetime_probe() {
+    // A named coroutine lambda's operator() is itself a coroutine whose frame
+    // only stores `this` (pointer to the closure), not the captures by value.
+    // select must keep its copy of the factory alive until the branch finishes.
+    const int expected = 0x5a17c0de;
+    const std::string_view tag = "captured-coroutine-lambda";
+    auto named_branch = [expected, tag]() -> mx::task<int> {
+        auto slept = co_await mx::sleep_for(ms(5));
+        if (!slept) {
+            co_return -1;
+        }
+        if (tag != "captured-coroutine-lambda") {
+            co_return -2;
+        }
+        co_return expected;
+    };
+
+    auto won = co_await mx::select(
+        named_branch,
+        [] { return clobber_stack_then_sleep(99, ms(120)); });
+    CHECK(won.index() == 0);
+    CHECK(std::get<0>(won) == expected);
+
+    // Named closures capturing move-only and larger state: the slow loser is
+    // cancelled and must still read its own live capture while unwinding.
+    auto fast_branch = [payload = std::make_unique<std::array<int, 64>>()]
+        -> mx::task<std::size_t> {
+        auto slept = co_await mx::sleep_for(ms(3));
+        if (!slept) {
+            co_return 0;
+        }
+        std::size_t sum = 0;
+        for (std::size_t i = 0; i < payload->size(); ++i) {
+            (*payload)[i] = static_cast<int>(i * 3 + 1);
+            sum += static_cast<std::size_t>((*payload)[i]);
+        }
+        co_return sum;
+    };
+    std::size_t expected_sum = 0;
+    for (std::size_t i = 0; i < 64; ++i) {
+        expected_sum += i * 3 + 1;
+    }
+    auto slow_branch =
+        [padding = std::array<std::uint64_t, 128>{0x1122334455667788ULL}]
+            -> mx::task<int> {
+            auto point = co_await mx::cancellation_point();
+            if (!point) {
+                co_return -1;
+            }
+            auto slept = co_await mx::sleep_for(ms(150));
+            if (!slept) {
+                co_return padding[0] == 0x1122334455667788ULL ? -2 : -3;
+            }
+            co_return static_cast<int>(padding[0]);
+        };
+
+    auto raced = co_await mx::select(std::move(fast_branch),
+                                     std::move(slow_branch));
+    CHECK(raced.index() == 0);
+    CHECK(std::get<0>(raced) == expected_sum);
+    co_return true;
+}
+
 mx::task<bool> cancellation_barrier_probe() {
     std::atomic<int> exited{0};
     auto timed = co_await mx::timeout(
@@ -309,8 +386,10 @@ mx::task<bool> cancellation_barrier_probe() {
 
 using Probe = mx::task<bool> (*)();
 
+constexpr const char* kSelectFactoryLifetimeCase = "select_factory_lifetime";
+
 template <typename Runtime>
-bool run_suite(Runtime& runtime, const char* name) {
+bool run_suite(Runtime& runtime, const char* name, std::string_view selected_case) {
     const struct {
         Probe fn;
         const char* label;
@@ -319,10 +398,14 @@ bool run_suite(Runtime& runtime, const char* name) {
         {&try_join_probe, "try_join"},
         {&when_any_probe, "when_any"},
         {&select_probe, "select"},
+        {&select_factory_lifetime_probe, kSelectFactoryLifetimeCase},
         {&cancellation_barrier_probe, "cancellation_barrier"},
     };
     bool ok = true;
     for (const auto& probe : probes) {
+        if (selected_case != "all" && selected_case != probe.label) {
+            continue;
+        }
         auto result = runtime.block_on(probe.fn());
         if (!result || !*result) {
             std::fprintf(stderr, "combinator probe failed: %s (%s)\n",
@@ -335,16 +418,36 @@ bool run_suite(Runtime& runtime, const char* name) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string_view selected_case = "all";
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg{argv[i]};
+        if (arg.starts_with("--case=")) {
+            selected_case = arg.substr(std::string_view{"--case="}.size());
+        } else {
+            std::fprintf(stderr, "usage: %s [--case=name]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (selected_case != "all" &&
+        selected_case != "when_all" && selected_case != "try_join" &&
+        selected_case != "when_any" && selected_case != "select" &&
+        selected_case != kSelectFactoryLifetimeCase &&
+        selected_case != "cancellation_barrier") {
+        std::fprintf(stderr, "unknown combinator case: %.*s\n",
+                     static_cast<int>(selected_case.size()), selected_case.data());
+        return 2;
+    }
+
     bool ok = true;
     {
         mx::LocalRuntime runtime;
-        ok = run_suite(runtime, "local") && ok;
+        ok = run_suite(runtime, "local", selected_case) && ok;
     }
     {
         mx::Runtime<mx::WorkStealingScheduler> runtime{
             mx::WorkStealingOptions{.worker_threads = 4}};
-        ok = run_suite(runtime, "work-stealing-4") && ok;
+        ok = run_suite(runtime, "work-stealing-4", selected_case) && ok;
     }
     if (ok) {
         std::printf("ALL COMBINATOR TESTS PASSED\n");

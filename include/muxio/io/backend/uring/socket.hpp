@@ -28,6 +28,7 @@
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/io/backend/posix_socket.hpp>
+#include <muxio/io/backend/readiness/readiness.hpp>
 #include <muxio/io/backend/uring/driver.hpp>
 #include <muxio/io/net/iovec.hpp>
 #include <muxio/io/net/socket.hpp>
@@ -76,6 +77,11 @@ public:
 
     std::mutex operation{};
     UringPending* pending = nullptr;
+    // Coordinates submit_readable() waiters with each other and with
+    // io::Fd::readable() on the same state. Plain UringReadWriteOp reads are
+    // deliberately left lock-free: io_uring reads are not mutually serialized
+    // with readable() and must not race external raw recv() calls.
+    std::atomic_flag readable_busy = ATOMIC_FLAG_INIT;
 };
 
 } // namespace muxio::io::detail
@@ -607,8 +613,11 @@ private:
     iovec iovec_{};
 };
 
-/// Readability completion for descriptors that are not read as data, such as
-/// pidfds and signalfds. The result is the poll mask.
+/// Non-consuming readability completion. Used both by `readable()` sockets and
+/// by `io::Fd::readable()` (pidfds/signalfds/pipes) on SocketState. Probes current
+/// readiness first, otherwise submits one level-triggered POLL_ADD whose success
+/// value is normalized to 0 (never a poll mask). Cancellation and retirement use
+/// UringOperationBase's target-CQE + request.done fence unchanged.
 class UringReadableOp final : public UringOperationBase {
 public:
     UringReadableOp(std::shared_ptr<SocketStateBase> state, short events) noexcept
@@ -619,12 +628,38 @@ public:
 #endif
     }
 
+    ~UringReadableOp() { release(); }
+
     template <SocketPromise Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
         auto gate = lock_state();
         if (!bind(h)) {
             return false;
         }
+        if (events_ != POLLIN) {
+            return submit([this](io_uring_sqe& sqe) noexcept {
+                sqe.opcode = IORING_OP_POLL_ADD;
+                sqe.fd = fd_;
+                sqe.poll32_events = static_cast<std::uint32_t>(events_);
+            });
+        }
+        auto* state = static_cast<SocketState*>(state_.get());
+        if (state->readable_busy.test_and_set(std::memory_order_acquire)) {
+            set_result(fail(std::errc::operation_in_progress));
+            return false;
+        }
+        busy_state_ = state;
+        auto ready = probe_watch(fd_, 1);
+        if (ready && static_cast<unsigned>(*ready) != 0) {
+            set_result(std::size_t{0});
+            return defer_ready(h);
+        }
+        if (!ready && ready.error() == std::errc::bad_file_descriptor) {
+            set_result(fail(ready.error()));
+            return false;
+        }
+        // Not ready: submit the real pending request directly rather than
+        // yielding without either a submitted request or a stored result.
         return submit([this](io_uring_sqe& sqe) noexcept {
             sqe.opcode = IORING_OP_POLL_ADD;
             sqe.fd = fd_;
@@ -633,11 +668,26 @@ public:
     }
 
     [[nodiscard]] auto await_resume() noexcept -> expected<std::size_t, error_code> {
-        return completion_result();
+        auto completed = completion_result();
+        // completion_result() calls UringOperationBase::release() statically;
+        // run the derived release too so a stored awaiter that stays alive past
+        // co_await releases readable_busy before the next readable() starts.
+        release();
+        if (!completed) return completed;
+        return std::size_t{0};
     }
 
 private:
+    void release() noexcept {
+        UringOperationBase::release();
+        if (busy_state_ != nullptr) {
+            busy_state_->readable_busy.clear(std::memory_order_release);
+            busy_state_ = nullptr;
+        }
+    }
+
     short events_ = POLLIN;
+    SocketState* busy_state_ = nullptr;
 };
 
 [[nodiscard]] inline auto submit_read(const net::Socket& socket, void* buffer,

@@ -715,7 +715,10 @@ public:
         }
 
         [[nodiscard]] decltype(auto) await_resume() {
-            if (h_ == nullptr || !h_.promise().has_result()) [[unlikely]] {
+            // Use contextual bool (!h_) rather than h_ == nullptr: ADL on the
+            // handle's promise type can find std::expected's operator== and
+            // recurse when T is an expected specialization.
+            if (!h_ || !h_.promise().has_result()) [[unlikely]] {
                 std::terminate();
             }
             if constexpr (std::is_void_v<T>) {

@@ -111,6 +111,18 @@ if (n && *n > 0) {
 - socket 写入走 `MSG_NOSIGNAL`（有该标志的平台）或 `SO_NOSIGPIPE`，对端关闭时返回 `broken_pipe`，不会触发进程级 SIGPIPE；管道与普通 fd 不适用这一保证。
 - `write_all` 拒绝 0 进展，返回 `broken_pipe` 而不是忙等。
 
+外部非阻塞协议栈（例如 TLS）可以等待 `TcpStream::readable()`，然后由协议栈通过 `native_handle()` 自己读取密文：
+
+```cpp
+auto ready = co_await stream.readable();
+if (!ready) co_return muxio::fail(ready.error());
+// ready 的值为 0；现在推进外部协议栈，再由它执行非阻塞 recv。
+```
+
+`readable()` 返回 `task<expected<size_t, error_code>>`，只给出就绪提示，不读取数据、不消费 `SO_ERROR`，成功值始终为 `0`。数据可读、EOF、挂断或 socket 错误都会唤醒等待；后续非阻塞 `recv` 负责判断有数据、返回 0、再次遇到 would-block 或报告具体 socket 错误。部分读取后若还有数据，再次等待也会检查当前就绪状态，不依赖新的边沿。
+
+同一连接只能有一个读侧协议所有者。不要让 Muxio 的 `read*()` 与外部 `recv` 并发，也不要在一个读操作挂起时从另一处消费该 socket；io_uring 和 IOCP 允许一些后端层面的并发组合，无法替外部协议栈阻止数据竞争。需要外部协议栈读写时，使用 `readable()` + 该协议栈自己的非阻塞读循环，不要再为 `stream.native_handle()` 创建 `FdWatch`。它复用流的 socket 状态；epoll/kqueue 不会为同一 fd 再创建第二个持久注册，Windows 走 Runtime 集中的 `WSAPoll` helper。
+
 ### 全双工与 split
 
 读写等待者相互独立，同一个 stream 可以并发全双工。需要把两半交给不同任务时：
@@ -289,6 +301,8 @@ POSIX 可以接管非阻塞管道、socket 等描述符。Windows 的 `native` �
 ### 借用型 FdWatch
 
 `muxio::io::FdWatch` 用于将外部非阻塞驱动接入 Runtime：驱动负责协议和原生读写，Muxio 只等待就绪。它不包含数据库或 TLS 适配，也不接管描述符所有权。
+
+socket 已由 `TcpStream` 持有时，外部协议栈应使用 `TcpStream::readable()`；不要在同一个 fd 上再创建 `FdWatch`。独立拥有的原生 socket 才使用这里的 `FdWatch`。
 
 ```cpp
 #include <muxio/io/fd_watch.hpp>

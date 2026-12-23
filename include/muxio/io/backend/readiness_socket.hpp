@@ -7,12 +7,14 @@
 #if defined(MUXIO_IO_REGISTRATIONS)
 
 #include <atomic>
+#include <cerrno>
 #include <concepts>
 #include <cstddef>
 #include <coroutine>
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <utility>
 
 #include <muxio/core/concepts.hpp>
@@ -248,13 +250,52 @@ private:
         if (const auto error = state->registration.error(); error) {
             return finish(fail(error));
         }
-        if (operation_ == SocketOperation::readiness || operation_ == SocketOperation::connect) {
+        if (operation_ == SocketOperation::readiness) {
+            // Only the non-consuming readiness path pays for poll(2): epoll
+            // (EPOLLET) and kqueue (EV_CLEAR) deliver edges, so unread bytes
+            // left by a partial read or an external recv() need a current
+            // kernel probe before arming the persistent SocketState slot.
+            (void)notified;
+            for (;;) {
+                pollfd descriptor{native, POLLIN, 0};
+#if defined(POLLRDHUP)
+                descriptor.events |= POLLRDHUP;
+#endif
+                int rc = 0;
+                do {
+                    rc = ::poll(&descriptor, 1, 0);
+                } while (rc < 0 && errno == EINTR);
+                if (rc < 0) return finish(fail(pal::last_error()));
+                if ((descriptor.revents & POLLNVAL) != 0) {
+                    return finish(fail(std::errc::bad_file_descriptor));
+                }
+                if ((descriptor.revents &
+                     (POLLIN | POLLPRI | POLLERR | POLLHUP
+#if defined(POLLRDHUP)
+                      | POLLRDHUP
+#endif
+                     )) != 0) {
+                    // Never let a consumed edge latch bounce a following read.
+                    state->registration.clear_ready(true);
+                    return finish(std::size_t{0});
+                }
+                const auto armed = arm();
+                if (armed == IoArm::suspended) return false;
+                if (armed != IoArm::retry) return arm_error(armed);
+                // arm() consumed a latched edge; re-probe the socket itself
+                // instead of treating a stale edge as current readability.
+                if (!muxio::detail::poll_budget_consume()) {
+                    waker_.wake();
+                    return false;
+                }
+            }
+        }
+        if (operation_ == SocketOperation::connect) {
             if (!notified) {
                 const auto armed = arm();
                 if (armed == IoArm::suspended) return false;
                 if (armed != IoArm::retry) return arm_error(armed);
             }
-            if (operation_ == SocketOperation::readiness) return finish(std::size_t{0});
             auto connected = pal::finish_connect(native);
             state->registration.clear_ready(false);
             if (!connected) return finish(fail(connected.error()));
@@ -381,6 +422,10 @@ private:
                            }};
 }
 
+// Shares SocketState::read_busy and the persistent registration's read waker
+// slot with read()/accept(). Only one read-side protocol owner may be active
+// on a socket: an in-flight read rejects readable() (and vice versa) with
+// operation_in_progress. Does not consume data or SO_ERROR.
 [[nodiscard]] inline auto submit_readable(const net::Socket& socket) noexcept {
     return SocketAwaitable{socket.state(), SocketOperation::readiness,
                            [](pal::NativeSocket) noexcept

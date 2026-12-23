@@ -278,10 +278,14 @@ auto raced = co_await muxio::select(
 if (raced.index() == 1) { /* timeout branch */ }
 ```
 
-The factory expression and referenced locals must outlive the `co_await`
-expression; a direct `co_await muxio::select(...)` does this naturally. A
-factory returning `task<T>` is spawned directly instead of paying a wrapper
-frame. A branch awaitable that never observes cancellation still delays the
+The factory and anything it references must remain alive for the whole
+`co_await`; a direct `co_await muxio::select(...)` keeps each factory in its
+branch frame. A coroutine lambda is different from an ordinary factory: its
+returned task stores a pointer to the lambda closure, not a copy of its
+captures. Pass the live lambda directly to `select`, and do not let a task
+created by a coroutine lambda outlive that closure. Prefer named coroutine
+functions with state passed by value when the task is stored or passed to
+`when_all`. A branch awaitable that never observes cancellation still delays the
 barrier indefinitely, exactly like `JoinHandle` and `timeout`.
 
 `muxio::JoinSet<T>` is the dynamic counterpart. `spawn(task<T>)` adds a child,

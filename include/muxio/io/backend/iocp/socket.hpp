@@ -26,12 +26,17 @@
 #include <muxio/core/error.hpp>
 #include <muxio/coro/task.hpp>
 #include <muxio/io/backend/iocp/driver.hpp>
+#include <muxio/io/fd_watch.hpp>
 #include <muxio/io/net/iovec.hpp>
 #include <muxio/io/net/socket.hpp>
+#include <muxio/pal/handle.hpp>
 #include <muxio/pal/socket.hpp>
 #include <muxio/runtime/context.hpp>
 
 namespace muxio::io::detail {
+
+[[nodiscard]] inline auto socket_readable_wait(
+    std::shared_ptr<SocketStateBase> state) -> task<expected<std::size_t, error_code>>;
 
 /// Windows socket state. The descriptor is associated with the completion
 /// port once, lazily on the first operation.
@@ -62,17 +67,28 @@ public:
 
     void close() noexcept override {
         std::lock_guard lock{setup_mutex_};
+        // Publish invalid fd BEFORE waking waiters via watch reset so a task
+        // resuming on another worker observes close and reports
+        // bad_file_descriptor rather than operation_canceled. Retire the watch
+        // before closesocket so no stale WSAPoll request can observe a reused
+        // SOCKET value. FdWatch never changes the socket's IOCP association,
+        // mode or event subscriptions.
         const pal::NativeSocket native =
             fd.exchange(pal::invalid_socket, std::memory_order_acq_rel);
         associated_.store(false, std::memory_order_release);
+        readable_watch_.reset();
         if (native != pal::invalid_socket) {
             pal::close_socket(native);
         }
     }
 
 private:
+    friend auto socket_readable_wait(
+        std::shared_ptr<SocketStateBase> state) -> task<expected<std::size_t, error_code>>;
+
     std::mutex setup_mutex_{};
     std::atomic<bool> associated_{false};
+    FdWatch readable_watch_{};
 };
 
 } // namespace muxio::io::detail
@@ -678,6 +694,46 @@ private:
                                          std::size_t size,
                                          const net::Endpoint& peer) noexcept {
     return IocpSendToOp{socket.state(), buffer, size, peer};
+}
+
+/// Non-consuming socket readability backed by a cached SocketState-owned
+/// FdWatch (the Runtime's shared WSAPoll poller). Never associates with IOCP or
+/// consumes data/SO_ERROR. Takes `state` by value into the coroutine frame so
+/// the SocketState outlives the wait even for a temporary net::Socket caller.
+/// FdWatch serializes concurrent readable() calls on this state (returning
+/// operation_in_progress); callers must still obey a single read-side protocol
+/// owner and not race raw recv() with in-flight reads.
+[[nodiscard]] inline auto socket_readable_wait(
+    std::shared_ptr<SocketStateBase> state) -> task<expected<std::size_t, error_code>> {
+    if (state == nullptr) co_return fail(std::errc::bad_file_descriptor);
+    auto* socket_state = static_cast<SocketState*>(state.get());
+    error_code error;
+    // Obtain the borrowed awaiter under setup_mutex_, serialized with close().
+    // Afterwards FdWatch owns the retirement fence against concurrent reset.
+    auto wait = [&]() -> WatchAwaiter {
+        std::lock_guard lock{socket_state->setup_mutex_};
+        const auto native = socket_state->fd.load(std::memory_order_acquire);
+        if (native == pal::invalid_socket) {
+            error = std::make_error_code(std::errc::bad_file_descriptor);
+        } else if (!socket_state->readable_watch_.valid()) {
+            socket_state->readable_watch_ = FdWatch{
+                pal::from_socket(native), Interest::readable, pal::HandleKind::socket};
+        }
+        return socket_state->readable_watch_.wait(Interest::readable);
+    }();
+    if (error) co_return fail(error);
+    auto ready = co_await wait;
+    if (!ready) co_return fail(ready.error());
+    co_return std::size_t{0};
+}
+
+[[nodiscard]] inline auto submit_readable(
+    const std::shared_ptr<SocketStateBase>& state) noexcept {
+    return socket_readable_wait(state);
+}
+
+[[nodiscard]] inline auto submit_readable(const net::Socket& socket) noexcept {
+    return socket_readable_wait(socket.state());
 }
 
 } // namespace muxio::io::detail

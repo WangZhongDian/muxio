@@ -56,6 +56,36 @@ namespace detail {
     return native;
 }
 
+/// Non-consuming readability hint shared by TcpStream::readable(). Takes the
+/// SocketState by value so the underlying registration outlives the stream and
+/// never borrows the member function's `this` pointer.
+///
+/// Ownership rule: there must be exactly one read-side protocol owner driving a
+/// stream at a time. Choose either Muxio's read()/readv()/read_exactly() or a
+/// non-consuming readable() loop paired with the caller's own non-blocking
+/// recv(); never run both concurrently on the same connection (in particular,
+/// io_uring permits parallel read requests that are not mutually serialized).
+/// Success returns 0 and does not consume data or SO_ERROR: EOF, hangup and
+/// socket errors also count as readable, so the next non-blocking recv decides
+/// between payload, EOF (0), would-block or an error.
+inline auto tcp_readable(std::shared_ptr<muxio::io::detail::SocketStateBase> state)
+    -> task<std::expected<std::size_t, error_code>> {
+    using result_type = std::expected<std::size_t, error_code>;
+    if (state == nullptr) {
+        co_return result_type{fail(std::errc::bad_file_descriptor)};
+    }
+    auto ready = co_await muxio::io::detail::submit_readable(state);
+    if (!ready) {
+        // Closing/resetting the stream interrupts its pending wait with an
+        // already-closed error on some backends; report it uniformly.
+        if (state->fd.load(std::memory_order_acquire) == pal::invalid_socket) {
+            co_return result_type{fail(std::errc::bad_file_descriptor)};
+        }
+        co_return result_type{fail(ready.error())};
+    }
+    co_return result_type{std::size_t{0}};
+}
+
 } // namespace detail
 
 /// Independent write side of a split TCP stream. The shared socket state keeps
@@ -174,6 +204,17 @@ public:
 
     [[nodiscard]] auto readv(std::span<IoSliceMut> buffers) const noexcept {
         return muxio::io::detail::submit_readv(socket_, buffers);
+    }
+
+    /// Non-consuming readiness hint for external non-blocking protocols (e.g.
+    /// TLS). Returns 0 on readability, EOF, hangup or pending socket error,
+    /// without reading data or consuming SO_ERROR; follow up with a nonblocking
+    /// recv(). Do not concurrently run stream.read*() and raw recv(), and do not
+    /// attach a separate FdWatch to native_handle(). Single-owner read protocol
+    /// required; Muxio read*() racing readable() is not supported on io_uring.
+    [[nodiscard]] auto readable() const noexcept
+        -> task<std::expected<std::size_t, error_code>> {
+        return detail::tcp_readable(socket_.state());
     }
 
     [[nodiscard]] auto write(const void* buffer, std::size_t size) const noexcept {

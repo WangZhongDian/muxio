@@ -178,4 +178,45 @@ xmake run kqueue_driver_test
 | ASan 报告 FramePool 缓存 | 线程退出会释放缓存；需要快照对比时调用 `detail::FramePool::release_thread_cache()` |
 | TSan 启动即失败 | 检查运行时/内核支持，或关闭 `sync_tsan` |
 | 测试挂起 | 检查是否有不合作的取消点、阻塞调用或永不返回的 `spawn_blocking` |
+| GCC 12/13 报 `build_special_member_call` ICE | `co_await` 内联物化含非平凡析构元素的 `initializer_list` 触发 GCC 前端缺陷；把实参先绑定到具名局部变量再 `co_await`（见下节） |
 | 文档构建缺依赖 | 用 mise 的 Node，重新 `pnpm install` |
+
+### GCC 12/13 协程前端规避说明（与 Muxio 运行时无关）
+
+本节记录的是 **GCC 前端（编译期）已知缺陷的规避写法**，不是 Muxio 调度器、协程帧或 I/O 运行时的缺陷，运行时行为也不受其影响。
+
+**触发条件（请勿泛化到所有 `initializer_list`）**
+
+在 GCC 12 / GCC 13 下，于 `co_await` 表达式内部直接物化（materialize）`std::initializer_list<T>`（例如 `co_await f({x, y})` 或 `co_await f(std::initializer_list<T>{x, y})`），**且元素类型 `T` 具有非平凡析构函数**（如 `std::string`、`std::vector<int>`、含非平凡析构成员的结构体）时，编译器可能报内部错误（ICE）：
+
+```text
+internal compiler error: in build_special_member_call, ...
+```
+
+以下情况**不属于**这一特定触发器：
+
+- 元素为可平凡析构类型（如 `int`、`bool`、指针、`std::string_view`）的 `initializer_list`。
+- 在 `co_await` 之外独立构造的 `initializer_list`。
+- 仅仅使用了花括号 `{}` 但目标并非 `initializer_list` 的列表初始化（如 `std::array` 或聚合类型参数）。
+- 其他编译器或未包含该缺陷的 GCC 版本。
+
+**推荐规避：hoist-before-await（先绑定具名局部变量，再 `co_await`）**
+
+不要仅把 `std::string` 换成 `const char*` 来“绕过”析构函数（那会改变接口或引入借用生命周期风险），而是把复杂实参先绑定到协程体的具名局部变量，再传给 `co_await`：
+
+```cpp
+// 片段示意（非完整可编译文件）：consume 接受 std::initializer_list<std::string>
+// 不推荐（GCC 12/13 下可能触发 ICE）：
+// auto r1 = co_await consume(std::initializer_list<std::string>{"alpha", "beta"});
+
+// 推荐：具名局部变量的生命周期存放在协程帧中，覆盖整个挂起与恢复过程
+const std::initializer_list<std::string> args = {"alpha", "beta"};
+auto r2 = co_await consume(args);
+```
+
+如果接口同时接受容器或 span，也可以用 `const std::vector<std::string> args{...};`（或 `std::array`）作具名局部变量再 `co_await consume(args)`。这样既不改变被调用方接口，也能让实参及其底层存储在 `co_await` 挂起期间稳定存活，避免在 `co_await` 全表达式（full-expression）内为临时 `initializer_list` 生成跨挂起点的析构清理。
+
+**协程中的测试断言宏（补充说明）**
+
+- **GTest 的 `ASSERT_*`（及任何展开为裸 `return;` 的 fatal 宏）不适用于协程体**：协程不允许裸 `return;`（即使是 `task<void>` 也只能 `co_return {};`），这是普通的 C++ 协程语法/语义限制，会导致常规编译报错，与上述 ICE 无关。Muxio 自带测试因此使用自定义 `CHECK` 宏，在失败时执行 `co_return false;` 或累加失败计数，而不是裸 `return`。
+- **`ADD_FAILURE()` / `ADD_FAILURE_AT(...)` / `EXPECT_*` 不执行 `return`，语法上可放在协程体中，但它们本身既不是上述 `build_special_member_call` ICE 的触发器，也不能规避该 ICE。** 若这些宏的参数表达式本身包含 `co_await` 与含非平凡析构元素的 `initializer_list`，仍应按上面的 hoist-before-await 规则先绑定到具名局部变量；同时注意非致命断言失败后协程仍会继续运行，必要时自行 `co_return` 退出。

@@ -105,6 +105,9 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - `co_await` on `task<T>` yields `T` directly. Errors must be explicit in the
   task value, such as `task<std::expected<T, E>>`; propagate them with explicit
   checks or `flow(...)`.
+- Check coroutine handles with contextual conversion (`!handle` / `if (handle)`),
+  never `handle == nullptr`: promise template arguments can introduce ADL
+  equality overloads that hijack the comparison.
 - Flow stages are lazy and continuations are moved into stage values. Keep the
   public flow members non-coroutine forwarders: a member coroutine would capture
   `this` past the lifetime of the temporary flow object.

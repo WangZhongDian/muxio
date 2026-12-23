@@ -493,6 +493,11 @@ target("combinators_test")
     add_deps("libmuxio")
     add_cxflags(muxio_no_exceptions)
     add_tests("default", {group = "concurrency", run_timeout = 120000})
+    add_tests("select_factory_lifetime", {
+        group = "concurrency",
+        runargs = {"--case=select_factory_lifetime"},
+        run_timeout = 60000
+    })
 
 target("combinators_sanitize_test")
     set_kind("binary")
@@ -504,6 +509,11 @@ target("combinators_sanitize_test")
     add_runenvs("ASAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
     add_runenvs("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     add_tests("sanitize", {group = "sanitize", run_timeout = 180000})
+    add_tests("select_factory_lifetime", {
+        group = "sanitize",
+        runargs = {"--case=select_factory_lifetime"},
+        run_timeout = 60000
+    })
 
 target("join_set_test")
     set_kind("binary")

@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstdio>
 #include <expected>
+#include <memory>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -101,6 +102,9 @@ static_assert(std::same_as<decltype(std::declval<mx::task<int>&&>().operator co_
                            int>);
 static_assert(std::same_as<decltype(std::declval<mx::JoinHandle<CustomResult>&>().operator co_await().await_resume()),
                            CustomResult>);
+using SharedExpected = mx::expected<std::shared_ptr<int>, mx::error_code>;
+static_assert(std::same_as<decltype(std::declval<mx::task<SharedExpected>&&>().operator co_await().await_resume()),
+                           SharedExpected>);
 
 // Negative compile-only contracts.  These remain in the normal test source as
 // requires-based assertions so an invalid form cannot enter an xmake binary.
@@ -199,6 +203,22 @@ mx::task<int> await_answer() {
     auto value = co_await answer();
     static_assert(std::same_as<decltype(value), int>);
     co_return value;
+}
+
+mx::task<SharedExpected> shared_producer(bool ok) {
+    if (!ok) {
+        co_return mx::fail(std::make_error_code(std::errc::invalid_argument));
+    }
+    co_return std::make_shared<int>(77);
+}
+
+// Regression: co_await on task<expected<shared_ptr<int>, error_code>> must not
+// ADL into std::expected's operator== via `h_ == nullptr` in await_resume.
+mx::task<SharedExpected> await_shared(bool ok) {
+    auto result = co_await shared_producer(ok);
+    static_assert(std::same_as<decltype(result), SharedExpected>);
+    if (!result) co_return mx::fail(result.error());
+    co_return *result;
 }
 
 struct LazyAppError {
@@ -315,6 +335,17 @@ int main() {
         auto recovered = runtime.block_on(retry.get_or_init([] { return lazy_custom_ok(); }));
         CHECK(recovered.has_value());
         CHECK(*recovered == 9);
+    }
+
+    {
+        mx::LocalRuntime runtime;
+        auto ok = runtime.block_on(await_shared(true));
+        CHECK(ok.has_value());
+        CHECK(ok && *ok && **ok == 77);
+
+        auto failed = runtime.block_on(await_shared(false));
+        CHECK(!failed.has_value());
+        CHECK(!failed && failed.error() == std::make_error_code(std::errc::invalid_argument));
     }
 
     if (failures == 0) {

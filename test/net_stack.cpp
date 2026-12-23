@@ -529,6 +529,153 @@ static mx::task<mx::expected<bool, mx::error_code>> vectored_probe() {
     co_return true;
 }
 
+static mx::task<mx::status<mx::error_code>> readable_peer_script(
+    net::TcpStream peer, std::string_view payload, std::chrono::milliseconds delay,
+    std::chrono::milliseconds hold_open) {
+    auto slept = co_await mx::sleep_for(delay);
+    if (!slept) co_return mx::fail(slept.error());
+    if (!payload.empty()) {
+        auto sent = co_await mx::timeout(5s, peer.write_all(payload));
+        if (!sent) co_return mx::fail(sent.error());
+        if (*sent != payload.size()) co_return mx::fail(std::errc::io_error);
+    } else if (auto shut = peer.shutdown(net::ShutdownMode::write); !shut) {
+        co_return shut;
+    }
+    if (hold_open > 0ms) {
+        slept = co_await mx::sleep_for(hold_open);
+        if (!slept) co_return mx::fail(slept.error());
+    }
+    co_return mx::status<mx::error_code>{};
+}
+
+static mx::task<mx::expected<net::TcpStream, mx::error_code>> readable_client_pair(
+    net::TcpListener& listener) {
+    auto client = co_await mx::timeout(
+        5s, net::connect(net::Endpoint{net::Ipv4Endpoint::loopback(listener.local_port())}));
+    if (!client) co_return mx::fail(client.error());
+    co_return std::move(*client);
+}
+
+static mx::task<mx::expected<std::size_t, mx::error_code>> read_once(
+    net::TcpStream& stream, void* buffer, std::size_t size) {
+    co_return co_await stream.read(buffer, size);
+}
+
+static mx::task<mx::status<mx::error_code>> join_readable_peer(
+    mx::JoinHandle<mx::status<mx::error_code>> handle) {
+    co_return co_await std::move(handle);
+}
+
+static mx::task<mx::expected<bool, mx::error_code>> tcp_readable_probe() {
+    // a) readable() must suspend while no data is available, complete with 0
+    //    once data arrives, and leave the payload untouched for read_exactly.
+    {
+        auto bound = net::TcpListener::bind(net::Ipv4Endpoint::loopback(0));
+        REQUIRE(bound.has_value());
+        auto listener = std::move(*bound);
+        auto client = co_await readable_client_pair(listener);
+        REQUIRE(client.has_value());
+        auto accepted = co_await mx::timeout(5s, listener.accept());
+        REQUIRE(accepted.has_value());
+
+        // No writer exists yet and the parent still owns `accepted`, so the
+        // socket is guaranteed to be empty during this early timeout check.
+        auto early = co_await mx::timeout(50ms, client->readable());
+        REQUIRE(!early.has_value());
+        REQUIRE(early.error() == std::errc::timed_out);
+
+        constexpr std::string_view payload = "readiness-payload";
+        auto writer_admission =
+            mx::spawn(readable_peer_script(std::move(*accepted), payload, 20ms, 0ms));
+        if (!writer_admission) co_return mx::fail(writer_admission.error());
+        auto writer = std::move(*writer_admission);
+
+        auto ready = co_await mx::timeout(5s, client->readable());
+        REQUIRE(ready.has_value());
+        REQUIRE(*ready == 0);
+
+        std::array<char, 32> buffer{};
+        auto read = co_await mx::timeout(5s, client->read_exactly(buffer.data(), payload.size()));
+        REQUIRE(read.has_value());
+        REQUIRE(*read == payload.size());
+        REQUIRE((std::string_view{buffer.data(), payload.size()} == payload));
+
+        auto joined = co_await mx::timeout(5s, join_readable_peer(std::move(writer)));
+        REQUIRE(joined.has_value());
+    }
+
+    // b) Partial read clears the readiness latch while unread bytes remain
+    //    buffered; readable() must still finish via muxio::timeout with 0 and
+    //    the remaining bytes must arrive intact while `accepted` stays open.
+    {
+        auto bound = net::TcpListener::bind(net::Ipv4Endpoint::loopback(0));
+        REQUIRE(bound.has_value());
+        auto listener = std::move(*bound);
+        auto client = co_await readable_client_pair(listener);
+        REQUIRE(client.has_value());
+        auto accepted = co_await mx::timeout(5s, listener.accept());
+        REQUIRE(accepted.has_value());
+
+        constexpr std::string_view payload = "0123456789";
+        auto sent = co_await mx::timeout(5s, accepted->write_all(payload));
+        REQUIRE(sent.has_value());
+        REQUIRE(*sent == payload.size());
+
+        auto ready = co_await mx::timeout(5s, client->readable());
+        REQUIRE(ready.has_value());
+        REQUIRE(*ready == 0);
+
+        std::array<char, 32> buffer{};
+        auto partial = co_await mx::timeout(5s, read_once(*client, buffer.data(), 3));
+        REQUIRE(partial.has_value());
+        REQUIRE(*partial >= 1 && *partial <= 3);
+        REQUIRE(std::string_view(buffer.data(), *partial) == payload.substr(0, *partial));
+
+        auto residual = co_await mx::timeout(5s, client->readable());
+        REQUIRE(residual.has_value());
+        REQUIRE(*residual == 0);
+
+        const std::string_view remainder = payload.substr(*partial);
+        auto rest = co_await mx::timeout(5s, client->read_exactly(buffer.data(), remainder.size()));
+        REQUIRE(rest.has_value());
+        REQUIRE(*rest == remainder.size());
+        REQUIRE((std::string_view{buffer.data(), remainder.size()} == remainder));
+    }
+
+    // c) EOF/hangup completes readable() and subsequent reads still see EOF (0).
+    {
+        auto bound = net::TcpListener::bind(net::Ipv4Endpoint::loopback(0));
+        REQUIRE(bound.has_value());
+        auto listener = std::move(*bound);
+        auto client = co_await readable_client_pair(listener);
+        REQUIRE(client.has_value());
+        auto accepted = co_await mx::timeout(5s, listener.accept());
+        REQUIRE(accepted.has_value());
+
+        auto writer_admission =
+            mx::spawn(readable_peer_script(std::move(*accepted), {}, 50ms, 0ms));
+        if (!writer_admission) co_return mx::fail(writer_admission.error());
+        auto writer = std::move(*writer_admission);
+
+        auto eof_ready = co_await mx::timeout(5s, client->readable());
+        REQUIRE(eof_ready.has_value());
+        REQUIRE(*eof_ready == 0);
+
+        char byte = 0;
+        auto eof = co_await mx::timeout(5s, read_once(*client, &byte, 1));
+        REQUIRE(eof.has_value());
+        REQUIRE(*eof == 0);
+
+        auto repeated_eof_ready = co_await mx::timeout(5s, client->readable());
+        REQUIRE(repeated_eof_ready.has_value());
+        REQUIRE(*repeated_eof_ready == 0);
+
+        auto joined = co_await mx::timeout(5s, join_readable_peer(std::move(writer)));
+        REQUIRE(joined.has_value());
+    }
+    co_return true;
+}
+
 int main() {
     const Probe probes[] = {
         &endpoint_probe,
@@ -544,6 +691,7 @@ int main() {
         &socket_options_probe,
         &reuse_port_probe,
         &vectored_probe,
+        &tcp_readable_probe,
     };
     for (const Probe probe : probes) {
         mx::LocalRuntime local;

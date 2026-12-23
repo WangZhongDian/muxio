@@ -319,7 +319,9 @@ auto select_branch(F factory) -> task<select_stored_t<F>> {
     using awaitable_type = std::remove_cvref_t<std::invoke_result_t<F&>>;
     using result_type = select_await_result_t<F>;
     // Guaranteed copy elision constructs an immovable awaiter directly in the
-    // branch frame. The factory itself is a movable closure.
+    // branch frame. `factory` also lives in this frame, so a coroutine-lambda
+    // factory whose operator() coroutine borrows `this` (its closure captures)
+    // keeps the closure alive across every suspension until the await ends.
     awaitable_type awaiter = factory();
     if constexpr (std::is_void_v<result_type>) {
         co_await std::move(awaiter);
@@ -342,19 +344,6 @@ template <TaskValue T>
     h.promise().bind(t_runtime, true);
     h.promise().schedule();
     return JoinHandle<T>{h};
-}
-
-template <SelectBranch F>
-auto make_select_branch(F factory) -> task<select_stored_t<F>> {
-    using awaitable_type = std::remove_cvref_t<std::invoke_result_t<F&>>;
-    if constexpr (IsTask<awaitable_type>::value &&
-                  !std::is_void_v<select_await_result_t<F>>) {
-        // A task is already an owning coroutine; spawn it directly instead of
-        // adding a wrapper frame.
-        return factory();
-    } else {
-        return select_branch(std::move(factory));
-    }
 }
 
 } // namespace detail
@@ -510,8 +499,13 @@ template <SelectBranch... Fs>
     using variant_type = std::variant<detail::select_stored_t<Fs>...>;
     using barrier_type = detail::RaceBarrier<sizeof...(Fs)>;
 
+    // Every branch runs inside select_branch: a task-returning coroutine lambda
+    // stores only a pointer to its closure, and C++ has no standard trait that
+    // distinguishes such a factory from an eager function returning task<T>.
+    // Spawning factory() directly here would leave that closure dangling once
+    // this frame's factory parameters go away.
     std::tuple<task<detail::select_stored_t<Fs>>...> pending{
-        detail::make_select_branch(std::move(factories))...};
+        detail::select_branch(std::move(factories))...};
     std::apply([](const auto&... child) {
         if (!(child.valid() && ...)) detail::fatal("select requires valid branch tasks");
     }, pending);

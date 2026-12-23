@@ -91,7 +91,7 @@ if (raced.index() == 1) {
 }
 ```
 
-工厂表达式和被引用的局部变量必须活过整个 `co_await`；直接 `co_await muxio::select(...)` 天然满足。工厂返回 `task<T>` 时会被直接 spawn，不再多包一层帧。
+工厂及其引用的对象必须活过整个 `co_await`。协程 lambda（函数体中含 `co_await` 的 lambda）返回的 task 只保存闭包指针，不会复制捕获值；将它直接作为工厂传给 `select` 时，分支帧会保活闭包，但引用捕获的外部对象仍须活到等待结束。不要先调用协程 lambda 生成 task，再让 task 超过闭包寿命；存储或传给 `when_all` 时，优先用按值接收状态的具名协程函数。
 
 ### JoinSet
 
