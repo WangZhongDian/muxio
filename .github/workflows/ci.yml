@@ -214,7 +214,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, label: arm64 }
+          - { runner: macos-latest, label: arm64 }
           - { runner: macos-15-intel, label: intel }
     env:
       ASAN_OPTIONS: halt_on_error=1:abort_on_error=1
@@ -280,11 +280,13 @@ jobs:
           xmake run muxio_bench_chain
 
   # FreeBSD native kqueue in a KVM-accelerated x86_64 VM on Ubuntu.
-  # Built with base Clang + libc++ and ports xmake-io (installs /usr/local/bin/xmake).
+  # Built with base Clang + libc++; xmake is installed from its official release tag.
   freebsd-kqueue:
     name: FreeBSD kqueue (VM)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      XMAKE_VERSION: '3.1.3'
     steps:
       - uses: actions/checkout@v5
 
@@ -295,21 +297,23 @@ jobs:
           mem: '10240'
           copyback: false
           cache-after-prepare: true
-          envs: 'ASAN_OPTIONS UBSAN_OPTIONS'
+          envs: 'XMAKE_VERSION ASAN_OPTIONS UBSAN_OPTIONS'
           prepare: |
-            pkg install -y xmake-io
+            pkg install -y bash git curl gmake readline
+            export PREFIX=/usr/local
+            export XMAKE_ROOT=y
+            curl -fsSL https://xmake.io/shget.text | bash -s "v${XMAKE_VERSION}"
+            export PATH="/usr/local/bin:$PATH"
             xmake --version
             c++ --version
           run: |
+            export PATH="/usr/local/bin:$PATH"
+            export XMAKE_ROOT=y
             export ASAN_OPTIONS="halt_on_error=1:abort_on_error=1"
             export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
             xmake f -c -m release -y
             xmake build -a -j 3 -y
-            # Ports xmake (3.0.x) predates --output-on-failure; fall back to -v on failure.
-            if ! xmake test -j 1 -y; then
-              xmake test -j 1 -v -y
-              exit 1
-            fi
+            xmake test -j 1 --output-on-failure -y
 
   # Single required-status aggregation target for branch protection rulesets.
   ci-ok:

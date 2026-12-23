@@ -95,6 +95,8 @@ public:
                 sqe.fd = static_cast<__u32>(fd_);
                 sqe.addr = reinterpret_cast<std::uint64_t>(buffer_);
                 sqe.len = static_cast<std::uint32_t>(size_);
+                // offset_ == ~0ULL sets sqe.off = -1 (current file position);
+                // on an O_APPEND descriptor the kernel appends atomically.
                 sqe.off = offset_;
                 break;
             case Kind::sync:

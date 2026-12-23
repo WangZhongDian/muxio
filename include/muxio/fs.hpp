@@ -34,6 +34,13 @@ namespace muxio::fs {
 using OpenOptions = pal::FileOptions;
 using Metadata = pal::FileMetadata;
 
+namespace detail {
+/// Offset sentinel selecting an atomic append-to-EOF write on every backend:
+/// POSIX `write(2)` on an O_APPEND descriptor, io_uring `off = -1` on an
+/// O_APPEND file, and Windows OVERLAPPED Offset = 0xFFFFFFFF (end of file).
+inline constexpr std::uint64_t append_offset = ~std::uint64_t{0};
+} // namespace detail
+
 /// Owning asynchronous regular-file handle. Operations are ordered by the
 /// reading coroutine; one File should not be driven from two tasks at once.
 class File {
@@ -46,7 +53,8 @@ public:
     File& operator=(const File&) = delete;
     ~File() = default;
 
-    File(std::shared_ptr<pal::FileState> state) noexcept : state_(std::move(state)) {}
+    File(std::shared_ptr<pal::FileState> state, bool append = false) noexcept
+        : state_(std::move(state)), append_(append) {}
 
     [[nodiscard]] bool valid() const noexcept {
         return state_ != nullptr && state_->native() != pal::invalid_file;
@@ -104,8 +112,9 @@ public:
 
     [[nodiscard]] auto write(std::span<const std::byte> buffer)
         -> task<expected<std::size_t, error_code>> {
-        auto result = co_await write_at(buffer, offset_);
-        if (result && *result != 0) {
+        const std::uint64_t position = append_ ? detail::append_offset : offset_;
+        auto result = co_await write_at(buffer, position);
+        if (result && *result != 0 && !append_) {
             offset_ += *result;
         }
         co_return result;
@@ -116,6 +125,9 @@ public:
         const auto check = validate();
         if (!check) {
             co_return fail(check.error());
+        }
+        if (append_) {
+            offset = detail::append_offset;
         }
 #if defined(MUXIO_FS_NATIVE_URING)
         co_return co_await io::detail::uring_file_write(native_handle(), offset,
@@ -191,6 +203,7 @@ private:
 
     std::shared_ptr<pal::FileState> state_{};
     std::uint64_t offset_ = 0;
+    bool append_ = false;
 };
 
 [[nodiscard]] inline auto open(std::string path, OpenOptions options = {})
@@ -201,7 +214,7 @@ private:
     if (!opened) {
         co_return fail(opened.error());
     }
-    co_return File{std::make_shared<pal::FileState>(*opened)};
+    co_return File{std::make_shared<pal::FileState>(*opened), options.append};
 #else
     // Windows has no overlapped open and readiness backends have no native
     // file completion, so opening stays on the blocking pool. The worker wraps
@@ -220,7 +233,7 @@ private:
     if (!opened) {
         co_return fail(opened.error());
     }
-    co_return File{std::move(*opened)};
+    co_return File{std::move(*opened), options.append};
 #endif
 }
 

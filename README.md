@@ -947,7 +947,7 @@ Verification status is explicit rather than implied by portability claims:
     plus a moving `ubuntu-latest` epoll toolchain check.
   - Linux ThreadSanitizer (`sync_concurrency_tsan_test` under `setarch -R`) and
     `libkqueue` kqueue driver contract checks.
-  - macOS kqueue on `macos-15` (Apple Silicon arm64) and `macos-15-intel` (x86_64).
+  - macOS kqueue on `macos-latest` (Apple Silicon arm64) and `macos-15-intel` (x86_64).
   - Windows IOCP with MSVC 2022 on `windows-2022` (release and debug). Windows
     `*_sanitize_test` targets do not enable ASan/UBSan.
   - FreeBSD kqueue on FreeBSD 15 x86_64 in a KVM-backed VM (Clang + libc++),

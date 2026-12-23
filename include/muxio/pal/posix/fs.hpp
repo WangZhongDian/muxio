@@ -97,7 +97,12 @@ namespace detail {
     }
     ssize_t result;
     do {
-        result = ::pwrite(file, buffer, size, static_cast<off_t>(offset));
+        // `~0` selects append-to-EOF: pwrite(2) is not allowed on O_APPEND
+        // descriptors on Darwin/BSD (returns EINVAL), whereas write(2) honors
+        // O_APPEND atomically.
+        result = offset == ~std::uint64_t{0}
+                     ? ::write(file, buffer, size)
+                     : ::pwrite(file, buffer, size, static_cast<off_t>(offset));
     } while (result < 0 && errno == EINTR);
     if (result < 0) {
         return fail(detail::file_error());

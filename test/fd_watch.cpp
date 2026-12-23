@@ -359,7 +359,7 @@ mx::task<bool> pipe_directions() {
     REQUIRE(broken && has(*broken, ReadyEvents::error) && !has(*broken, ReadyEvents::readable));
     writer.reset();
     REQUIRE(::fcntl(pair.fd[1], F_GETFD, 0) == pair.descriptor_flags[1]);
-    REQUIRE(::fcntl(pair.fd[1], F_GETFL, 0) == pair.status_flags[1]);
+    REQUIRE(handle_test::get_status_flags(pair.fd[1]) == pair.status_flags[1]);
 #endif
     co_return true;
 }
@@ -903,9 +903,9 @@ mx::task<bool> alias_registration() {
         }
         watch.reset();
         REQUIRE(::fcntl(raw, F_GETFD, 0) == pair.descriptor_flags[0]);
-        REQUIRE(::fcntl(raw, F_GETFL, 0) == pair.status_flags[0]);
+        REQUIRE(handle_test::get_status_flags(raw) == pair.status_flags[0]);
         REQUIRE(::fcntl(pair.fd[1], F_GETFD, 0) == pair.descriptor_flags[1]);
-        REQUIRE(::fcntl(pair.fd[1], F_GETFL, 0) == pair.status_flags[1]);
+        REQUIRE(handle_test::get_status_flags(pair.fd[1]) == pair.status_flags[1]);
     }
 #else
     // Completion requests have no persistent descriptor registration to steal.

@@ -76,6 +76,21 @@ inline bool shutdown(Handle h) noexcept {
 #endif
 }
 
+#if !defined(_WIN32)
+inline int get_status_flags(int fd) noexcept {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+#if defined(__APPLE__)
+    // XNU sets kernel-internal FWASWRITTEN (0x00010000) on the shared fileglob
+    // in fp_writev (bsd/kern/sys_generic.c) after any non-empty write(2), and
+    // F_GETFL returns OFLAGS(fg_flag) = fg_flag - 1, leaking that internal bit
+    // to userspace. It is not an fcntl(F_SETFL) status flag; preserve all real
+    // status flags (O_NONBLOCK, O_APPEND, O_ACCMODE, ...) in the comparison.
+    if (flags >= 0) return flags & ~0x00010000;
+#endif
+    return flags;
+}
+#endif
+
 struct Pair {
     Handle fd[2] = {mx::pal::invalid_handle, mx::pal::invalid_handle};
 #if defined(_WIN32)
@@ -108,7 +123,8 @@ struct Pair {
             if (flags < 0 || descriptor < 0 ||
                 ::fcntl(fd[i], F_SETFD, descriptor | FD_CLOEXEC) < 0 ||
                 (nonblocking && ::fcntl(fd[i], F_SETFL, flags | O_NONBLOCK) < 0)) return false;
-            status_flags[i] = ::fcntl(fd[i], F_GETFL, 0);
+            status_flags[i] = get_status_flags(fd[i]);
+            if (status_flags[i] < 0) return false;
             descriptor_flags[i] = ::fcntl(fd[i], F_GETFD, 0);
         }
 #endif
@@ -155,7 +171,7 @@ struct Pair {
                 flags != descriptor_flags[i]) return false;
 #else
             if (fd[i] < 0 || ::fcntl(fd[i], F_GETFD, 0) != descriptor_flags[i] ||
-                ::fcntl(fd[i], F_GETFL, 0) != status_flags[i]) return false;
+                get_status_flags(fd[i]) != status_flags[i]) return false;
 #endif
         }
         // Windows has no F_GETFL equivalent; this deliberately does not claim

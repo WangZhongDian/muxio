@@ -6,6 +6,7 @@
 #include <mutex>
 #include <memory>
 #include <thread>
+#include <utility>
 
 #include <muxio/core/clock.hpp>
 #include <muxio/core/error.hpp>
@@ -81,11 +82,23 @@ public:
         if (t_event_consumer == this) {
             return driver_.add(registration, fd);
         }
-        registration->fd = fd;
-        registration->remove_command_ = false;
-        registration->command_done_.store(false, std::memory_order_relaxed);
-        registration->set_error({});
-        io_commands_.push(registration);
+        // Serialize producers per node: a single intrusive MPSC link cannot be
+        // enqueued twice while an earlier command still owns it. Never hold the
+        // node lock while calling set_error (which locks the same node).
+        for (;;) {
+            registration->lock();
+            if (registration->command_done_.load(std::memory_order_relaxed)) {
+                registration->fd = fd;
+                registration->remove_command_ = false;
+                registration->submit_error = {};
+                registration->command_done_.store(false, std::memory_order_release);
+                io_commands_.push(registration);
+                registration->unlock();
+                break;
+            }
+            registration->unlock();
+            wait(*registration);
+        }
         notify();
         // Local historically publishes setup/errors synchronously. Retain that
         // contract while acquiring real per-loop consumer ownership.
@@ -107,20 +120,29 @@ public:
             driver_.remove(registration);
             return;
         }
-        // Publish intent before waking a Local consumer. It must not reenter
-        // an unbounded kernel wait while a foreign remover waits for ownership.
-        local_requests_.fetch_add(1, std::memory_order_acq_rel);
+        // Drain any previously queued add, then enqueue one idempotent remove.
+        // The node lock prevents two concurrent removers from pushing the same
+        // intrusive node twice; a second remover observes registered == false
+        // once the first remove retires and returns without re-enqueuing.
+        for (;;) {
+            wait(*registration);
+            registration->lock();
+            if (!registration->command_done_.load(std::memory_order_relaxed)) {
+                registration->unlock();
+                continue;
+            }
+            if (!registration->registered.load(std::memory_order_acquire)) {
+                registration->unlock();
+                return;
+            }
+            registration->remove_command_ = true;
+            registration->command_done_.store(false, std::memory_order_release);
+            io_commands_.push(registration);
+            registration->unlock();
+            break;
+        }
         notify();
-        // Descriptor teardown is the only blocking registration operation. It
-        // waits for a queued add so the reactor cannot reference the node after
-        // the socket state is released.
         wait(*registration);
-        registration->remove_command_ = true;
-        registration->command_done_.store(false, std::memory_order_relaxed);
-        io_commands_.push(registration);
-        notify();
-        wait(*registration);
-        local_requests_.fetch_sub(1, std::memory_order_release);
 #else
         driver_.remove(registration);
 #endif
@@ -149,10 +171,15 @@ public:
         }
         auto started = thread_.start([](void* context) noexcept {
             auto* self = static_cast<EventLoop*>(context);
+            // Only the background reactor thread itself is an inline driver
+            // consumer on a background loop. Worker poll_inline() scopes must
+            // never touch driver_ or bypass io_commands_ concurrently with it.
+            auto* previous_consumer = std::exchange(t_event_consumer, self);
             ConsumerScope scope{*self};
             while (!self->stopping_.load(std::memory_order_acquire)) {
                 (void)self->poll();
             }
+            t_event_consumer = previous_consumer;
         }, this);
         return started;
     }
@@ -295,13 +322,19 @@ private:
     public:
         explicit ConsumerScope(EventLoop& loop, bool try_only = false) noexcept
             : previous_(t_event_consumer) {
-            if (!loop.background_ && previous_ != &loop) {
-                lock_ = std::unique_lock<std::mutex>{loop.consumer_mutex_, std::defer_lock};
-                if (try_only) (void)lock_.try_lock();
-                else lock_.lock();
-                active_ = lock_.owns_lock();
+            if (!loop.background_) {
+                if (previous_ != &loop) {
+                    lock_ = std::unique_lock<std::mutex>{loop.consumer_mutex_, std::defer_lock};
+                    if (try_only) (void)lock_.try_lock();
+                    else lock_.lock();
+                    active_ = lock_.owns_lock();
+                }
+                if (active_) t_event_consumer = &loop;
+            } else {
+                // Background loops have exactly one kernel consumer: the reactor
+                // thread (which sets t_event_consumer itself in start()).
+                active_ = true;
             }
-            if (active_) t_event_consumer = &loop;
         }
         ~ConsumerScope() { if (active_) t_event_consumer = previous_; }
         [[nodiscard]] bool active() const noexcept { return active_; }
@@ -371,13 +404,19 @@ private:
             if (registration == nullptr) {
                 break;
             }
-            if (registration->remove_command_) {
+            bool is_remove = false;
+            int command_fd = -1;
+            registration->lock();
+            is_remove = registration->remove_command_;
+            command_fd = registration->fd;
+            registration->unlock();
+            if (is_remove) {
                 driver_.remove(registration);
                 // Commands are consumed only outside driver_.wait(): that call
                 // synchronously retires every registration in its event batch.
                 // Removal can therefore acknowledge reclamation immediately,
                 // without allocating storage or waiting for another poll.
-            } else if (auto result = driver_.add(registration, registration->fd); !result) {
+            } else if (auto result = driver_.add(registration, command_fd); !result) {
                 registration->set_error(result.error());
                 registration->notify_error();
             }

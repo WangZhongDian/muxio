@@ -167,6 +167,7 @@ namespace detail {
         return std::size_t{0};
     }
     OVERLAPPED overlapped{};
+    // offset == ~0ULL sets both fields to 0xFFFFFFFF (append to end of file).
     overlapped.Offset = static_cast<DWORD>(offset);
     overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
     DWORD transferred = 0;

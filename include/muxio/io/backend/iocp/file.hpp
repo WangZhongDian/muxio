@@ -95,6 +95,8 @@ public:
             return false;
         }
         std::memset(&request_.overlapped, 0, sizeof(request_.overlapped));
+        // offset_ == ~0ULL sets both Offset and OffsetHigh to 0xFFFFFFFF,
+        // WriteFile's documented end-of-file position for appending.
         request_.overlapped.Offset = static_cast<DWORD>(offset_);
         request_.overlapped.OffsetHigh = static_cast<DWORD>(offset_ >> 32);
         request_.socket = INVALID_SOCKET;

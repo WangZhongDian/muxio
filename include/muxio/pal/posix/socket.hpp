@@ -348,7 +348,20 @@ inline void close_socket(NativeSocket fd) noexcept {
 /// `how` is SHUT_RD, SHUT_WR or SHUT_RDWR.
 [[nodiscard]] inline auto shutdown_socket(NativeSocket fd, int how) noexcept
     -> status<error_code> {
-    return ::shutdown(fd, how) == 0 ? status<error_code>{} : fail(last_error());
+    if (::shutdown(fd, how) == 0) {
+        return {};
+    }
+    const error_code error = last_error();
+    // POSIX specifies ENOTCONN for shutdown(2) on an unconnected socket, and
+    // Darwin/FreeBSD also return it after a peer close/disconnect or when the
+    // target half is already shut down (unlike Linux's AF_UNIX shutdown).
+    // Treat ENOTCONN as an idempotent half-close: the desired shutdown state
+    // is already in effect. shutdown(2) itself already rejected bad fds
+    // (EBADF) and non-sockets (ENOTSOCK) before reaching ENOTCONN.
+    if (error == std::errc::not_connected) {
+        return {};
+    }
+    return fail(error);
 }
 
 /// True means connected; false means the connection is in progress.

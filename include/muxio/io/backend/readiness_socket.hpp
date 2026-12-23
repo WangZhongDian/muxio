@@ -57,6 +57,15 @@ public:
             !registration.command_done_.load(std::memory_order_acquire)) {
             return {};
         }
+        if (!registration.command_done_.load(std::memory_order_acquire)) {
+            // A previous command still owns this intrusive node on the loop's
+            // command queue. Drain it before issuing a fresh add; otherwise
+            // callers could observe unacked state and race close()'s removal.
+            loop.wait_io_setup(registration);
+            if (registration.registered.load(std::memory_order_acquire)) {
+                return {};
+            }
+        }
         auto added = loop.register_io(&registration, native);
         if (!added) {
             return added;
@@ -76,7 +85,9 @@ public:
              !registration.command_done_.load(std::memory_order_acquire))) {
             // Also retires a still-pending add command: the registration node
             // lives inside this state and must not be freed while queued. A
-            // detached loop (Runtime destroyed first) leaves both flags clear.
+            // detached loop (Runtime destroyed first, whose stop() cleared both
+            // flags in detach_all after joining the reactor) is skipped so a
+            // late-closing socket never touches a destroyed EventLoop.
             events_->remove_io(&registration);
         }
         fd.store(pal::invalid_socket, std::memory_order_release);

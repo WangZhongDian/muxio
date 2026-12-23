@@ -26,6 +26,19 @@ probe_watch(pal::NativeHandle native, unsigned mask) noexcept {
     if ((mask & 1) && (events & (POLLIN | POLLPRI))) result |= 1;
     if ((mask & 2) && (events & POLLOUT)) result |= 2;
     if (events & POLLERR) result |= 4;
+#if defined(__APPLE__)
+    // Darwin's poll(2) is a kqueue wrapper (bsd/kern/sys_generic.c
+    // poll_callback): EVFILT_WRITE EOF sets POLLHUP and suppresses POLLOUT,
+    // whereas Linux reports POLLOUT|POLLERR on a broken pipe. Map a write-side
+    // hangup that is neither readable nor writable to the error hint so a
+    // write watch wakes to attempt write(2) and observe EPIPE, without ever
+    // claiming the broken pipe is writable. Half-closed peers that only shut
+    // down their send side still report POLLOUT and are not marked error.
+    if ((mask & 2) && (events & POLLHUP) &&
+        !(events & (POLLIN | POLLOUT | POLLPRI))) {
+        result |= 4;
+    }
+#endif
     if (events & POLLHUP) result |= 8;
 #if defined(POLLRDHUP)
     if (events & POLLRDHUP) result |= 8;

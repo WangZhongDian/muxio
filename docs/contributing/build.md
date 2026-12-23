@@ -165,9 +165,9 @@ location / {
 | `linux-latest-toolchain` | `ubuntu-latest` | 跟踪最新 Ubuntu 工具链的 `epoll` release 全量测试 |
 | `linux-tsan` | `ubuntu-24.04` | `sync_concurrency_tsan_test`，`setarch -R` 关闭 ASLR 后运行 |
 | `linux-kqueue-emulation` | `ubuntu-24.04` | `libkqueue` 下的 kqueue 驱动契约测试 |
-| `macos-kqueue` | `macos-15`（arm64）与 `macos-15-intel`（x86_64） | kqueue 全量测试（含原生 `kqueue_driver_test`、ASan/UBSan）与基准冒烟 |
+| `macos-kqueue` | `macos-latest`（arm64）与 `macos-15-intel`（x86_64） | kqueue 全量测试（含原生 `kqueue_driver_test`、ASan/UBSan）与基准冒烟 |
 | `windows-msvc` | `windows-2022`（MSVC 2022） | IOCP release 与 debug 全量测试与基准冒烟（不启用 ASan） |
-| `freebsd-kqueue` | FreeBSD 15 x86_64 VM（`vmactions/freebsd-vm`） | 基础 Clang + libc++、`xmake-io`，全量测试（含 `kqueue_driver_test` 与 ASan/UBSan） |
+| `freebsd-kqueue` | FreeBSD 15 x86_64 VM（`vmactions/freebsd-vm`） | 基础 Clang + libc++、官方脚本安装固定版本 xmake，全量测试（含 `kqueue_driver_test` 与 ASan/UBSan） |
 | `ci-ok` | `ubuntu-24.04` | 聚合检查以上全部任务，适合设为分支保护的必需状态检查 |
 
 分支保护建议：在 GitHub 仓库 **Settings → Rules → Rulesets** 中为 `main` 添加规则，开启 *Require a pull request before merging* 与 *Require status checks to pass*，状态检查填 `CI summary`（以及需要严格保护时的 `Docs / build`）。

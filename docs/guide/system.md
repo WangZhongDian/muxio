@@ -55,7 +55,7 @@ if (!n) co_return muxio::fail(n.error());
 | --- | --- |
 | `read(span<byte>)` | 顺序读，返回本次字节数，0 为 EOF |
 | `write(span<const byte>)` | 顺序写，返回本次字节数 |
-| `read_at(span, offset)` / `write_at(span, offset)` | 显式偏移，不改变顺序位置 |
+| `read_at(span, offset)` / `write_at(span, offset)` | 显式偏移，不改变顺序位置（`append` 打开时写入始终追加到文件末尾） |
 | `sync()` | fsync / FlushFileBuffers |
 | `metadata()` | 查询大小与类型 |
 | `close()` | 提前释放句柄 |

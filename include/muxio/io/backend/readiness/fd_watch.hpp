@@ -23,6 +23,8 @@ public:
     [[nodiscard]] status<error_code> begin_poll(EventLoop&) noexcept { return {}; }
     void close() noexcept { registration_.notify_closed(); }
     void retire(EventLoop& events) noexcept {
+        // Always go through the loop's idempotent remove fence: reading
+        // registered/command_done_ here races an in-flight reactor add/remove.
         if (registration_.registered.load(std::memory_order_acquire) ||
             !registration_.command_done_.load(std::memory_order_acquire))
             events.remove_io(&registration_);
