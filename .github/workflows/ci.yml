@@ -305,7 +305,9 @@ jobs:
             chmod +x /tmp/xmake-get.sh
             prefix=/usr/local XMAKE_ROOT=y bash /tmp/xmake-get.sh "v${XMAKE_VERSION}"
             test -x /usr/local/bin/xmake
-            /usr/local/bin/xmake --version
+            export PATH="/usr/local/bin:$PATH"
+            export XMAKE_ROOT=y
+            xmake --version
             c++ --version
           run: |
             export PATH="/usr/local/bin:$PATH"
