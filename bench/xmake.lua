@@ -11,6 +11,7 @@ local benches = {
 for _, item in ipairs(benches) do
     target(item[1])
         set_kind("binary")
+        set_default(false)
         add_files(item[2])
         add_deps("libmuxio")
         set_optimize("fastest")
@@ -23,6 +24,7 @@ end
 if is_plat("linux") then
     target("muxio_bench_io")
         set_kind("binary")
+        set_default(false)
         add_files("bench_io.cpp")
         add_deps("libmuxio")
         set_optimize("fastest")
@@ -30,6 +32,7 @@ if is_plat("linux") then
 
     target("muxio_bench_tcp_stress")
         set_kind("binary")
+        set_default(false)
         add_files("bench_tcp_stress.cpp")
         add_deps("libmuxio")
         set_optimize("fastest")

@@ -14,7 +14,7 @@ Muxio 是一个刻意保持小依赖面的 C++23 异步运行时。贡献的第�
 
 ## 开发流程
 
-1. 在 Gitea 上开 issue，描述动机、行为变化和可复现步骤。
+1. 在 [GitHub Issues](https://github.com/WangZhongDian/muxio/issues) 开 issue，描述动机、行为变化和可复现步骤。安全问题请按 [SECURITY.md](https://github.com/WangZhongDian/muxio/blob/main/SECURITY.md) 私下报告。
 2. 从 `main` 切分支；保持提交聚焦，一个提交解决一件事。
 3. 本地跑通：
 

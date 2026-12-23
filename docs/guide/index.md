@@ -53,7 +53,7 @@ xmake build example_task_basics
 xmake run example_task_basics
 ```
 
-完整索引见 [`examples/README.md`](https://gitea.youmetme.wang/youmetme/Muxio/src/branch/main/examples/README.md)。文档中的代码尽量与示例保持一致；两者冲突时，以头文件和测试为准。
+完整索引见 [`examples/README.md`](https://github.com/WangZhongDian/muxio/blob/main/examples/README.md)。文档中的代码尽量与示例保持一致；两者冲突时，以头文件和测试为准。
 
 ## 版本与兼容性
 

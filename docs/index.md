@@ -17,7 +17,7 @@ hero:
       link: /contributing/
     - theme: alt
       text: 浏览示例
-      link: https://gitea.youmetme.wang/youmetme/Muxio/src/branch/main/examples
+      link: https://github.com/WangZhongDian/muxio/tree/main/examples
 
 features:
   - icon: ⚡

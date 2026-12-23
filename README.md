@@ -1,16 +1,22 @@
 # Muxio
 
+[![CI](https://github.com/WangZhongDian/muxio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/WangZhongDian/muxio/actions/workflows/ci.yml)
+[![Docs](https://github.com/WangZhongDian/muxio/actions/workflows/docs.yml/badge.svg?branch=main)](https://wangzhongdian.github.io/muxio/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Dependency-free, header-only C++23 asynchronous runtime built on stackless
 coroutines. Intrusive scheduling keeps task wakeups allocation-free.
 
 ## Documentation
+
+Online documentation: <https://wangzhongdian.github.io/muxio/>.
 
 The documentation site lives in [`docs/`](docs/) and is built with VitePress:
 
 ```sh
 pnpm install
 pnpm docs:dev      # local preview
-pnpm docs:build    # static output in docs/.vitepress/dist
+pnpm docs:build    # static output in docs/.vitepress/dist (base '/')
 ```
 
 - [User guide](docs/guide/index.md) — installation, runtime model, tasks,
@@ -928,19 +934,28 @@ Verification status is explicit rather than implied by portability claims:
   and io_uring cases are excluded). `muxio_bench_memory` also completes its
   100,000-coroutine scaling run on Windows with zero measured leaks.
 - `MUXIO_REQUIRE_URING=1 xmake run io_uring_test` makes a missing/unusable
-  io_uring turn a `SKIP` into a failure; CI uses it on a dedicated runner.
+  io_uring turn a `SKIP` into a failure; CI sets it on the `io_uring` jobs.
 - The kqueue driver is registered as a native test on macOS/BSD. On Linux the
   same harness runs against libkqueue (`test/kqueue_driver.cpp`); this verifies
   the driver contract but not the macOS socket filter behavior.
-- **macOS/kqueue is an accepted external blocker.** This development
-  environment has no macOS runner or remote macOS build host, so the
-  `macos-kqueue` CI job cannot be executed here. Close this gate by running
-  that job on a real Mac and appending its result to this list; until then
-  macOS is not advertised as equal to the verified Linux/Windows
-  configurations.
-- `xmake install -o <prefix>` installs the complete `include/muxio` header
-  tree and the MIT license; the CI smoke test compiles a standalone consumer
-  against the installed prefix without xmake.
+- GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and
+  every pull request:
+  - Linux `ubuntu-24.04` with GCC 13: `epoll` (release, and debug with
+    `--diagnostics=y`) and `io_uring` (release), ASan/UBSan variants,
+    install/consumer smoke test and benchmark smoke checks.
+  - Linux `ubuntu-24.04` with Clang 18 + `libc++` 18: both `epoll` and `io_uring`,
+    plus a moving `ubuntu-latest` epoll toolchain check.
+  - Linux ThreadSanitizer (`sync_concurrency_tsan_test` under `setarch -R`) and
+    `libkqueue` kqueue driver contract checks.
+  - macOS kqueue on `macos-15` (Apple Silicon arm64) and `macos-15-intel` (x86_64).
+  - Windows IOCP with MSVC 2022 on `windows-2022` (release and debug). Windows
+    `*_sanitize_test` targets do not enable ASan/UBSan.
+  - FreeBSD kqueue on FreeBSD 15 x86_64 in a KVM-backed VM (Clang + libc++),
+    with `xmake-io` from ports.
+- `xmake install -o <prefix>` installs only the complete `include/muxio` header
+  tree and the MIT license (benchmarks and tests are non-default targets); the
+  CI smoke test compiles a standalone consumer against the installed prefix
+  without xmake.
 
 ## License
 

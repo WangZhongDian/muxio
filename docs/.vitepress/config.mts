@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitepress'
 
-const repo = 'https://gitea.youmetme.wang/youmetme/Muxio'
+const repo = 'https://github.com/WangZhongDian/muxio'
+const base = process.env.MUXIO_DOCS_BASE || '/'
 
 /**
  * MiniSearch tokenizer that keeps CJK text searchable.
@@ -33,7 +34,7 @@ export default defineConfig({
   lastUpdated: true,
 
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}logo.svg` }],
     ['meta', { name: 'theme-color', content: '#4f7cff' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:title', content: 'Muxio — C++23 异步运行时' }],
@@ -46,9 +47,8 @@ export default defineConfig({
     ],
   ],
 
-  // 部署到子路径（例如 https://host/muxio/）时改成 '/muxio/'，
-  // 并把 head 里的 icon href 同步改成 '/muxio/logo.svg'。
-  // base: '/muxio/',
+  // 本地预览使用根路径 `/`；GitHub Pages 通过 `MUXIO_DOCS_BASE=/muxio/` 部署到子路径。
+  base,
 
   markdown: {
     lineNumbers: true,
@@ -120,8 +120,8 @@ export default defineConfig({
     socialLinks: [{ icon: 'github', link: repo }],
 
     editLink: {
-      pattern: `${repo}/src/branch/main/docs/:path`,
-      text: '在 Gitea 上编辑此页',
+      pattern: `${repo}/edit/main/docs/:path`,
+      text: '在 GitHub 上编辑此页',
     },
 
     outline: { level: [2, 3], label: '本页目录' },

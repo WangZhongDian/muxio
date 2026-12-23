@@ -7,7 +7,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <malloc.h>
+#if defined(_WIN32)
+#  include <malloc.h>
+#elif defined(__APPLE__)
+#  include <malloc/malloc.h>
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+#  include <malloc_np.h>
+#else
+#  include <malloc.h>
+#endif
 #include <new>
 #include <utility>
 #include <vector>
@@ -26,6 +34,8 @@ namespace {
 [[nodiscard]] std::size_t usable_size(void* ptr) noexcept {
 #if defined(_WIN32)
     return ptr != nullptr ? static_cast<std::size_t>(::_msize(ptr)) : 0;
+#elif defined(__APPLE__)
+    return ptr != nullptr ? static_cast<std::size_t>(::malloc_size(ptr)) : 0;
 #else
     return ptr != nullptr ? static_cast<std::size_t>(::malloc_usable_size(ptr)) : 0;
 #endif
@@ -77,7 +87,8 @@ void* tracked_alloc(std::size_t size, std::size_t alignment) noexcept {
     }
 
     const std::size_t usable = usable_size(ptr);
-    // ptmalloc2 chunk carries an 8-byte size/flags word ahead of user payload.
+    // Approximate allocator overhead ahead of user payload (glibc chunk size
+    // field, jemalloc/darwin size class rounding).
     const std::size_t raw = usable + sizeof(std::size_t);
 
     g_mem.alloc_calls.fetch_add(1, std::memory_order_relaxed);
