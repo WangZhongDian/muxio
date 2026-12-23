@@ -13,6 +13,16 @@
 #include <vector>
 
 #if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  if !defined(_WIN32_WINNT)
+#    define _WIN32_WINNT 0x0601
+#  endif
+#  include <winsock2.h>
 #  include <windows.h>
 #else
 #  include <fcntl.h>

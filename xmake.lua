@@ -64,8 +64,6 @@ target("libmuxio")
         add_defines("MUXIO_IO_BACKEND_URING=1", {public = true})
     end
     if is_plat("windows") then
-        add_defines("_WIN32_WINNT=0x0601", "NOMINMAX", "_CRT_SECURE_NO_WARNINGS",
-                    "_SILENCE_CXX23_UNIX_STREAMS_DEPRECATION_WARNING", {public = true})
         add_cxflags("/utf-8", {public = true})
         add_syslinks("ws2_32", "mswsock", {public = true})
     else

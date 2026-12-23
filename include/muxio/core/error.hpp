@@ -86,6 +86,31 @@ template <typename Result>
     }
 }
 
+// `std::errc::no_message_available` belongs to the obsolete POSIX STREAMS
+// family deprecated in C++23 by LWG-3869. Muxio keeps its numeric value as the
+// clean-EOF error code, so isolate the deprecation warning here instead of
+// defining _SILENCE_CXX23_UNIX_STREAMS_DEPRECATION_WARNING for consumers.
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+[[nodiscard]] inline auto no_message_available_ec() noexcept -> error_code {
+    return std::make_error_code(std::errc::no_message_available);
+}
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#elif defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#endif
+
 [[noreturn]] inline void fatal(
     const char* message,
     std::source_location location = std::source_location::current()) noexcept {

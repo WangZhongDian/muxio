@@ -81,7 +81,7 @@ public:
             }
             if (eof_) {
                 if (buffer_.empty()) {
-                    co_return result_type{fail(std::errc::no_message_available)};
+                    co_return result_type{fail(muxio::detail::no_message_available_ec())};
                 }
                 failure_ = std::make_error_code(std::errc::bad_message);
                 co_return result_type{fail(std::errc::bad_message)};
@@ -94,7 +94,7 @@ public:
             if (*filled == 0) {
                 eof_ = true;
                 if (buffer_.empty()) {
-                    co_return result_type{fail(std::errc::no_message_available)};
+                    co_return result_type{fail(muxio::detail::no_message_available_ec())};
                 }
                 failure_ = std::make_error_code(std::errc::bad_message);
                 co_return result_type{fail(std::errc::bad_message)};

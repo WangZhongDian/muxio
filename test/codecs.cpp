@@ -265,7 +265,7 @@ static mx::task<mx::expected<bool, mx::error_code>> eof_probe() {
     server_stream.reset();
     auto eof = co_await reader.next();
     REQUIRE(!eof);
-    REQUIRE(eof.error() == std::make_error_code(std::errc::no_message_available));
+    REQUIRE(eof.error() == mx::detail::no_message_available_ec());
     co_return true;
 }
 
@@ -364,7 +364,7 @@ static mx::task<mx::expected<bool, mx::error_code>> framing_edges_probe() {
         mx::io::Framed<MemoryStream, mx::io::LinesCodec> clean{MemoryStream{}};
         auto frame = co_await clean.next();
         REQUIRE(!frame);
-        REQUIRE(frame.error() == std::make_error_code(std::errc::no_message_available));
+        REQUIRE(frame.error() == mx::detail::no_message_available_ec());
     }
     {
         // EOF in the middle of a frame must be distinguishable from clean EOF.

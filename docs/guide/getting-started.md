@@ -37,7 +37,9 @@ target("app")
         -- 选择 io_uring 后端时再加：
         -- add_defines("MUXIO_IO_BACKEND_URING=1", {public = true})
     elseif is_plat("windows") then
-        add_defines("_WIN32_WINNT=0x0601", "NOMINMAX", {public = true})
+        -- NOMINMAX 防止 windows.h 的 min/max 宏污染；_WIN32_WINNT 由 Muxio
+        -- 头文件在未定义时自行兜底为 0x0601，使用更高版本 API 时可自行覆盖。
+        add_defines("NOMINMAX", {public = true})
         add_cxflags("/utf-8")
         add_syslinks("ws2_32", "mswsock")
     end
@@ -54,7 +56,9 @@ target_compile_features(muxio INTERFACE cxx_std_23)
 
 if(MSVC)
   target_compile_options(muxio INTERFACE /EHs-c- /utf-8)
-  target_compile_definitions(muxio INTERFACE _WIN32_WINNT=0x0601 NOMINMAX)
+  # NOMINMAX 避免 windows.h 的 min/max 宏污染；_WIN32_WINNT 可不指定，
+  # Muxio 头文件会在用户未定义时自行兜底为 0x0601（Win7）。
+  target_compile_definitions(muxio INTERFACE NOMINMAX)
   target_link_libraries(muxio INTERFACE ws2_32 mswsock)
 else()
   target_compile_options(muxio INTERFACE -fno-exceptions)

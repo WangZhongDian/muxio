@@ -22,6 +22,7 @@
 #include <system_error>
 #include <utility>
 
+#include <winsock2.h>
 #include <windows.h>
 
 #include <muxio/core/error.hpp>

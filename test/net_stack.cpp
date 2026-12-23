@@ -446,7 +446,7 @@ static mx::task<mx::expected<std::size_t, mx::error_code>> read_vectored_exactly
             co_return mx::fail(read.error());
         }
         if (*read == 0) {
-            co_return mx::fail(std::errc::no_message_available);
+            co_return mx::fail(mx::detail::no_message_available_ec());
         }
         total += *read;
         std::size_t consumed = *read;

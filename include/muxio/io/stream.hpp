@@ -101,7 +101,7 @@ public:
                 co_return result_type{fail(filled.error())};
             }
             if (*filled == 0) {
-                co_return result_type{fail(std::errc::no_message_available)};
+                co_return result_type{fail(muxio::detail::no_message_available_ec())};
             }
         }
     }
@@ -122,7 +122,7 @@ public:
                 co_return result_type{fail(read_result.error())};
             }
             if (*read_result == 0) {
-                co_return result_type{fail(std::errc::no_message_available)};
+                co_return result_type{fail(muxio::detail::no_message_available_ec())};
             }
             total += *read_result;
         }

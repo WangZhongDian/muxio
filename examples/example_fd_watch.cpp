@@ -26,7 +26,7 @@ public:
                 line_ += byte;
                 continue;
             }
-            if (count == 0) return mx::fail(std::errc::no_message_available);
+            if (count == 0) return mx::fail(mx::detail::no_message_available_ec());
             const auto error = mx::pal::last_error();
             if (error == std::errc::interrupted) continue;
             if (error == std::errc::operation_would_block ||

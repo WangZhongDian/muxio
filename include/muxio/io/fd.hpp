@@ -78,7 +78,7 @@ public:
                 co_return result_type{fail(n.error())};
             }
             if (*n == 0) {
-                co_return result_type{fail(std::errc::no_message_available)};
+                co_return result_type{fail(muxio::detail::no_message_available_ec())};
             }
             total += *n;
         }
