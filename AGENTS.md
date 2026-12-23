@@ -111,6 +111,10 @@ Muxio — dependency-free, header-only C++23 async runtime (stackless coroutines
 - Flow stages are lazy and continuations are moved into stage values. Keep the
   public flow members non-coroutine forwarders: a member coroutine would capture
   `this` past the lifetime of the temporary flow object.
+- Do not use structured bindings (`auto [a, b] = ...`) inside coroutine bodies:
+  GCC 15 `-O3` fails to destroy the hidden binding variable and leaks RAII
+  members (`shared_ptr` refcounts never reach zero under LSan). Bind a named
+  local and move its fields out with separate local declarations.
 
 ### Code style
 - Namespace `muxio`; implementation details in `muxio::detail`.

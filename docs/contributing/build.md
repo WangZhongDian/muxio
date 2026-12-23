@@ -240,6 +240,25 @@ auto r2 = co_await consume(args);
 
 如果接口同时接受容器或 span，也可以用 `const std::vector<std::string> args{...};`（或 `std::array`）作具名局部变量再 `co_await consume(args)`。这样既不改变被调用方接口，也能让实参及其底层存储在 `co_await` 挂起期间稳定存活，避免在 `co_await` 全表达式（full-expression）内为临时 `initializer_list` 生成跨挂起点的析构清理。
 
+### GCC 15 协程内结构化绑定的泄漏（已知编译器缺陷）
+
+在 **GCC 15（如 Ubuntu 26.04 默认 GCC 15.2）`-O3` 优化**下，于协程函数体内使用结构化绑定（`auto [a, b] = ...`，包括绑定 `co_await` 结果的解引用）初始化持有 `std::shared_ptr` 等 RAII 对象的复合值时，GCC 15 可能**不会析构隐藏的结构化绑定变量**，导致引用计数残留、LeakSanitizer 报 direct leak。
+
+Muxio 已在 Ubuntu 26.04 Docker 容器中用 GCC 15.2 + `-O3` + ASan/LSan 稳定复现（典型表现为协程内嵌套协程返回的 `std::pair` 中每个 `shared_ptr` 都没释放）：去掉结构化绑定、改为普通具名局部变量后，ASan/UBSan 连续 50 次零泄漏通过。
+
+**推荐规避（协程体内不使用结构化绑定）：**
+
+```cpp
+// 不推荐（GCC 15 -O3 下可能泄漏隐藏变量的 shared_ptr）：
+// auto [client, server] = std::move(*co_await tcp_pair());
+
+// 推荐：先绑定具名 pair，再用普通局部变量分别移动取出
+auto pair = co_await tcp_pair();
+if (!pair) co_return muxio::fail(pair.error());
+auto client = std::move(pair->first);
+auto server = std::move(pair->second);
+```
+
 **协程中的测试断言宏（补充说明）**
 
 - **GTest 的 `ASSERT_*`（及任何展开为裸 `return;` 的 fatal 宏）不适用于协程体**：协程不允许裸 `return;`（即使是 `task<void>` 也只能 `co_return {};`），这是普通的 C++ 协程语法/语义限制，会导致常规编译报错，与上述 ICE 无关。Muxio 自带测试因此使用自定义 `CHECK` 宏，在失败时执行 `co_return false;` 或累加失败计数，而不是裸 `return`。

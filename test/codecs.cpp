@@ -144,7 +144,10 @@ static mx::task<mx::expected<bool, mx::error_code>> codec_unit_probe() {
 static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     auto pair = co_await tcp_pair();
     REQUIRE(pair.has_value());
-    auto [client_stream, server_stream] = std::move(*pair);
+    // Named moves instead of structured bindings: GCC 15 -O3 leaks hidden
+        // structured-binding variables in coroutine frames (see build docs).
+        auto client_stream = std::move(pair->first);
+        auto server_stream = std::move(pair->second);
     auto server_admission = mx::spawn(lines_echo_server(std::move(server_stream), 3));
     if (!server_admission) co_return mx::fail(server_admission.error());
     auto server = std::move(*server_admission);
@@ -166,7 +169,8 @@ static mx::task<mx::expected<bool, mx::error_code>> lines_framed_probe() {
     // before a second read syscall is issued.
     auto pair2 = co_await tcp_pair();
     REQUIRE(pair2.has_value());
-    auto [client_stream2, server_stream2] = std::move(*pair2);
+    auto client_stream2 = std::move(pair2->first);
+    auto server_stream2 = std::move(pair2->second);
     auto server2_admission = mx::spawn(lines_echo_server(std::move(server_stream2), 3));
     if (!server2_admission) co_return mx::fail(server2_admission.error());
     auto server2 = std::move(*server2_admission);
@@ -203,7 +207,10 @@ static mx::task<mx::status<mx::error_code>> length_echo_server(net::TcpStream st
 static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
     auto pair = co_await tcp_pair();
     REQUIRE(pair.has_value());
-    auto [client_stream, server_stream] = std::move(*pair);
+    // Named moves instead of structured bindings: GCC 15 -O3 leaks hidden
+        // structured-binding variables in coroutine frames (see build docs).
+        auto client_stream = std::move(pair->first);
+        auto server_stream = std::move(pair->second);
     auto server_admission = mx::spawn(length_echo_server(std::move(server_stream), 2));
     if (!server_admission) co_return mx::fail(server_admission.error());
     auto server = std::move(*server_admission);
@@ -225,7 +232,8 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
     // A frame split across two writes is assembled by the codec buffer.
     auto pair2 = co_await tcp_pair();
     REQUIRE(pair2.has_value());
-    auto [client_stream2, server_stream2] = std::move(*pair2);
+    auto client_stream2 = std::move(pair2->first);
+    auto server_stream2 = std::move(pair2->second);
     auto server2_admission = mx::spawn(length_echo_server(std::move(server_stream2), 1));
     if (!server2_admission) co_return mx::fail(server2_admission.error());
     auto server2 = std::move(*server2_admission);
@@ -249,7 +257,10 @@ static mx::task<mx::expected<bool, mx::error_code>> length_framed_probe() {
 static mx::task<mx::expected<bool, mx::error_code>> eof_probe() {
     auto pair = co_await tcp_pair();
     REQUIRE(pair.has_value());
-    auto [client_stream, server_stream] = std::move(*pair);
+    // Named moves instead of structured bindings: GCC 15 -O3 leaks hidden
+        // structured-binding variables in coroutine frames (see build docs).
+        auto client_stream = std::move(pair->first);
+        auto server_stream = std::move(pair->second);
     mx::io::Framed<net::TcpStream, mx::io::LinesCodec> reader{std::move(client_stream)};
     server_stream.reset();
     auto eof = co_await reader.next();
@@ -261,7 +272,10 @@ static mx::task<mx::expected<bool, mx::error_code>> eof_probe() {
 static mx::task<mx::expected<bool, mx::error_code>> oversized_framed_probe() {
     auto pair = co_await tcp_pair();
     REQUIRE(pair.has_value());
-    auto [client_stream, server_stream] = std::move(*pair);
+    // Named moves instead of structured bindings: GCC 15 -O3 leaks hidden
+        // structured-binding variables in coroutine frames (see build docs).
+        auto client_stream = std::move(pair->first);
+        auto server_stream = std::move(pair->second);
     auto sent = co_await client_stream.write_all("123456789\n");
     REQUIRE(sent.has_value());
     mx::io::Framed<net::TcpStream, mx::io::LinesCodec> reader{

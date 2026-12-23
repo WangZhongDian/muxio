@@ -207,7 +207,9 @@ static mx::task<mx::expected<bool, mx::error_code>> split_full_duplex() {
     if (!connected) {
         co_return mx::fail(connected.error());
     }
-    auto [reader, writer] = std::move(*connected).split();
+    auto halves = std::move(*connected).split();
+    auto reader = std::move(halves.first);
+    auto writer = std::move(halves.second);
     char echoed[5]{};
     auto read_task_admission = mx::spawn(read_exactly_from(reader, echoed, sizeof(echoed)));
     if (!read_task_admission) {

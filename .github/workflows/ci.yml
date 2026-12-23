@@ -300,11 +300,12 @@ jobs:
           envs: 'XMAKE_VERSION ASAN_OPTIONS UBSAN_OPTIONS'
           prepare: |
             pkg install -y bash git curl gmake readline
-            export PREFIX=/usr/local
-            export XMAKE_ROOT=y
-            curl -fsSL https://xmake.io/shget.text | bash -s "v${XMAKE_VERSION}"
-            export PATH="/usr/local/bin:$PATH"
-            xmake --version
+            # xmake's official get.sh reads lowercase `prefix`, defaulting to ~/.local.
+            curl -fsSL https://xmake.io/shget.text -o /tmp/xmake-get.sh
+            chmod +x /tmp/xmake-get.sh
+            prefix=/usr/local XMAKE_ROOT=y bash /tmp/xmake-get.sh "v${XMAKE_VERSION}"
+            test -x /usr/local/bin/xmake
+            /usr/local/bin/xmake --version
             c++ --version
           run: |
             export PATH="/usr/local/bin:$PATH"
