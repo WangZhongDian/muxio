@@ -68,6 +68,9 @@ target("libmuxio")
                     "_SILENCE_CXX23_UNIX_STREAMS_DEPRECATION_WARNING", {public = true})
         add_cxflags("/utf-8", {public = true})
         add_syslinks("ws2_32", "mswsock", {public = true})
+    else
+        -- FreeBSD keeps pthread_create in libpthread (unlike glibc>=2.34 and Darwin).
+        add_syslinks("pthread", {public = true})
     end
 
 includes("test/xmake.lua")
