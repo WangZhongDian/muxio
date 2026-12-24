@@ -45,30 +45,61 @@ target("app")
     end
 ```
 
-### CMake（等价写法）
+### CMake
 
-Muxio 本身用 xmake 开发，但消费侧不需要 xmake。定义一个 INTERFACE target 即可：
+仓库根目录自带 `CMakeLists.txt`，导出 `INTERFACE` target **`muxio::muxio`**（需要 CMake 3.20+）。它负责 C++23、头文件路径、平台系统库（`Threads::Threads` 或 `ws2_32`/`mswsock`）以及所选 I/O 后端宏，**不会**向你的 target 传播 `-fno-exceptions` 或 `NOMINMAX` 等宏——按项目自身需要在 `app` 上设置即可。
+
+#### 方式一：`FetchContent` 拉取源码
 
 ```cmake
-add_library(muxio INTERFACE)
-target_include_directories(muxio SYSTEM INTERFACE third_party/Muxio/include)
-target_compile_features(muxio INTERFACE cxx_std_23)
+cmake_minimum_required(VERSION 3.20)
+project(app LANGUAGES CXX)
 
+include(FetchContent)
+FetchContent_Declare(muxio
+    GIT_REPOSITORY https://github.com/WangZhongDian/muxio.git
+    GIT_TAG        v0.1.0 # 建议固定到具体 tag 或 commit
+)
+# 可选：覆盖默认 epoll / 关闭的诊断选项
+# set(MUXIO_IO_DRIVER "uring" CACHE STRING "" FORCE) # Linux 上选择 io_uring
+# set(MUXIO_DIAGNOSTICS ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(muxio)
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE muxio::muxio)
 if(MSVC)
-  target_compile_options(muxio INTERFACE /EHs-c- /utf-8)
-  # NOMINMAX 避免 windows.h 的 min/max 宏污染；_WIN32_WINNT 可不指定，
-  # Muxio 头文件会在用户未定义时自行兜底为 0x0601（Win7）。
-  target_compile_definitions(muxio INTERFACE NOMINMAX)
-  target_link_libraries(muxio INTERFACE ws2_32 mswsock)
+    target_compile_options(app PRIVATE /EHs-c-)
 else()
-  target_compile_options(muxio INTERFACE -fno-exceptions)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(muxio INTERFACE pthread)
-  endif()
+    target_compile_options(app PRIVATE -fno-exceptions)
 endif()
-
-target_link_libraries(app PRIVATE muxio)
 ```
+
+本地已有源码（如 git submodule）时可直接 `add_subdirectory(third_party/Muxio)` 或
+`FetchContent_Declare(muxio SOURCE_DIR third_party/Muxio)`，其余写法相同。
+作为子项目引入时 `MUXIO_ENABLE_INSTALL` 默认为 `OFF`，不会往主工程的安装目录写入 Muxio 文件。
+
+#### 方式二：`find_package` 消费已安装包
+
+```sh
+cmake -S third_party/Muxio -B build-muxio -DCMAKE_BUILD_TYPE=Release
+cmake --install build-muxio --prefix /path/to/muxio-prefix
+```
+
+消费工程（将 `/path/to/muxio-prefix` 传给 `-DCMAKE_PREFIX_PATH=`）：
+
+```cmake
+find_package(muxio 0.1 CONFIG REQUIRED)
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE muxio::muxio)
+if(MSVC)
+    target_compile_options(app PRIVATE /EHs-c-)
+else()
+    target_compile_options(app PRIVATE -fno-exceptions)
+endif()
+```
+
+注意：`MUXIO_IO_DRIVER`（`epoll` / `uring`）和 `MUXIO_DIAGNOSTICS` 在 Muxio 安装时写入导出的 target 属性，因此安装包的消费方自动继承与构建时一致的宏；如果消费方在源码包含前自行覆写了 `MUXIO_DIAGNOSTICS`，必须与库的使用保持一致（该宏影响类型布局）。
 
 ### 直接编译一个文件
 

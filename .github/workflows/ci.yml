@@ -318,6 +318,118 @@ jobs:
             xmake build -a -j 3 -y
             xmake test -j 1 --output-on-failure -y
 
+  # CMake INTERFACE target smoke tests: uring backend macros and diagnostics are
+  # exported on Linux; epoll default and platform libraries are covered on MSVC.
+  cmake-consumer:
+    name: CMake consumer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, driver: uring, diagnostics: true }
+          - { os: windows-2022, driver: epoll, diagnostics: false }
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Verify io_uring availability
+        if: matrix.os == 'ubuntu-24.04'
+        run: sudo sysctl -w kernel.io_uring_disabled=0 || true
+
+      - name: Test FetchContent consumer
+        shell: bash
+        run: |
+          src="$RUNNER_TEMP/cmake-fetch-src"
+          bld="$RUNNER_TEMP/cmake-fetch-build"
+          mkdir -p "$src"
+          cat > "$src/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer LANGUAGES CXX)
+          include(FetchContent)
+          FetchContent_Declare(muxio SOURCE_DIR "$ENV{GITHUB_WORKSPACE}")
+          FetchContent_MakeAvailable(muxio)
+          if(MUXIO_ENABLE_INSTALL)
+            message(FATAL_ERROR "MUXIO_ENABLE_INSTALL must default to OFF in FetchContent")
+          endif()
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE muxio::muxio)
+          if(MSVC)
+            target_compile_options(consumer PRIVATE /EHs-c-)
+          else()
+            target_compile_options(consumer PRIVATE -fno-exceptions)
+          endif()
+          enable_testing()
+          add_test(NAME smoke COMMAND consumer)
+          EOF
+          cat > "$src/main.cpp" <<'EOF'
+          #include <muxio/muxio.hpp>
+          int main() {
+              muxio::LocalRuntime runtime;
+              auto result = runtime.block_on([]() -> muxio::task<int> { co_return 42; }());
+              return result && *result == 42 ? 0 : 1;
+          }
+          EOF
+          cmake -S "$src" -B "$bld" \
+            -DMUXIO_IO_DRIVER=${{ matrix.driver }} \
+            -DMUXIO_DIAGNOSTICS=${{ matrix.diagnostics && 'ON' || 'OFF' }}
+          cmake --build "$bld" --config Release
+          ctest --test-dir "$bld" -C Release --output-on-failure
+
+      - name: Test install + find_package consumer
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/muxio-cmake-prefix"
+          cmake -S "$GITHUB_WORKSPACE" -B "$RUNNER_TEMP/muxio-cmake-build" \
+            -DMUXIO_IO_DRIVER=${{ matrix.driver }} \
+            -DMUXIO_DIAGNOSTICS=${{ matrix.diagnostics && 'ON' || 'OFF' }} \
+            -DCMAKE_INSTALL_PREFIX="$prefix"
+          cmake --install "$RUNNER_TEMP/muxio-cmake-build"
+          test -f "$prefix/share/licenses/muxio/LICENSE"
+
+          src="$RUNNER_TEMP/cmake-find-src"
+          bld="$RUNNER_TEMP/cmake-find-build"
+          mkdir -p "$src"
+          cat > "$src/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer_find LANGUAGES CXX)
+          find_package(muxio 0.1 CONFIG REQUIRED)
+          add_executable(consumer_find main.cpp)
+          target_link_libraries(consumer_find PRIVATE muxio::muxio)
+          if(MSVC)
+            target_compile_options(consumer_find PRIVATE /EHs-c-)
+          else()
+            target_compile_options(consumer_find PRIVATE -fno-exceptions)
+          endif()
+          enable_testing()
+          add_test(NAME smoke COMMAND consumer_find)
+          EOF
+          cat > "$src/main.cpp" <<'EOF'
+          #include <muxio/muxio.hpp>
+          #if defined(MUXIO_IO_BACKEND_URING)
+          #if EXPECT_URING != 1
+          #error "unexpected MUXIO_IO_BACKEND_URING"
+          #endif
+          #elif EXPECT_URING != 0
+          #error "missing MUXIO_IO_BACKEND_URING"
+          #endif
+          #if MUXIO_DIAGNOSTICS != EXPECT_DIAGNOSTICS
+          #error "unexpected MUXIO_DIAGNOSTICS"
+          #endif
+          int main() {
+              muxio::LocalRuntime runtime;
+              auto result = runtime.block_on([]() -> muxio::task<int> { co_return 42; }());
+              return result && *result == 42 ? 0 : 1;
+          }
+          EOF
+          uring_flag=0; diag_flag=0
+          [ "${{ matrix.driver }}" = uring ] && uring_flag=1
+          [ "${{ matrix.diagnostics }}" = true ] && diag_flag=1
+          sed -i "s/EXPECT_URING/$uring_flag/g; s/EXPECT_DIAGNOSTICS/$diag_flag/g" "$src/main.cpp"
+          cmake -S "$src" -B "$bld" -DCMAKE_PREFIX_PATH="$prefix"
+          cmake --build "$bld" --config Release
+          ctest --test-dir "$bld" -C Release --output-on-failure
+
   # Single required-status aggregation target for branch protection rulesets.
   ci-ok:
     name: CI summary
@@ -331,6 +443,7 @@ jobs:
       - macos-kqueue
       - windows-msvc
       - freebsd-kqueue
+      - cmake-consumer
     runs-on: ubuntu-24.04
     steps:
       - name: Check all required jobs succeeded

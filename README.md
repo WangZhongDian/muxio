@@ -127,6 +127,33 @@ muxio::Runtime<MyScheduler> runtime;
 auto result = runtime.block_on(fetch());
 ```
 
+## CMake integration
+
+The root `CMakeLists.txt` exposes the header-only target `muxio::muxio` (CMake 3.20+).
+It propagates C++23, include paths, platform system libraries and the selected
+`MUXIO_IO_DRIVER` / `MUXIO_DIAGNOSTICS` macros; it does **not** force exception
+flags on consumers, so set `-fno-exceptions` (MSVC: `/EHs-c-`) on your own target.
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(muxio
+    GIT_REPOSITORY https://github.com/WangZhongDian/muxio.git
+    GIT_TAG        v0.1.0
+)
+FetchContent_MakeAvailable(muxio)
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE muxio::muxio)
+if(MSVC)
+    target_compile_options(app PRIVATE /EHs-c-)
+else()
+    target_compile_options(app PRIVATE -fno-exceptions)
+endif()
+```
+
+`cmake --install` (top-level builds) also installs a `find_package(muxio CONFIG)`
+package. See [`docs/guide/getting-started.md`](docs/guide/getting-started.md).
+
 ## Examples
 
 The `examples/` directory contains short, standalone demonstrations of the
